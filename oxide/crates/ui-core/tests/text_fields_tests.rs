@@ -416,17 +416,89 @@ fn text_fields_input_options_layout_matches_field_width_and_hit_tests_options() 
 }
 
 #[test]
-fn text_fields_secure_reveals_then_re_masks_and_bypasses_masking_for_failures() {
+fn text_fields_secure_reveals_only_the_latest_commit_for_1500ms() {
     let mut secure = SecureText::new(EditableText::new(login_password_policy()));
     secure.focus();
     secure.apply_commit("secret");
     assert_eq!(secure.display_text(), "secret");
-    secure.advance(999);
+    secure.advance(1_499);
     assert_eq!(secure.display_text(), "secret");
     secure.advance(1);
     assert_eq!(secure.display_text(), "******");
 
+    secure.apply_commit("!");
+    assert_eq!(secure.display_text(), "******!");
+    secure.advance(1_500);
+    assert_eq!(secure.display_text(), "*******");
+
+    secure.apply_commit("\u{8}");
+    assert_eq!(secure.value(), "secret");
+    assert_eq!(secure.display_text(), "******");
+}
+
+#[test]
+fn text_fields_secure_reveals_midstring_grapheme_commit_without_exposing_neighbors() {
+    let policy = TextFieldPolicy::new(CharFilter::None).with_max_length(Some(30));
+    let mut editable = EditableText::new(policy);
+    editable.set("e\u{301}x");
+    let mut secure = SecureText::new(editable);
+    let family = "👨‍👩‍👧‍👦";
+
+    secure.focus();
+    secure.set_caret_index(1);
+    secure.apply_commit(family);
+    assert_eq!(secure.value(), format!("e\u{301}{family}x"));
+    assert_eq!(secure.display_text(), format!("*{family}*"));
+    assert_eq!(secure.display_text_before_caret(), format!("*{family}"));
+    secure.advance(1_500);
+    assert_eq!(secure.display_text(), "***");
+}
+
+#[test]
+fn text_fields_secure_apply_edit_reveals_only_the_inserted_midstring_span() {
+    let mut secure = SecureText::new(EditableText::new(login_password_policy()));
+    secure.set("aaaa");
+    secure.set_caret_index(2);
+    secure.apply_edit("aaaaa");
+    assert_eq!(secure.display_text(), "**a**");
+
+    secure.apply_edit("aaaa");
+    assert_eq!(secure.display_text(), "****");
+
+    let policy = TextFieldPolicy::new(CharFilter::None).with_max_length(Some(30));
+    let mut editable = EditableText::new(policy);
+    editable.set("e\u{301}x");
+    let mut unicode_secure = SecureText::new(editable);
+    let family = "👨‍👩‍👧‍👦";
+    unicode_secure.set_caret_index(1);
+    unicode_secure.apply_edit(format!("e\u{301}{family}x").as_str());
+    assert_eq!(unicode_secure.display_text(), format!("*{family}*"));
+}
+
+#[test]
+fn text_fields_secure_manual_reveal_is_cancelled_by_input_blur_and_failure() {
+    let mut secure = SecureText::new(EditableText::new(login_password_policy()));
+    secure.set("secret");
+    secure.set_caret_index(6);
+    secure.reveal();
+    assert!(secure.reveal_active());
+    assert_eq!(secure.display_text(), "secret");
+    secure.advance(1_499);
+    assert_eq!(secure.display_text(), "secret");
+    secure.advance(1);
+    assert_eq!(secure.display_text(), "******");
+
+    secure.reveal();
+    secure.apply_commit("!");
+    assert_eq!(secure.display_text(), "******!");
+    secure.reveal();
+    secure.blur();
+    assert!(!secure.reveal_active());
+    assert_eq!(secure.display_text(), "*******");
+
+    secure.reveal();
     secure.fail_with_message("invalid", FieldFailRestoreMode::Clear);
+    assert!(!secure.reveal_active());
     assert_eq!(secure.display_text(), "invalid");
     secure.advance(HorizontalShiftingText::fail_duration_ms());
     assert_eq!(secure.display_text(), "");

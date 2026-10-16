@@ -12,7 +12,7 @@ const FIELD_FAIL_SHAKE_AMPLITUDE_PX: f32 = 12.0;
 const FIELD_FAIL_SHAKE_CYCLES: f32 = 4.0;
 const SECURE_TEXT_DEFAULT_SHIFT_DISTANCE: f32 = 32.0;
 const SECURE_TEXT_DEFAULT_ANIMATION_DURATION_MS: u32 = 1_200;
-const LEGACY_SECURE_TEXT_REVEAL_DURATION_MS: u32 = 1_000;
+const SECURE_TEXT_REVEAL_DURATION_MS: u32 = 1_500;
 const TEXT_INPUT_OPTIONS_HEIGHT_PT: f32 = 30.0;
 const TEXT_INPUT_OPTIONS_ARROW_HEIGHT_PT: f32 = 6.0;
 const TEXT_INPUT_OPTIONS_ARROW_HALF_WIDTH_PT: f32 = 8.0;
@@ -1429,6 +1429,7 @@ impl EditableText {
 pub struct SecureText {
     inner: HorizontalShiftingText,
     revealed_ms_remaining: u32,
+    revealed_range: Option<Range<usize>>,
 }
 
 impl SecureText {
@@ -1446,7 +1447,7 @@ impl SecureText {
 
     #[must_use]
     pub fn from_horizontal_shifting_text(password: HorizontalShiftingText) -> Self {
-        Self { inner: password, revealed_ms_remaining: 0 }
+        Self { inner: password, revealed_ms_remaining: 0, revealed_range: None }
     }
 
     #[must_use]
@@ -1459,11 +1460,7 @@ impl SecureText {
         if self.inner.is_in_fail_mode() {
             return self.inner.display_text().to_owned();
         }
-        if self.revealed_ms_remaining > 0 {
-            self.inner.value().to_owned()
-        } else {
-            "*".repeat(char_count(self.inner.value()))
-        }
+        self.masked_range(0..char_count(self.inner.value()))
     }
 
     #[must_use]
@@ -1471,11 +1468,7 @@ impl SecureText {
         if self.inner.is_in_fail_mode() {
             return self.inner.display_text_before_caret().to_owned();
         }
-        if self.revealed_ms_remaining > 0 {
-            self.inner.text_before_caret().to_owned()
-        } else {
-            "*".repeat(char_count(self.inner.text_before_caret()))
-        }
+        self.masked_range(0..self.inner.caret_index())
     }
 
     #[must_use]
@@ -1489,15 +1482,37 @@ impl SecureText {
     }
 
     pub fn append(&mut self, input: &str) {
-        let previous = self.inner.value().to_owned();
-        self.inner.apply_commit(input);
-        self.refresh_reveal_after_edit(previous.as_str());
+        self.apply_commit(input);
     }
 
     pub fn apply_commit(&mut self, input: &str) {
-        let previous = self.inner.value().to_owned();
+        let previous_value = self.inner.value().to_owned();
+        let previous_caret = self.inner.caret_index();
+        self.secure_now();
         self.inner.apply_commit(input);
-        self.refresh_reveal_after_edit(previous.as_str());
+        if input.chars().any(|ch| ch == '\u{8}' || ch == '\u{7f}') {
+            return;
+        }
+        if self.inner.value() == previous_value {
+            return;
+        }
+        let inserted_end = self.inner.caret_index();
+        if inserted_end > previous_caret {
+            self.reveal_range(previous_caret..inserted_end);
+        }
+    }
+
+    pub fn apply_edit(&mut self, input: &str) {
+        let previous_value = self.inner.value().to_owned();
+        let previous_caret = self.inner.caret_index();
+        self.secure_now();
+        self.inner.set(input);
+        let Some(inserted_range) =
+            secure_text_inserted_range(previous_value.as_str(), self.inner.value(), previous_caret)
+        else {
+            return;
+        };
+        self.reveal_range(inserted_range);
     }
 
     pub fn focus(&mut self) {
@@ -1517,14 +1532,22 @@ impl SecureText {
     pub fn advance(&mut self, delta_ms: u32) {
         self.inner.advance(delta_ms);
         if self.inner.is_in_fail_mode() {
-            self.revealed_ms_remaining = 0;
+            self.secure_now();
             return;
         }
         self.revealed_ms_remaining = self.revealed_ms_remaining.saturating_sub(delta_ms);
+        if self.revealed_ms_remaining == 0 {
+            self.revealed_range = None;
+        }
     }
 
     pub fn secure_now(&mut self) {
         self.revealed_ms_remaining = 0;
+        self.revealed_range = None;
+    }
+
+    pub fn reveal(&mut self) {
+        self.reveal_range(0..char_count(self.inner.value()));
     }
 
     #[must_use]
@@ -1578,20 +1601,67 @@ impl SecureText {
         self.inner.move_caret_right();
     }
 
-    fn refresh_reveal_after_edit(&mut self, previous: &str) {
-        if self.inner.value() == previous {
-            return;
+    fn masked_range(&self, requested_range: Range<usize>) -> String {
+        let text = self.inner.value();
+        let boundaries = text_boundary::cluster_boundaries(text);
+        let end = requested_range.end.min(boundaries.len().saturating_sub(1));
+        let start = requested_range.start.min(end);
+        let revealed = (self.revealed_ms_remaining > 0)
+            .then(|| self.revealed_range.clone())
+            .flatten();
+        let mut display = String::with_capacity(text.len());
+        for index in start..end {
+            if revealed.as_ref().is_some_and(|range| range.contains(&index)) {
+                display.push_str(&text[boundaries[index]..boundaries[index + 1]]);
+            } else {
+                display.push('*');
+            }
         }
-        self.refresh_reveal();
+        display
     }
 
-    fn refresh_reveal(&mut self) {
-        if self.inner.value().is_empty() {
-            self.revealed_ms_remaining = 0;
-        } else {
-            self.revealed_ms_remaining = LEGACY_SECURE_TEXT_REVEAL_DURATION_MS;
+    fn reveal_range(&mut self, range: Range<usize>) {
+        let end = range.end.min(char_count(self.inner.value()));
+        let start = range.start.min(end);
+        if start == end {
+            self.secure_now();
+            return;
         }
+        self.revealed_range = Some(start..end);
+        self.revealed_ms_remaining = SECURE_TEXT_REVEAL_DURATION_MS;
     }
+}
+
+fn secure_text_inserted_range(
+    previous: &str,
+    current: &str,
+    previous_caret: usize,
+) -> Option<Range<usize>> {
+    let previous_boundaries = text_boundary::cluster_boundaries(previous);
+    let current_boundaries = text_boundary::cluster_boundaries(current);
+    let previous_len = previous_boundaries.len().saturating_sub(1);
+    let current_len = current_boundaries.len().saturating_sub(1);
+    let prefix_limit = previous_caret.min(previous_len).min(current_len);
+    let mut prefix_len = 0;
+    while prefix_len < prefix_limit
+        && previous[previous_boundaries[prefix_len]..previous_boundaries[prefix_len + 1]]
+            == current[current_boundaries[prefix_len]..current_boundaries[prefix_len + 1]]
+    {
+        prefix_len += 1;
+    }
+
+    let mut suffix_len = 0;
+    while suffix_len < previous_len.saturating_sub(prefix_len)
+        && suffix_len < current_len.saturating_sub(prefix_len)
+        && previous[previous_boundaries[previous_len - suffix_len - 1]
+            ..previous_boundaries[previous_len - suffix_len]]
+            == current[current_boundaries[current_len - suffix_len - 1]
+                ..current_boundaries[current_len - suffix_len]]
+    {
+        suffix_len += 1;
+    }
+    let inserted_end = current_len.saturating_sub(suffix_len);
+    (prefix_len < inserted_end).then_some(prefix_len..inserted_end)
 }
 
 fn truncate(input: &str, max: usize) -> String {
