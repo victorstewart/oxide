@@ -1,15 +1,20 @@
 import UIKit
 import CoreText
+import os.signpost
 
 func makeCoreSuiteAdapter(window: UIWindow, caseName: String, checkpoint: Bool) throws -> CoreSuiteAdapter
 {
+   if CommandLine.arguments.contains("scroll-input")
+   {
+      return UIKitCoreSuite(window: window, caseName: "scroll", checkpoint: false, resources: try CoreResources.load(caseName: "scroll", deferImages: false))
+   }
    if caseName == "visual-editing-edges" {return try UIKitEditingEdges(window: window, caseName: caseName, checkpoint: checkpoint)}
    if ["visual-opacity", "visual-images", "visual-geometry"].contains(caseName) {return try UIKitExtendedBoards(window: window, caseName: caseName, checkpoint: checkpoint)}
    if caseName.hasPrefix("visual-")
    {
       return try UIKitVisualBoards(window: window, caseName: caseName, checkpoint: checkpoint)
    }
-   let resources = try CoreResources.load(caseName: caseName)
+   let resources = try CoreResources.load(caseName: caseName, deferImages: CoreWorkloadProfile.requested(for: caseName) == .imagesLifecycle)
    return UIKitCoreSuite(window: window, caseName: caseName, checkpoint: checkpoint, resources: resources)
 }
 
@@ -19,7 +24,7 @@ private struct CoreResources
    let font: UIFont
    let images: [UIImage]
 
-   static func load(caseName: String) throws -> CoreResources
+   static func load(caseName: String, deferImages: Bool) throws -> CoreResources
    {
       guard let jsonURL = Bundle.main.url(forResource: "core", withExtension: "json") else
       {
@@ -32,7 +37,7 @@ private struct CoreResources
          throw NSError(domain: "CoreSuite", code: 6, userInfo: [NSLocalizedDescriptionKey: "Unsupported fixture color contract"])
       }
       let font = try ["shapes", "images"].contains(caseName) ? UIFont.systemFont(ofSize: 14) : loadFont(spec.font)
-      let imageNames = caseName == "shapes" ? [] : spec.images
+      let imageNames = caseName == "shapes" || deferImages ? [] : spec.images
       let images = try imageNames.map
       {
          name -> UIImage in
@@ -94,7 +99,7 @@ private struct CoreSpec: Decodable
    struct Scroll: Decodable {let count: Int; let row_height: Double; let distance: Double; let half_period: Double; let image_rect: [Double]; let label_rect: [Double]; let font_size: Double; let template: String}
 }
 
-private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionViewDataSource
+fileprivate final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, CoreScrollInputAdapter, UIKitScrollInputWitnessSink, UICollectionViewDataSource, UICollectionViewDelegate
 {
    private let root: UIView
    private let name: String
@@ -110,9 +115,31 @@ private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionView
    private var animationElements = [AnimationElement]()
    private var lastStep = -1
    private var nativeAnimationStarted = false
+   private var scrollInputMeasurement = false
+   private var scrollInputPhases = ["begin": 0, "move": 0, "stationary": 0, "end": 0, "cancel": 0]
+   private var scrollInputInterruptions = 0
+   private var scrollInputFirstTimestamp: UInt64 = 0
+   private var scrollInputLastTimestamp: UInt64 = 0
+   private var scrollInputOffsets = CoreScrollHistory()
+   var wakeScrollDriver: (() -> Void)?
+   var wantsScrollFrame: Bool
+   {
+      guard let scroll else {return false}
+      return scroll.isTracking || scroll.isDragging || scroll.isDecelerating || scroll.contentOffset.y != scrollInputSubmittedOffset
+   }
+   private var scrollInputSettled = false
+   private var scrollInputDelivered = 0
+   private var scrollInputReleases = [[String: Any]]()
+   private let scrollInputLog = OSLog(subsystem: "com.oxide.compare-core", category: .pointsOfInterest)
+   private let scrollInputRunID: String
+   private var scrollInputChangedTimestamp: UInt64 = 0
+   private var scrollInputSubmittedOffset: CGFloat = 0
 
    init(window: UIWindow, caseName: String, checkpoint: Bool, resources: CoreResources)
    {
+      let arguments = CommandLine.arguments
+      let index = arguments.firstIndex(of: "-oxide-core-run-id")
+      scrollInputRunID = index.flatMap {$0 + 1 < arguments.count ? arguments[$0 + 1] : nil} ?? ""
       name = caseName
       self.checkpoint = checkpoint
       spec = resources.spec
@@ -122,6 +149,7 @@ private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionView
       super.init()
       root.backgroundColor = .white
       window.rootViewController?.view.addSubview(root)
+      installUIKitScrollInputWitness(self, window: window)
       switch name
       {
       case "shapes": shapes()
@@ -402,13 +430,31 @@ private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionView
          let clip = UIView(frame: CGRect(x: x, y: y, width: spec.images_case.size[0], height: spec.images_case.size[1]))
          clip.clipsToBounds = true
          let image = UIImageView(frame: CGRect(x: 0, y: 0, width: spec.images_case.size[1], height: spec.images_case.size[1]))
-         image.image = images[index % 4]
+         image.image = images.isEmpty ? nil : images[index % images.count]
          image.contentMode = .scaleAspectFill
          image.clipsToBounds = true
          clip.addSubview(image)
          root.addSubview(clip)
          imageViews.append(image)
       }
+   }
+
+   func selectImagePage(_ page: Int?) throws
+   {
+      let loaded: [UIImage]
+      if let page
+      {
+         guard (0...1).contains(page) else {throw CoreProbeError.renderer}
+         loaded = try spec.images[(page * 2)..<(page * 2 + 2)].map
+         {
+            name in
+            guard let url = Bundle.main.url(forResource: name, withExtension: nil),
+                  let image = UIImage(contentsOfFile: url.path) else {throw CoreProbeError.renderer}
+            return image
+         }
+      }
+      else {loaded = []}
+      for (i, view) in imageViews.enumerated() {view.image = loaded.isEmpty ? nil : loaded[i % loaded.count]}
    }
 
    private func animation()
@@ -446,6 +492,7 @@ private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionView
       layout.minimumLineSpacing = 0
       let collection = UICollectionView(frame: root.bounds, collectionViewLayout: layout)
       collection.dataSource = self
+      collection.delegate = self
       collection.showsVerticalScrollIndicator = false
       collection.register(CoreScrollCell.self, forCellWithReuseIdentifier: "core-row")
       root.addSubview(collection)
@@ -462,6 +509,100 @@ private final class UIKitCoreSuite: NSObject, CoreSuiteAdapter, UICollectionView
       let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "core-row", for: indexPath) as! CoreScrollCell
       cell.configure(index: indexPath.item, image: images[indexPath.item % 4], font: font, spec: spec)
       return cell
+   }
+
+   func beginScrollInputMeasurement()
+   {
+      scrollInputPhases = ["begin": 0, "move": 0, "stationary": 0, "end": 0, "cancel": 0]
+      scrollInputReleases.removeAll(keepingCapacity: true); scrollInputInterruptions = 0
+      scrollInputFirstTimestamp = 0; scrollInputLastTimestamp = 0
+      scrollInputOffsets.reset(); scrollInputSettled = false; scrollInputDelivered = 0
+      scrollInputChangedTimestamp = 0; scrollInputSubmittedOffset = 0
+      scrollInputMeasurement = true
+      scroll?.setContentOffset(.zero, animated: false)
+   }
+
+   func advanceScrollInput(timestamp: Double, generation: UInt64) throws -> Bool
+   {
+      guard scrollInputMeasurement, let scroll else {return false}
+      let offset = scroll.contentOffset.y
+      guard offset != scrollInputSubmittedOffset else {return false}
+      if scrollInputChangedTimestamp != 0
+      {
+         os_signpost(.event, log: scrollInputLog, name: "CoreInputChanged", "generation=%{public}llu timestamp_ns=%{public}llu offset=%{public}.3f", generation, scrollInputChangedTimestamp, offset)
+         scrollInputChangedTimestamp = 0
+      }
+      scrollInputSubmittedOffset = offset
+      recordScrollInput(timestamp: timestamp, source: "frame", generation: generation)
+      return true
+   }
+
+   func witness(touch: UITouch, phase: UInt32, in window: UIWindow)
+   {
+      guard scrollInputMeasurement else {return}
+      let timestamp = UInt64((touch.timestamp * 1_000_000_000).rounded())
+      guard timestamp > 0 else {return}
+      if scrollInputFirstTimestamp == 0 {scrollInputFirstTimestamp = timestamp}
+      scrollInputLastTimestamp = timestamp
+      scrollInputDelivered += 1
+      if phase == 0
+      {
+         if scroll?.isDecelerating == true {scrollInputInterruptions += 1}
+         scrollInputSettled = false
+         scrollInputChangedTimestamp = 0
+      }
+      if phase == 1 && touch.phase == .moved && scrollInputChangedTimestamp == 0 {scrollInputChangedTimestamp = timestamp}
+      let name = phase == 0 ? "begin" : phase == 2 ? "end" : phase == 3 ? "cancel" : touch.phase == .stationary ? "stationary" : "move"
+      scrollInputPhases[name, default: 0] += 1
+      wakeScrollDriver?()
+      let point = touch.location(in: window)
+      os_signpost(.event, log: scrollInputLog, name: "CoreInput", "phase=%{public}u timestamp_ns=%{public}llu x=%{public}.3f y=%{public}.3f", phase, timestamp, point.x, point.y)
+   }
+
+   func scrollViewWillBeginDragging(_ scrollView: UIScrollView)
+   {
+      guard scrollInputMeasurement else {return}
+      recordScrollInput(timestamp: CACurrentMediaTime(), source: "touch", generation: 0)
+   }
+
+   func scrollViewDidScroll(_ scrollView: UIScrollView)
+   {
+      guard scrollInputMeasurement else {return}
+      wakeScrollDriver?()
+      recordScrollInput(timestamp: CACurrentMediaTime(), source: "touch", generation: 0)
+   }
+
+   func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>)
+   {
+      guard scrollInputMeasurement else {return}
+      let offset = Double(scrollView.contentOffset.y)
+      scrollInputReleases.append(["timestamp_ns": UInt64((CACurrentMediaTime() * 1_000_000_000).rounded()), "offset": offset, "row": max(0, Int(offset / spec.scroll.row_height))])
+      recordScrollInput(timestamp: CACurrentMediaTime(), source: "touch", generation: 0)
+   }
+
+   func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {scrollInputSettled = true}
+   func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {if !decelerate {scrollInputSettled = true}}
+
+   func scrollInputReceipt() -> [String: Any]
+   {
+      let offset = Double(scroll?.contentOffset.y ?? 0)
+      return ["schema": 1, "run_id": scrollInputRunID, "side": "uikit", "event_count": scrollInputPhases.values.reduce(0, +),
+         "delivered_count": scrollInputDelivered, "first_timestamp_ns": scrollInputFirstTimestamp,
+         "last_timestamp_ns": scrollInputLastTimestamp, "phases": scrollInputPhases, "releases": scrollInputReleases,
+         "interruptions": scrollInputInterruptions, "offsets": scrollInputOffsets.json, "truncated_offsets": scrollInputOffsets.truncated, "final_offset": offset,
+         "final_row": max(0, Int(offset / spec.scroll.row_height)), "settled": scrollInputSettled]
+   }
+
+   private func recordScrollInput(timestamp: Double, source: String, generation: UInt64)
+   {
+      let timestampNS = UInt64((timestamp * 1_000_000_000).rounded())
+      let offset = Double(scroll?.contentOffset.y ?? 0)
+      scrollInputOffsets.record(timestampNS, offset, max(0, Int(offset / spec.scroll.row_height)), source)
+      if source == "frame"
+      {
+         os_signpost(.event, log: scrollInputLog, name: "CoreMutation", "generation=%{public}llu scheduled=%{public}.9f source=%{public}.9f", generation, timestamp, timestamp)
+         os_signpost(.event, log: scrollInputLog, name: "CoreSubmitted", "generation=%{public}llu", generation)
+      }
    }
 }
 
@@ -573,3 +714,5 @@ final class UIKitScenarioAdapter: CoreProbeAdapter
       CATransaction.commit()
    }
 }
+
+extension UIKitCoreSuite: CoreImageLifecycle {}

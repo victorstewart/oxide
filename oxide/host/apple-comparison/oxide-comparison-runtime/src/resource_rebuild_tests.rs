@@ -32,11 +32,11 @@ fn render(renderer: &mut metal::MetalRenderer, text: &mut TextCtx, font_id: usiz
    renderer.readback_bgra8().expect("readback").2
 }
 
-fn retained_runtime(case: Case) -> Runtime
+fn suite_runtime(case: Case, scale: f32) -> Runtime
 {
    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
    let mut renderer = renderer();
-   renderer.resize(1_170, 2_532, 3.0).expect("viewport");
+   renderer.resize(raster_extent(390.0, scale), raster_extent(844.0, scale), scale).expect("viewport");
    let mut text = TextCtx::default();
    let font_id = text.fonts.add_font(text::Font::from_bytes(FONT_BYTES.to_vec()));
    let mut images = Vec::with_capacity(4);
@@ -56,19 +56,22 @@ fn retained_runtime(case: Case) -> Runtime
    }).collect();
    let collection = ui::collection::CollectionView::new(ui::collection::CollectionMode::VerticalGrid {col_width: fixture.viewport[0] as f32, spacing: 0.0});
    let suite = Suite {
+      interaction_scroll: None, interaction_events: 0,
       case, checkpoint: false, shapes: vec![0.0; fixture.shapes.count], text_values: vec![0; fixture.text.count],
       local_values: vec![0; fixture.local.count], last_text_step: None, last_local_step: None, text_labels,
       local_labels, buttons, button_states: (0..fixture.local.count).map(|_| ButtonState::default()).collect(),
       card_labels, row_labels, collection, fixture, images, animation_sequence: None, retained: None,
    };
    let mut runtime = Runtime {
-      raster_scale: 3.0, renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text, suite: Some(suite), visual: None,
+      raster_scale: scale, renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text, suite: Some(suite), visual: None,
       visual_checkpoint: false, visual_stage: 0, native_measurement: native_metrics::NativeMeasurement::default(),
    };
    warm_glyphs(&mut runtime, font_id);
-   prepare_retained_suite(&mut runtime).expect("retained suite");
+   if matches!(case, Case::Text | Case::Local) {prepare_retained_suite(&mut runtime).expect("retained suite");}
    runtime
 }
+
+fn retained_runtime(case: Case) -> Runtime {suite_runtime(case, 3.0)}
 
 fn render_retained(runtime: &mut Runtime, time: f64) -> Vec<u8>
 {
@@ -86,6 +89,39 @@ fn render_immediate(runtime: &mut Runtime, time: f64, generation: u64) -> Vec<u8
    runtime.renderer.encode_pass(runtime.builder.drawlist());
    runtime.renderer.submit(token).expect("immediate submit");
    runtime.renderer.readback_bgra8().expect("immediate readback").2
+}
+
+fn render_interaction(runtime: &mut Runtime) -> Vec<u8>
+{
+   render_interaction_scroll(runtime);
+   let token = runtime.renderer.begin_frame(&gfx::FrameTarget, None);
+   runtime.renderer.encode_pass(runtime.builder.drawlist());
+   runtime.renderer.submit(token).expect("interactive submit");
+   runtime.renderer.readback_bgra8().expect("interactive readback").2
+}
+
+fn enable_interaction_scroll(runtime: &mut Runtime)
+{
+   let suite = runtime.suite.as_mut().expect("suite");
+   suite.interaction_scroll = Some(ui::VerticalScrollSurface::new(
+      suite.fixture.scroll.count as f32 * suite.fixture.scroll.row_height,
+      suite.fixture.viewport[1] as f32));
+}
+
+#[test]
+fn interaction_scroll_zero_offset_uses_host_two_x_scale()
+{
+   let mut scripted = suite_runtime(Case::Scroll, 2.0);
+   let expected = render_immediate(&mut scripted, 0.0, 1);
+
+   let mut interactive = suite_runtime(Case::Scroll, 2.0);
+   enable_interaction_scroll(&mut interactive);
+   assert!(render_interaction(&mut interactive) == expected, "interactive zero offset diverged from the scripted scroll at 2x");
+
+   let mut forced_three_x = suite_runtime(Case::Scroll, 2.0);
+   forced_three_x.raster_scale = 3.0;
+   enable_interaction_scroll(&mut forced_three_x);
+   assert!(render_interaction(&mut forced_three_x) != expected, "the regression fixture must detect a forced 3x interactive row scale on a 2x viewport");
 }
 
 #[test]
@@ -326,6 +362,21 @@ fn native_offscreen_smokes_all_cases_and_preserves_text_local_checkpoint_pixels(
       assert_eq!((width, height), (1_170, 2_532), "{name} offscreen dimensions");
       assert!(pixels.iter().any(|pixel| *pixel != 0), "{name} offscreen target was empty");
    }
+
+   let atlas_before_lifecycle = RUNTIME.get().unwrap().lock().unwrap().as_ref().unwrap().text.atlas_handle;
+   native_init("images-lifecycle", false);
+   {
+      let slot = RUNTIME.get().unwrap().lock().unwrap();
+      let runtime = slot.as_ref().unwrap();
+      assert_eq!(runtime.text.atlas_handle, atlas_before_lifecycle, "images lifecycle allocated an unused glyph atlas");
+      assert!(runtime.suite.as_ref().unwrap().images.is_empty(), "images lifecycle decoded its deferred image page");
+   }
+   assert_eq!(oxide_core_suite_image_page(0), 0, "images lifecycle did not load its requested page");
+   assert_eq!(RUNTIME.get().unwrap().lock().unwrap().as_ref().unwrap().suite.as_ref().unwrap().images.len(), 2,
+              "images lifecycle did not retain exactly the requested page");
+   assert_eq!(oxide_core_suite_image_page(-1), 0, "images lifecycle did not release its requested page");
+   assert!(RUNTIME.get().unwrap().lock().unwrap().as_ref().unwrap().suite.as_ref().unwrap().images.is_empty(),
+           "images lifecycle retained released image handles");
 
    for name in ["text", "local"]
    {

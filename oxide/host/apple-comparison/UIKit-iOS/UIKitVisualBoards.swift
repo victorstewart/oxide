@@ -508,7 +508,9 @@ final class UIKitVisualBoards: NSObject, CoreSuiteAdapter, UICollectionViewDataS
          primitive.layer.position = CGPoint(x: source[0] * values[2] + values[0] - origin.x, y: source[1] * values[2] + values[1] - origin.y)
          primitive.transform = CGAffineTransform(scaleX: values[2], y: values[2])
       }
-      if stage == 1 {compositionPrimitives[0].superview?.insertSubview(compositionPrimitives[0], aboveSubview: compositionPrimitives[1])}
+      let first = compositionPrimitives[0], second = compositionPrimitives[1]
+      if stage == 1 {first.superview?.insertSubview(first, aboveSubview: second)}
+      else {first.superview?.insertSubview(first, belowSubview: second)}
       compositionPrimitives.first?.isHidden = stage == 2
       retainedTile?.isHidden = stage == 2
       retainedLabel?.text = board.retained_strings![stage]

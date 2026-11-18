@@ -34,6 +34,57 @@ class TraceTests(unittest.TestCase):
     def reduce(self, root, app='UIKitBenchIOS'):
         return reduce_trace(root/'trace.xml', root/'toc.xml', app, 'text', {'updates': 1, 'skipped_updates': 0})
 
+    def poi_table_fixture(self, second_rows=None, duplicate_in_table=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        def sign(message='generation=1'):
+            return f'<row><event-time>1000000000</event-time><thread/><process ref="p"/><event-type>Event</event-type><string/><id/><string>CoreMutation</string><string/><sentinel/><string>com.oxide.compare-core</string><string/><os-log-metadata>{message}</os-log-metadata></row>'
+        rows = sign() * (2 if duplicate_in_table else 1)
+        second_rows = rows if second_rows is None else second_rows
+        (root/'trace.xml').write_text('<trace-query-result><node xpath="//table[1]">' + rows + '</node>'
+                                      '<node xpath="//table[2]">' + second_rows + '</node>'
+                                      '<process id="p" fmt="UIKitBenchIOS (42)"><pid>42</pid></process>'
+                                      '<process id="other" fmt="OtherApp (99)"><pid>99</pid></process></trace-query-result>')
+        (root/'toc.xml').write_text('<trace-toc><run><data>'
+                                    '<table schema="os-signpost" category="PointsOfInterest" target-pid="SINGLE"/>'
+                                    '<table schema="os-signpost" category="PointsOfInterest" target-pid="SINGLE"/>'
+                                    '</data></run></trace-toc>')
+        return root
+
+    def test_pid_scoped_poi_tables_collapse_only_exact_cross_table_duplicates(self):
+        root = self.poi_table_fixture()
+        self.assertEqual(len(Trace(root/'trace.xml', root/'toc.xml').signs('UIKitBenchIOS')), 1)
+
+    def test_pid_scoped_poi_tables_reject_cross_table_conflicts(self):
+        root = self.poi_table_fixture(second_rows='<row><event-time>1000000000</event-time><thread/><process ref="p"/><event-type>Event</event-type><string/><id/><string>CoreMutation</string><string/><sentinel/><string>com.oxide.compare-core</string><string/><os-log-metadata>generation=2</os-log-metadata></row>')
+        with self.assertRaisesRegex(ValueError, 'conflicting duplicate PID-scoped'):
+            Trace(root/'trace.xml', root/'toc.xml').signs('UIKitBenchIOS')
+
+    def test_pid_scoped_poi_tables_ignore_unrelated_process_rows(self):
+        unrelated = ('<row><event-time>1000000000</event-time><thread/><process ref="other"/>'
+                     '<event-type>Event</event-type><string/><id/><string>CoreMutation</string>'
+                     '<string/><sentinel/><string>com.oxide.compare-core</string><string/>'
+                     '<os-log-metadata>generation=9</os-log-metadata></row>')
+        root = self.poi_table_fixture(second_rows='<row><event-time>1000000000</event-time><thread/><process ref="p"/>'
+                                      '<event-type>Event</event-type><string/><id/><string>CoreMutation</string>'
+                                      '<string/><sentinel/><string>com.oxide.compare-core</string><string/>'
+                                      '<os-log-metadata>generation=1</os-log-metadata></row>' + unrelated)
+        self.assertEqual(len(Trace(root/'trace.xml', root/'toc.xml').signs('UIKitBenchIOS')), 1)
+
+    def test_pid_scoped_poi_tables_preserve_in_table_duplicates(self):
+        root = self.poi_table_fixture(duplicate_in_table=True)
+        self.assertEqual(len(Trace(root/'trace.xml', root/'toc.xml').signs('UIKitBenchIOS')), 2)
+
+    def test_single_table_signs_keep_legacy_public_shape(self):
+        root = self.fixture()
+        signs = Trace(root/'trace.xml', root/'toc.xml').signs('UIKitBenchIOS')
+        self.assertEqual(len(signs), 4)
+        self.assertEqual(set(signs[0]), {'ns', 'process', 'type', 'name',
+                                         'generation', 'scheduled', 'source',
+                                         'presented', 'input_timestamp_ns',
+                                         'gpu_frame', 'gpu_ms', 'memory_bytes'})
+
     def probe_fixture(self, delayed=False, duplicate=False, conflicting=False, delay_outside=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -115,6 +166,32 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(result['transition_coverage']['declared_actions'], 1)
         self.assertEqual(result['transition_coverage']['attributed_actions'], 1)
         self.assertEqual(result['transition_coverage']['expected_actions'], 10)
+
+    def test_image_phase_requires_its_own_visible_generation(self):
+        root = self.fixture()
+        result = reduce_trace(root/'trace.xml', root/'toc.xml', 'UIKitBenchIOS', 'images',
+                              {'updates': 1, 'profile': 'images-lifecycle',
+                               'image_generations': {'cold-open': 1, 'revisit': 9},
+                               'image_request_uptimes': {'cold-open': 101.9, 'revisit': 109.0},
+                               'entry_uptime': 101.0})
+        first, revisit = result['image_phases_visible']
+        self.assertAlmostEqual(first['request_to_visible_ms'], 120)
+        self.assertAlmostEqual(first['entry_to_visible_ms'], 1020)
+        self.assertTrue(revisit['missing'])
+        self.assertIsNone(revisit['request_to_visible_ms'])
+        self.assertFalse(result['observed_deadline']['valid'])
+
+    def test_sparse_action_tail_remains_unavailable_in_ordinary_report(self):
+        root = self.fixture()
+        (root/'identity.json').write_text(json.dumps({'protocol': {'cases': ['visual-layout']}}))
+        run = {'case': 'visual-layout', 'pair': 0, 'accepted': True,
+               'runs': [{'side': side, 'metrics': {'transition_latency_ms': value}}
+                        for side, value in [('oxide', None), ('uikit', {'count': 3, 'p95': 8})]]}
+        (root/'runs.json').write_text(json.dumps([run]))
+        summarize(root)
+        row, = json.loads((root/'scorecard.json').read_text())
+        self.assertEqual(row['metric'], 'transition_latency_ms')
+        self.assertIsNone(row['median_paired_difference_ms'])
 
     def test_probe_normal_and_delayed_stall_detection(self):
         normal = self.probe_fixture()

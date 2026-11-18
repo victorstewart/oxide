@@ -15,6 +15,8 @@ private func oxideCoreSuiteInit(_ name: UnsafePointer<CChar>, _ checkpoint: UInt
 private func oxideCoreSuiteDraw(_ drawable: UnsafeMutableRawPointer, _ time: Double, _ generation: UInt64) -> Int32
 @_silgen_name("oxide_core_suite_settle")
 private func oxideCoreSuiteSettle()
+@_silgen_name("oxide_core_suite_image_page")
+private func oxideCoreSuiteImagePage(_ page: Int32) -> Int32
 @_silgen_name("oxide_core_suite_reset")
 private func oxideCoreSuiteReset()
 @_silgen_name("oxide_core_suite_advance")
@@ -33,6 +35,22 @@ private final class CoreMetalView: UIView
    override class var layerClass: AnyClass {CAMetalLayer.self}
 }
 
+func makeCoreMetalLayer(window: UIWindow) throws -> CAMetalLayer
+{
+   let view = CoreMetalView(frame: CGRect(x: (window.bounds.width - 390) / 2, y: (window.bounds.height - 844) / 2, width: 390, height: 844))
+   let layer = view.layer as! CAMetalLayer
+   layer.device = MTLCreateSystemDefaultDevice()
+   layer.pixelFormat = .bgra8Unorm
+   layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+   window.rootViewController?.view.addSubview(view)
+   let scale = window.traitCollection.displayScale
+   layer.framebufferOnly = true
+   layer.contentsScale = scale
+   layer.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
+   guard oxideCoreSetRasterScale(Float(scale)) == 0 else {throw CoreProbeError.renderer}
+   return layer
+}
+
 final class OxideScenarioAdapter: CoreProbeAdapter
 {
    private let layer: CAMetalLayer
@@ -40,17 +58,7 @@ final class OxideScenarioAdapter: CoreProbeAdapter
 
    init(window: UIWindow) throws
    {
-      let view = CoreMetalView(frame: CGRect(x: (window.bounds.width - 390) / 2, y: (window.bounds.height - 844) / 2, width: 390, height: 844))
-      layer = view.layer as! CAMetalLayer
-      layer.device = MTLCreateSystemDefaultDevice()
-      layer.pixelFormat = .bgra8Unorm
-      layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-      window.rootViewController?.view.addSubview(view)
-      let scale = window.traitCollection.displayScale
-      layer.framebufferOnly = true
-      layer.contentsScale = scale
-      layer.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
-      guard oxideCoreSetRasterScale(Float(scale)) == 0 else {throw CoreProbeError.renderer}
+      layer = try makeCoreMetalLayer(window: window)
       guard oxideCoreInit() == 0 else {throw CoreProbeError.renderer}
    }
 
@@ -84,18 +92,9 @@ final class OxideCoreSuiteAdapter: CoreSuiteAdapter, CoreSuiteInstrumentation
    init(window: UIWindow, caseName: String, checkpoint: Bool) throws
    {
       self.caseName = caseName
-      let view = CoreMetalView(frame: CGRect(x: (window.bounds.width - 390) / 2, y: (window.bounds.height - 844) / 2, width: 390, height: 844))
-      layer = view.layer as! CAMetalLayer
-      layer.device = MTLCreateSystemDefaultDevice()
-      layer.pixelFormat = .bgra8Unorm
-      layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-      window.rootViewController?.view.addSubview(view)
-      let scale = window.traitCollection.displayScale
-      layer.framebufferOnly = true
-      layer.contentsScale = scale
-      layer.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
-      guard oxideCoreSetRasterScale(Float(scale)) == 0 else {throw CoreProbeError.renderer}
-      let result = caseName.withCString {oxideCoreSuiteInit($0, checkpoint ? 1 : 0)}
+      layer = try makeCoreMetalLayer(window: window)
+      let initializationName = try CoreWorkloadProfile.requested(for: caseName) == .imagesLifecycle ? "images-lifecycle" : caseName
+      let result = initializationName.withCString {oxideCoreSuiteInit($0, checkpoint ? 1 : 0)}
       guard result == 0 else {throw CoreProbeError.renderer}
    }
 
@@ -189,5 +188,15 @@ final class OxideCoreSuiteAdapter: CoreSuiteAdapter, CoreSuiteInstrumentation
 
 func makeCoreSuiteAdapter(window: UIWindow, caseName: String, checkpoint: Bool) throws -> CoreSuiteAdapter
 {
-   try OxideCoreSuiteAdapter(window: window, caseName: caseName, checkpoint: checkpoint)
+   if CommandLine.arguments.contains("scroll-input") {return try OxideScrollInputAdapter(window: window)}
+   return try OxideCoreSuiteAdapter(window: window, caseName: caseName, checkpoint: checkpoint)
+}
+
+
+extension OxideCoreSuiteAdapter: CoreImageLifecycle
+{
+   func selectImagePage(_ page: Int?) throws
+   {
+      guard oxideCoreSuiteImagePage(Int32(page ?? -1)) == 0 else {throw CoreProbeError.renderer}
+   }
 }

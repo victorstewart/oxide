@@ -11,6 +11,8 @@ protocol CoreSuiteAdapter: AnyObject
    // A positive value is the next elapsed-time deadline. Infinity means idle.
    func nextWakeup(after time: Double) -> Double
    func settle()
+   func renderControl(time: Double, generation: UInt64) throws
+   func nextControlWakeup(after time: Double) -> Double
 }
 
 extension CoreSuiteAdapter
@@ -97,6 +99,16 @@ final class CoreTraceStart
       print("CORE_STARTED \(runID)")
    }
 
+   static func postRunBegin(runID: String)
+   {
+      post("com.oxide.compare-core.run-begin.\(runID)")
+   }
+
+   static func postImageAccepted(runID: String)
+   {
+      post("com.oxide.compare-core.image-accepted.\(runID)")
+   }
+
    static func postCompleted(runID: String)
    {
       post("com.oxide.compare-core.complete.\(runID)")
@@ -146,6 +158,36 @@ private enum CoreBenchmarkMode: String
 final class CoreBenchmark: NSObject
 {
    private let adapter: CoreSuiteAdapter
+   private let profile: CoreWorkloadProfile
+   private let resourcePhases = CoreResourcePhases()
+   private var immediateColdLaunch: Bool {profile == .imagesLifecycle && !CommandLine.arguments.contains("-oxide-core-wait-for-trace") && mode != .energy}
+   private var timedWarmup: Double {immediateColdLaunch ? 0 : 5}
+   private var resourceTimelineStart: Double = 0
+   private var coldOpenRequest: Double?
+   private var firstImageSubmitted: Double?
+   private var imageGenerations = [String: UInt64]()
+   private var imageRequests = [String: Double]()
+   private func publishMotionStart()
+   {
+      guard checkpoint == nil, mode == .legacy, caseName.hasPrefix("visual-"),
+            CommandLine.arguments.contains("-oxide-core-motion-review"),
+            !CommandLine.arguments.contains("-oxide-core-wait-for-trace") else {return}
+      let now = CACurrentMediaTime()
+      let marker: [String: Any] = ["run_id": runID, "core_run_uptime": resourceTimelineStart,
+         "core_run_wall_seconds": Date().timeIntervalSince1970 - (now - resourceTimelineStart)]
+      do
+      {
+         let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+         try JSONSerialization.data(withJSONObject: marker).write(to: root.appendingPathComponent("core-motion.json"), options: .atomic)
+      }
+      catch {finish(error: String(describing: error))}
+   }
+
+   private var reviewPhase: String?
+   private let writeReviewPhases = CommandLine.arguments.contains("-oxide-core-review-phases")
+   private var firstImageInput: Double?
+   private var selectedZoom = false
+   private var resourceProfile: Bool {profile == .imagesLifecycle || profile == .localCapacity}
    private let caseName: String
    private let checkpoint: Double?
    private let runID: String
@@ -162,6 +204,9 @@ final class CoreBenchmark: NSObject
    private var skippedUpdates = 0
    private var lastActionSegment = -1
    private var checkpointFrames = 0
+   private var checkpointIndex = 0
+   private var checkpointReady = false
+   private let restoreCycle: Bool
    private var savedBrightness: CGFloat = 0
    private var finished = false
    private var refresh120 = 0
@@ -186,6 +231,12 @@ final class CoreBenchmark: NSObject
       {
          throw NSError(domain: "CoreBenchmark", code: 1, userInfo: [NSLocalizedDescriptionKey: "Visual boards require checkpoint 0, 1, or 2"])
       }
+      profile = try CoreWorkloadProfile.requested(for: caseName)
+      restoreCycle = CommandLine.arguments.contains("-oxide-core-restore")
+      if restoreCycle && (!caseName.hasPrefix("visual-") || checkpoint != 0)
+      {
+         throw NSError(domain: "CoreBenchmark", code: 5, userInfo: [NSLocalizedDescriptionKey: "The restoration cycle starts at visual checkpoint zero"])
+      }
       self.caseName = caseName
       self.checkpoint = checkpoint
       let arguments = CommandLine.arguments
@@ -201,17 +252,89 @@ final class CoreBenchmark: NSObject
       {
          throw NSError(domain: "CoreBenchmark", code: 4, userInfo: [NSLocalizedDescriptionKey: "Checkpoints use legacy mode"])
       }
-      guard mode != .legacy || !caseName.hasPrefix("visual-") || checkpoint != nil else
+      guard checkpoint == nil || profile == .baseline else
       {
-         throw NSError(domain: "CoreBenchmark", code: 1, userInfo: [NSLocalizedDescriptionKey: "Visual boards require a checkpoint in legacy mode"])
+         throw NSError(domain: "CoreBenchmark", code: 1, userInfo: [NSLocalizedDescriptionKey: "Profile runs require a live timeline"])
+      }
+      guard !writeReviewPhases || (mode == .diagnostic && (profile == .imagesLifecycle || profile == .localCapacity)
+         && !CommandLine.arguments.contains("-oxide-core-wait-for-trace")) else
+      {
+         throw NSError(domain: "CoreBenchmark", code: 6, userInfo: [NSLocalizedDescriptionKey: "Live phase review runs separately from timing and energy recordings"])
       }
       self.mode = mode
       adapter = try makeCoreSuiteAdapter(window: window, caseName: caseName, checkpoint: checkpoint != nil)
       super.init()
+      if profile == .scrollInput, let input = adapter as? CoreScrollInputAdapter
+      {
+         input.wakeScrollDriver = {[weak self] in
+            guard let self, self.measured, !self.settled, !self.finished else {return}
+            self.startLink()
+         }
+      }
+      if profile == .imagesLifecycle
+      {
+         let tap = UITapGestureRecognizer(target: self, action: #selector(imageTapped(_:)))
+         tap.cancelsTouchesInView = false
+         window.addGestureRecognizer(tap)
+      }
       NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
    }
 
-   deinit {NotificationCenter.default.removeObserver(self)}
+   @objc private func imageTapped(_ recognizer: UITapGestureRecognizer)
+   {
+      guard recognizer.state == .ended, measured, !settled, !finished, profile == .imagesLifecycle,
+            let firstImageSubmitted, CACurrentMediaTime() >= firstImageSubmitted else {return}
+      let now = CACurrentMediaTime()
+      let elapsed = now - resourceTimelineStart
+      let duration = mode == .energy ? 120.0 : (mode == .diagnostic ? 60.0 : 20.0)
+      let step = CorePhaseStep.current(profile, elapsed, duration: duration)
+      guard step.page != nil, step.index < 4 else {return}
+      if firstImageInput == nil {firstImageInput = now}
+      selectedZoom.toggle()
+      generation += 1
+      do
+      {
+         try renderResource(time: selectedZoom ? 0.5 : 0, deadline: now, emitMarkers: mode != .energy)
+         if immediateColdLaunch && CommandLine.arguments.contains("-oxide-core-review-input"), let coldOpenRequest, let firstImageInput
+         {
+            let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let review: [String: Any] = ["run_id": runID, "phase": step.name, "generation": generation,
+               "entry_to_first_accepted_input_ms": (firstImageInput - CoreLaunchClock.entry) * 1000,
+               "screen_open_to_first_accepted_input_ms": (firstImageInput - coldOpenRequest) * 1000,
+               "scope": "first automated input accepted in this fresh launch"]
+            try JSONSerialization.data(withJSONObject: review).write(to: root.appendingPathComponent("image-input-review.json"), options: .atomic)
+         }
+         CoreTraceStart.postImageAccepted(runID: runID)
+      }
+      catch {finish(error: String(describing: error))}
+   }
+
+   deinit
+   {
+      NotificationCenter.default.removeObserver(self)
+      if restoreCycle
+      {
+         CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
+            CFNotificationName("com.oxide.compare-core.next.\(runID)" as CFString), nil)
+      }
+   }
+
+   private func listenForCheckpointAdvance()
+   {
+      CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(),
+      { _, observer, _, _, _ in
+         guard let observer else {return}
+         let suite = Unmanaged<CoreBenchmark>.fromOpaque(observer).takeUnretainedValue()
+         DispatchQueue.main.async
+         {
+            guard suite.checkpointReady, suite.checkpointIndex < 3 else {return}
+            suite.checkpointIndex += 1
+            suite.checkpointFrames = 0
+            suite.checkpointReady = false
+            suite.startLink()
+         }
+      }, "com.oxide.compare-core.next.\(runID)" as CFString, nil, .deliverImmediately)
+   }
 
    @objc private func backgrounded()
    {
@@ -221,6 +344,7 @@ final class CoreBenchmark: NSObject
 
    func start()
    {
+      if restoreCycle {listenForCheckpointAdvance()}
       savedBrightness = UIScreen.main.brightness
       UIScreen.main.brightness = 0.5
       UIApplication.shared.isIdleTimerDisabled = true
@@ -246,6 +370,11 @@ final class CoreBenchmark: NSObject
       startTime = CACurrentMediaTime()
       CoreTraceStart.postStarted(runID: runID)
       (adapter as? CoreSuiteInstrumentation)?.setEnergyInstrumentationEnabled(mode != .energy)
+      if profile == .localCapacity || profile == .scrollInput
+      {
+         do {try adapter.render(time: -1, generation: 0)}
+         catch {finish(error: String(describing: error)); return}
+      }
       observeEnergyPowerChanges()
       startDiagnosticMemorySampling()
       startLink()
@@ -268,7 +397,7 @@ final class CoreBenchmark: NSObject
          {
             // Repeated fixed-state submissions allow drawable setup to settle;
             // these are visual diagnostics and never performance samples.
-            let visualStage = min(checkpoint, Double(checkpointFrames / 4))
+            let visualStage = restoreCycle ? Double(checkpointIndex % 3) : min(checkpoint, Double(checkpointFrames / 4))
             let renderTime = caseName.hasPrefix("visual-") ? visualStage : checkpoint
             try adapter.render(time: renderTime, generation: UInt64(renderTime * 120))
             checkpointFrames += 1
@@ -277,6 +406,7 @@ final class CoreBenchmark: NSObject
                self.link?.invalidate()
                self.link = nil
                adapter.settle()
+               checkpointReady = true
                writeResult(status: "checkpoint-ready", error: "")
                DispatchQueue.main.asyncAfter(deadline: .now() + 60) {self.restoreDevice()}
             }
@@ -287,7 +417,7 @@ final class CoreBenchmark: NSObject
             tickEnergy(link)
             return
          }
-         try tickTimed(link, warmup: 5, active: mode == .diagnostic ? 60 : 20, drain: 5)
+         try tickTimed(link, warmup: timedWarmup, active: mode == .diagnostic ? 60 : 20, drain: 5)
       }
       catch {finish(error: String(describing: error))}
    }
@@ -305,6 +435,7 @@ final class CoreBenchmark: NSObject
             if !settled
             {
                settled = true
+               if resourceProfile {resourcePhases.finish(sample: true)}
                os_signpost(.end, log: log, name: "CoreRun", "source=%{public}.9f", CACurrentMediaTime())
                adapter.settle()
                self.link?.invalidate()
@@ -318,13 +449,25 @@ final class CoreBenchmark: NSObject
          }
          if elapsed < warmup
          {
-            try driveActive(time: elapsed, emitMarkers: false)
+            if !resourceProfile && profile != .scrollInput {try driveActive(time: elapsed, emitMarkers: false)}
             return
          }
          if !measured
          {
             measured = true
-            adapter.reset()
+            if !resourceProfile && profile != .scrollInput {adapter.reset()}
+            (adapter as? CoreScrollInputAdapter)?.beginScrollInputMeasurement()
+            resourceTimelineStart = startTime + warmup
+            publishMotionStart()
+            if profile == .scrollInput
+            {
+               DispatchQueue.main.asyncAfter(deadline: .now() + max(0, resourceTimelineStart + active - CACurrentMediaTime()))
+               {
+                  [weak self] in
+                  guard let self, !self.settled, !self.finished else {return}
+                  self.startLink()
+               }
+            }
             generation = 0
             updates = 0
             skippedUpdates = 0
@@ -333,9 +476,11 @@ final class CoreBenchmark: NSObject
             lastStep = -1
             lastActionSegment = -1
             os_signpost(.begin, log: log, name: "CoreRun", "source=%{public}.9f", CACurrentMediaTime())
+            CoreTraceStart.postRunBegin(runID: runID)
          }
          let time = elapsed - warmup
          try driveActive(time: time)
+         if resourceProfile {scheduleResourceTick(time, duration: active)}
    }
 
    private func tickEnergy(_ link: CADisplayLink)
@@ -351,8 +496,16 @@ final class CoreBenchmark: NSObject
          do
          {
             let elapsed = CACurrentMediaTime() - phaseStartedAt
-            try driveActive(time: elapsed, emitMarkers: false)
-            pauseEnergyLinkUntilNextWakeup(after: elapsed)
+            if resourceProfile && phase == "CoreRun"
+            {
+               try driveActive(time: elapsed, emitMarkers: false)
+               scheduleResourceTick(elapsed, duration: 120)
+            }
+            else if !resourceProfile && (profile != .scrollInput || phase == "CoreRun")
+            {
+               try driveActive(time: elapsed, emitMarkers: false)
+               if profile != .scrollInput {pauseEnergyLinkUntilNextWakeup(after: elapsed)}
+            }
          }
          catch {finish(error: String(describing: error))}
       case "CoreControlBefore", "CoreControlAfter":
@@ -376,24 +529,31 @@ final class CoreBenchmark: NSObject
       switch next
       {
       case "CoreWarmup":
-         adapter.reset()
+         if !resourceProfile && profile != .scrollInput {adapter.reset()}
+         else {link?.invalidate(); link = nil}
          scheduleEnergyPhaseEnd(after: 30) {[weak self] in self?.beginEnergyPhase("CoreControlBefore")}
       case "CoreControlBefore":
          do
          {
-            adapter.reset()
-            try adapter.renderControl(time: 0, generation: 0)
+            if !resourceProfile && profile != .scrollInput
+            {
+               adapter.reset()
+               try adapter.renderControl(time: 0, generation: 0)
+            }
          }
          catch
          {
             finish(error: String(describing: error))
             return
          }
-         if adapter.nextControlWakeup(after: 0).isFinite {startLink()}
+         if !resourceProfile && profile != .scrollInput && adapter.nextControlWakeup(after: 0).isFinite {startLink()}
          else {link?.invalidate(); link = nil}
          scheduleEnergyPhaseEnd(after: 30) {[weak self] in self?.beginEnergyPhase("CoreRun")}
       case "CoreRun":
-         adapter.reset()
+         if !resourceProfile && profile != .scrollInput {adapter.reset()}
+         (adapter as? CoreScrollInputAdapter)?.beginScrollInputMeasurement()
+         resourceTimelineStart = phaseStartedAt
+         measured = true
          generation = 0
          lastStep = -1
          lastActionSegment = -1
@@ -402,8 +562,11 @@ final class CoreBenchmark: NSObject
          refresh120 = 0
          refreshOther = 0
          startLink()
+         CoreTraceStart.postRunBegin(runID: runID)
          scheduleEnergyPhaseEnd(after: 120) {[weak self] in self?.beginEnergyPhase("CoreDrain")}
       case "CoreDrain":
+         settled = true
+         if resourceProfile {resourcePhases.finish(sample: false)}
          link?.invalidate()
          link = nil
          adapter.settle()
@@ -411,15 +574,18 @@ final class CoreBenchmark: NSObject
       case "CoreControlAfter":
          do
          {
-            adapter.reset()
-            try adapter.renderControl(time: 0, generation: 0)
+            if !resourceProfile && profile != .scrollInput
+            {
+               adapter.reset()
+               try adapter.renderControl(time: 0, generation: 0)
+            }
          }
          catch
          {
             finish(error: String(describing: error))
             return
          }
-         if adapter.nextControlWakeup(after: 0).isFinite {startLink()}
+         if !resourceProfile && profile != .scrollInput && adapter.nextControlWakeup(after: 0).isFinite {startLink()}
          else {link?.invalidate(); link = nil}
          scheduleEnergyPhaseEnd(after: 30) {[weak self] in self?.finish(error: "")}
       default:
@@ -506,6 +672,44 @@ final class CoreBenchmark: NSObject
    {
       if abs((link!.targetTimestamp - link!.timestamp) - 1.0 / 120.0) < 0.001 {refresh120 += 1}
       else {refreshOther += 1}
+      if resourceProfile
+      {
+         let duration = mode == .energy ? 120.0 : (mode == .diagnostic ? 60.0 : 20.0)
+         let step = CorePhaseStep.current(profile, time, duration: duration)
+         resourcePhases.enter(step, sample: mode != .energy)
+         defer {if writeReviewPhases {publishReviewPhase(step)}}
+         guard step.sequence > resourcePhases.lastSequence, step.expected > 0 else {return}
+         skippedUpdates += step.sequence - resourcePhases.lastSequence - 1
+         generation += 1
+         let drawTime: Double
+         if profile == .imagesLifecycle
+         {
+            guard let images = adapter as? CoreImageLifecycle else {throw CoreProbeError.renderer}
+            let requested = CACurrentMediaTime()
+            if coldOpenRequest == nil {coldOpenRequest = requested}
+            imageRequests[step.name] = requested
+            imageGenerations[step.name] = generation
+            try images.selectImagePage(step.page)
+            selectedZoom = false
+            drawTime = 0
+         }
+         else {drawTime = (Double(step.sequence) + 0.01) / 10}
+         try renderResource(time: drawTime, deadline: resourceTimelineStart + step.deadline, emitMarkers: emitMarkers)
+         if profile == .imagesLifecycle && firstImageSubmitted == nil {firstImageSubmitted = CACurrentMediaTime()}
+         resourcePhases.submitted(step.sequence)
+         return
+      }
+      if profile == .scrollInput
+      {
+         guard let input = adapter as? CoreScrollInputAdapter else {throw CoreProbeError.renderer}
+         if try input.advanceScrollInput(timestamp: CACurrentMediaTime(), generation: generation + 1)
+         {
+            generation += 1
+            updates += 1
+         }
+         if !input.wantsScrollFrame {link?.invalidate(); link = nil}
+         return
+      }
       let previousGeneration = generation
       if caseName == "text" || caseName == "local"
       {
@@ -527,7 +731,7 @@ final class CoreBenchmark: NSObject
       let scheduled = caseName == "text" || caseName == "local"
          ? (mode == .energy ? phaseStartedAt : startTime + 5) + Double(lastStep) / 10
          : CACurrentMediaTime()
-      if mode == .diagnostic, measured, caseName.hasPrefix("visual-")
+      if mode != .energy, measured, caseName.hasPrefix("visual-")
       {
          let segment = Int(floor(max(0, time) / 2))
          if segment != lastActionSegment
@@ -540,6 +744,52 @@ final class CoreBenchmark: NSObject
       if emitMarkers {os_signpost(.event, log: log, name: "CoreMutation", "generation=%{public}llu scheduled=%{public}.9f source=%{public}.9f", generation, scheduled, CACurrentMediaTime())}
       try adapter.render(time: time, generation: generation)
       if emitMarkers {os_signpost(.event, log: log, name: "CoreSubmitted", "generation=%{public}llu", generation)}
+   }
+
+   private func publishReviewPhase(_ step: CorePhaseStep)
+   {
+      let key = "\(step.cycle)-\(step.name)"
+      guard reviewPhase != key else {return}
+      reviewPhase = key
+      let marker: [String: Any] = ["run_id": runID, "profile": profile.rawValue, "phase": step.name,
+         "cycle": step.cycle, "generation": generation, "started": CACurrentMediaTime()]
+      do
+      {
+         let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+         try JSONSerialization.data(withJSONObject: marker).write(to: root.appendingPathComponent("core-phase.json"), options: .atomic)
+      }
+      catch {finish(error: String(describing: error))}
+   }
+
+   private func renderResource(time: Double, deadline: Double, emitMarkers: Bool) throws
+   {
+      if emitMarkers {os_signpost(.event, log: log, name: "CoreMutation", "generation=%{public}llu scheduled=%{public}.9f source=%{public}.9f", generation, deadline, CACurrentMediaTime())}
+      try adapter.render(time: time, generation: generation)
+      updates += 1
+      if emitMarkers {os_signpost(.event, log: log, name: "CoreSubmitted", "generation=%{public}llu", generation)}
+   }
+
+   private func scheduleResourceTick(_ time: Double, duration: Double)
+   {
+      let step = CorePhaseStep.current(profile, time, duration: duration)
+      let deadline = resourceTimelineStart + step.next
+      let delay = deadline - CACurrentMediaTime()
+      guard delay > 0.025 else {return}
+      link?.invalidate()
+      link = nil
+      if step.expected == 0 {resourcePhases.observeIdle((CACurrentMediaTime() - resourceTimelineStart - step.start) * 1000)}
+      if mode == .energy && step.next >= duration {return}
+      activeWakeTimer?.invalidate()
+      let timer = Timer(timeInterval: delay, repeats: false)
+      {
+         [weak self] _ in
+         guard let self, !self.finished else {return}
+         self.activeWakeTimer = nil
+         self.startLink()
+      }
+      timer.tolerance = 0
+      activeWakeTimer = timer
+      RunLoop.main.add(timer, forMode: .common)
    }
 
    private func transition(to next: String)
@@ -625,9 +875,11 @@ final class CoreBenchmark: NSObject
       energyThermalObserver = nil
    }
 
+   private var samplesFootprint: Bool {checkpoint == nil && mode != .energy}
+
    private func startDiagnosticMemorySampling()
    {
-      guard mode == .diagnostic else {return}
+      guard samplesFootprint else {return}
       diagnosticMemoryTimer?.invalidate()
       let timer = Timer(timeInterval: 1, repeats: true)
       {
@@ -641,7 +893,7 @@ final class CoreBenchmark: NSObject
 
    private func samplePhysicalMemory()
    {
-      guard measured, CACurrentMediaTime() < startTime + 65 else {return}
+      guard measured, !settled, !finished else {return}
       var info = task_vm_info_data_t()
       var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
       let result = withUnsafeMutablePointer(to: &info)
@@ -653,6 +905,7 @@ final class CoreBenchmark: NSObject
       }
       guard result == KERN_SUCCESS else {return}
       let bytes = UInt64(info.phys_footprint)
+      resourcePhases.sampleFootprint(bytes)
       sampledPhysicalMemoryPeak = max(sampledPhysicalMemoryPeak, bytes)
       os_signpost(.event, log: log, name: "CoreMemory", "bytes=%{public}llu source=%{public}.9f", bytes, CACurrentMediaTime())
    }
@@ -702,11 +955,11 @@ final class CoreBenchmark: NSObject
 
    private func writeResult(status: String, error: String)
    {
-      let result: [String: Any] = [
+      var result: [String: Any] = [
          "schema_version": 1, "status": status, "error": error, "case": caseName,
          "run_id": runID, "mode": mode.rawValue,
          "updates": updates, "skipped_updates": skippedUpdates,
-         "warmup_seconds": mode == .energy ? 30 : 5,
+         "warmup_seconds": mode == .energy ? 30 : timedWarmup,
          "measured_seconds": mode == .energy ? 120 : (mode == .diagnostic ? 60 : 20),
          "settled_seconds": mode == .energy ? 10 : 5,
          "control_before_seconds": mode == .energy ? 30 : 0,
@@ -723,13 +976,41 @@ final class CoreBenchmark: NSObject
          "low_power_mode_at_end": ProcessInfo.processInfo.isLowPowerModeEnabled,
          "checkpoint": checkpoint.map {$0 as Any} ?? NSNull(),
          "sampled_physical_memory_peak_bytes": sampledPhysicalMemoryPeak,
-         "physical_memory_sampling": mode == .diagnostic ? "1hz-task-vm-info-phys-footprint-sampled" : "disabled",
+         "physical_memory_sampling": samplesFootprint ? "1hz-task-vm-info-phys-footprint-sampled" : "disabled",
          "presentation_validated": false
       ]
+      if restoreCycle {result["checkpoint_cycle_index"] = checkpointIndex}
+      result["profile"] = profile.rawValue
+      if resourceProfile {result["resource_phases"] = resourcePhases.results}
+      if finished && profile == .scrollInput, var input = (adapter as? CoreScrollInputAdapter)?.scrollInputReceipt()
+      {
+         input["run_id"] = runID
+         input["profile"] = profile.rawValue
+         result["scroll_input"] = input
+      }
+      if let coldOpenRequest, let firstImageSubmitted
+      {
+         result["image_generations"] = imageGenerations
+         result["image_request_uptimes"] = imageRequests
+         result["image_open_requested_uptime"] = coldOpenRequest
+         result["first_image_submitted_uptime"] = firstImageSubmitted
+         result["fresh_screen_open_to_first_submission_ms"] = (firstImageSubmitted - coldOpenRequest) * 1000
+         result["first_input_accepted_ms"] = firstImageInput.map {($0 - coldOpenRequest) * 1000}
+         if immediateColdLaunch
+         {
+            result["entry_uptime"] = CoreLaunchClock.entry
+            result["entry_to_first_submission_ms"] = (firstImageSubmitted - CoreLaunchClock.entry) * 1000
+            result["entry_to_first_accepted_input_ms"] = firstImageInput.map {($0 - CoreLaunchClock.entry) * 1000}
+         }
+      }
       do
       {
          let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
          let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
+         if let input = result["scroll_input"]
+         {
+            try JSONSerialization.data(withJSONObject: input).write(to: root.appendingPathComponent("scroll-input-receipt.json"), options: .atomic)
+         }
          try data.write(to: root.appendingPathComponent("core-result.json"), options: .atomic)
       }
       catch {os_signpost(.event, log: log, name: "CoreArtifactFailure")}

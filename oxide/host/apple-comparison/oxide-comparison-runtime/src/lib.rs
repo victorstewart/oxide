@@ -15,6 +15,7 @@ use oxide_renderer_api::Renderer;
 use oxide_renderer_metal as metal;
 use oxide_text as text;
 use oxide_ui_core as ui;
+use oxide_platform_api::{PointerDevice, TouchEvent, TouchId, TouchPhase};
 use ui::elements::{Button, ButtonState, ImageFit, ImageView, Label, TextCtx};
 
 mod visual_controls;
@@ -141,6 +142,8 @@ struct Suite
    collection: ui::collection::CollectionView,
    animation_sequence: Option<gfx::RenderChunkSequence>,
    retained: Option<RetainedSuite>,
+   interaction_scroll: Option<ui::VerticalScrollSurface>,
+   interaction_events: u64,
 }
 
 struct RetainedSuite
@@ -260,6 +263,69 @@ pub unsafe extern "C" fn oxide_core_draw(drawable: *mut c_void, values: *const f
    submit(runtime, drawable, None)
 }
 
+/// Draws the shared opaque-tile comparison scene into a live host drawable.
+/// The host owns only display pacing and supplies the same eight-tile palette
+/// changes to this and the Core Animation control.
+fn tile_solid(builder: &mut ui::DrawListBuilder, rect: gfx::RectF, color: gfx::Color)
+{
+   let list = builder.drawlist_mut();
+   let vertex_offset = list.vertices.len() as u32;
+   let index_offset = list.indices.len() as u32;
+   list.vertices.extend_from_slice(&[
+      gfx::Vertex {x: rect.x, y: rect.y, u: 0.0, v: 0.0, rgba: 0},
+      gfx::Vertex {x: rect.x + rect.w, y: rect.y, u: 0.0, v: 0.0, rgba: 0},
+      gfx::Vertex {x: rect.x, y: rect.y + rect.h, u: 0.0, v: 0.0, rgba: 0},
+      gfx::Vertex {x: rect.x + rect.w, y: rect.y + rect.h, u: 0.0, v: 0.0, rgba: 0},
+   ]);
+   list.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+   builder.solid(gfx::VertexSpan {offset: vertex_offset, len: 4}, gfx::IndexSpan {offset: index_offset, len: 6}, color);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn oxide_tile_draw(drawable: *mut c_void, values: *const u8, count: usize) -> i32
+{
+   if drawable.is_null() || values.is_null() || count != 64 {return -1;}
+   let values = unsafe {std::slice::from_raw_parts(values, count)};
+   if values.iter().any(|value| *value > 7) {return -2;}
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -3;};
+   runtime.builder.clear();
+   tile_solid(&mut runtime.builder, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), gfx::Color::from_srgba(0.0, 0.0, 0.0, 1.0));
+   for (index, value) in values.iter().enumerate()
+   {
+      let group = index / 16;
+      let local = index % 16;
+      let x = (if group % 2 == 0 {18.0} else {206.0}) + (local % 4) as f32 * 39.0;
+      let y = (if group < 2 {28.0} else {438.0}) + (local / 4) as f32 * 92.0;
+      let color = *value;
+      tile_solid(&mut runtime.builder, gfx::RectF::new(x, y, 48.0, 56.0), gfx::Color::from_srgba(
+         f32::from((color & 4) != 0), f32::from((color & 2) != 0), f32::from((color & 1) != 0), 1.0));
+   }
+   submit(runtime, drawable, None)
+}
+
+#[cfg(feature = "native-measurement")]
+#[no_mangle]
+pub unsafe extern "C" fn oxide_tile_capture(drawable: *mut c_void, path: *const c_char) -> i32
+{
+   if path.is_null() {return -1;}
+   let Ok(path) = unsafe {CStr::from_ptr(path)}.to_str() else {return -2;};
+   match unsafe {native_capture_drawable(drawable, std::path::Path::new(path))}
+   {
+      Ok(()) => 0,
+      Err(_) => -3,
+   }
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_tile_resize(width: u32, height: u32, scale: f32) -> i32
+{
+   if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {return -1;}
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -2;};
+   i32::from(runtime.renderer.resize(width, height, scale).is_err()) * -3
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: u8) -> i32
 {
@@ -277,6 +343,8 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
       runtime.suite = None;
       return if runtime.visual.is_some() {0} else {-5};
    }
+   let lifecycle = name == "images-lifecycle";
+   let name = if lifecycle {"images"} else {name};
    let Some(case) = Case::parse(name) else {return -2;};
    let Ok(fixture) = serde_json::from_str::<Fixture>(FIXTURE) else {return -3;};
    if fixture.color_space != "srgb" || fixture.compositing != "srgb-source-over" {return -3;}
@@ -284,15 +352,8 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
    if slot.is_none() {*slot = new_runtime().ok();}
    let Some(runtime) = slot.as_mut() else {return -4;};
    let font_id = case.uses_text().then(|| runtime.text.fonts.add_font(text::Font::from_static_bytes(FONT_BYTES)));
-   let source_images = if matches!(case, Case::Shapes) {&[][..]} else {&IMAGE_BYTES[..]};
-   let mut images = Vec::with_capacity(source_images.len());
-   for bytes in source_images
-   {
-      let Ok((pixels, width, height)) = decode_png(bytes) else {return -5;};
-      let handle = runtime.renderer.image_create_rgba8_immutable(width, height, &pixels, width as usize * 4, true);
-      if handle.0 == 0 {return -6;}
-      images.push(Image {handle, width, height});
-   }
+   let source_images = if lifecycle || matches!(case, Case::Shapes) {&[][..]} else {&IMAGE_BYTES[..]};
+   let Ok(images) = load_image_page(&mut runtime.renderer, source_images) else {return -5;};
    let collection = ui::collection::CollectionView::new(ui::collection::CollectionMode::VerticalGrid {col_width: fixture.viewport[0] as f32, spacing: 0.0});
    let (text_labels, local_labels, card_labels, row_labels) = font_id.map(|font|
    {
@@ -316,6 +377,7 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
       last_text_step: None, last_local_step: None, text_labels, local_labels, buttons,
       button_states: (0..fixture.local.count).map(|_| ButtonState::default()).collect(),
       card_labels, row_labels, collection, fixture, images, animation_sequence: None, retained: None,
+      interaction_scroll: None, interaction_events: 0,
    });
    if let Some(font) = font_id {warm_glyphs(runtime, font);}
    if matches!(case, Case::Animation) && prepare_animation(runtime).is_err() {return -7;}
@@ -330,6 +392,77 @@ pub unsafe extern "C" fn oxide_core_suite_draw(drawable: *mut c_void, time: f64,
    let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
    let Some(runtime) = slot.as_mut() else {return -2;};
    suite_draw(runtime, drawable, time, generation)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_scroll_input_init() -> i32
+{
+   let result = unsafe {oxide_core_suite_init(c"scroll".as_ptr(), 0)};
+   if result != 0 {return result;}
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -1;};
+   let Some(suite) = runtime.suite.as_mut() else {return -2;};
+   if !matches!(suite.case, Case::Scroll) {return -3;}
+   let content_extent = suite.fixture.scroll.count as f32 * suite.fixture.scroll.row_height;
+   suite.interaction_scroll = Some(ui::VerticalScrollSurface::new(content_extent, suite.fixture.viewport[1] as f32));
+   suite.interaction_events = 0;
+   0
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_scroll_input_touch(id: u64, phase: u32, x: f32, y: f32, timestamp_ns: u64) -> i32
+{
+   let phase = match phase
+   {
+      0 => TouchPhase::Start,
+      1 => TouchPhase::Move,
+      2 => TouchPhase::End,
+      3 => TouchPhase::Cancel,
+      _ => return -1,
+   };
+   if !x.is_finite() || !y.is_finite() || timestamp_ns == 0 {return -2;}
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -3;};
+   let Some(suite) = runtime.suite.as_mut() else {return -4;};
+   let Some(surface) = suite.interaction_scroll.as_mut() else {return -5;};
+   surface.input_touch(&TouchEvent {id: TouchId(id), phase, timestamp_ns, x, y, pressure: None, tilt: None, device: PointerDevice::Finger});
+   suite.interaction_events = suite.interaction_events.saturating_add(1);
+   0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn oxide_core_scroll_input_draw(drawable: *mut c_void, timestamp_ns: u64) -> i32
+{
+   if drawable.is_null() || timestamp_ns == 0 {return -1;}
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -2;};
+   let timer = native_frame_timer(runtime);
+   let Some(suite) = runtime.suite.as_mut() else {return -3;};
+   let Some(surface) = suite.interaction_scroll.as_mut() else {return -4;};
+   surface.advance_to(timestamp_ns);
+   render_interaction_scroll(runtime);
+   submit(runtime, drawable, timer)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_scroll_input_offset() -> f32
+{
+   let slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   slot.as_ref().and_then(|runtime| runtime.suite.as_ref()).and_then(|suite| suite.interaction_scroll.as_ref()).map_or(f32::NAN, ui::VerticalScrollSurface::offset)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_scroll_input_event_count() -> u64
+{
+   let slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   slot.as_ref().and_then(|runtime| runtime.suite.as_ref()).map_or(0, |suite| suite.interaction_events)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_scroll_input_wants_frame() -> i32
+{
+   let slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   i32::from(slot.as_ref().and_then(|runtime| runtime.suite.as_ref()).and_then(|suite| suite.interaction_scroll.as_ref()).is_some_and(ui::VerticalScrollSurface::wants_next_frame))
 }
 
 fn suite_draw(runtime: &mut Runtime, drawable: *mut c_void, time: f64, generation: u64) -> i32
@@ -955,6 +1088,7 @@ fn image(image: &Image, rect: gfx::RectF, alpha: f32, builder: &mut ui::DrawList
 
 fn draw_images(suite: &Suite, time: f64, builder: &mut ui::DrawListBuilder)
 {
+   if suite.images.is_empty() {return;}
    let spec = &suite.fixture.images_case;
    for index in 0..spec.count
    {
@@ -1063,10 +1197,65 @@ fn draw_scroll(suite: &mut Suite, time: f64, scale: f32, text: &mut TextCtx, ren
    suite.collection.layout_and_render(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), &mut measure, &mut cells, builder);
 }
 
+fn render_interaction_scroll(runtime: &mut Runtime)
+{
+   let Runtime {raster_scale, renderer, builder, text, suite, ..} = runtime;
+   let suite = suite.as_mut().unwrap();
+   let offset = suite.interaction_scroll.as_ref().unwrap().offset();
+   builder.clear();
+   builder.rrect(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), [0.0; 4], rgba([1.0; 4]));
+   text.begin_frame_at_scale(*raster_scale);
+   suite.collection.set_count(suite.fixture.scroll.count);
+   suite.collection.set_scroll(offset);
+   let mut measure = ScrollMeasure {row_height: suite.fixture.scroll.row_height};
+   let mut cells = ScrollRenderer {scale: *raster_scale, fixture: &suite.fixture, images: &suite.images, labels: &suite.row_labels, text, renderer};
+   suite.collection.layout_and_render(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), &mut measure, &mut cells, builder);
+   text.finish_frame(&mut MtlUploader {renderer}, builder);
+}
+
 // Fixture numbers are sRGB; renderer Color values remain linear.
 fn rgba(value: [f32; 4]) -> gfx::Color {gfx::Color::from_srgba(value[0], value[1], value[2], value[3])}
 fn rect_i(value: [f32; 4]) -> gfx::RectI {gfx::RectI::new(value[0].round() as i32, value[1].round() as i32, value[2].round() as i32, value[3].round() as i32)}
 fn offset(origin: [f32; 2], value: [f32; 4]) -> gfx::RectF {gfx::RectF::new(origin[0] + value[0], origin[1] + value[1], value[2], value[3])}
+
+fn load_image_page(renderer: &mut metal::MetalRenderer, assets: &[&[u8]]) -> Result<Vec<Image>, ()>
+{
+   let mut images = Vec::<Image>::with_capacity(assets.len());
+   for bytes in assets
+   {
+      if let Ok((pixels, width, height)) = decode_png(bytes)
+      {
+         let handle = renderer.image_create_rgba8_immutable(width, height, &pixels, width as usize * 4, true);
+         if handle.0 != 0
+         {
+            images.push(Image {handle, width, height});
+            continue;
+         }
+      }
+      for image in images {renderer.image_release(image.handle);}
+      return Err(());
+   }
+   Ok(images)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_core_suite_image_page(page: i32) -> i32
+{
+   let assets = match page
+   {
+      -1 => &IMAGE_BYTES[0..0],
+      0 => &IMAGE_BYTES[..2],
+      1 => &IMAGE_BYTES[2..],
+      _ => return -1,
+   };
+   let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
+   let Some(runtime) = slot.as_mut() else {return -2;};
+   let Some(suite) = runtime.suite.as_mut() else {return -2;};
+   if !matches!(suite.case, Case::Images) {return -3;}
+   let Ok(images) = load_image_page(&mut runtime.renderer, assets) else {return -4;};
+   for old in std::mem::replace(&mut suite.images, images) {runtime.renderer.image_release(old.handle);}
+   0
+}
 
 fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), ()>
 {
