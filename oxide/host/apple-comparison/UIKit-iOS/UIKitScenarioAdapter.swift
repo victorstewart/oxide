@@ -9,7 +9,7 @@ func makeCoreSuiteAdapter(window: UIWindow, caseName: String, checkpoint: Bool) 
    {
       return try UIKitVisualBoards(window: window, caseName: caseName, checkpoint: checkpoint)
    }
-   let resources = try CoreResources.load()
+   let resources = try CoreResources.load(caseName: caseName)
    return UIKitCoreSuite(window: window, caseName: caseName, checkpoint: checkpoint, resources: resources)
 }
 
@@ -19,7 +19,7 @@ private struct CoreResources
    let font: UIFont
    let images: [UIImage]
 
-   static func load() throws -> CoreResources
+   static func load(caseName: String) throws -> CoreResources
    {
       guard let jsonURL = Bundle.main.url(forResource: "core", withExtension: "json") else
       {
@@ -31,7 +31,24 @@ private struct CoreResources
       {
          throw NSError(domain: "CoreSuite", code: 6, userInfo: [NSLocalizedDescriptionKey: "Unsupported fixture color contract"])
       }
-      let fontParts = spec.font.split(separator: ".", maxSplits: 1).map(String.init)
+      let font = try ["shapes", "images"].contains(caseName) ? UIFont.systemFont(ofSize: 14) : loadFont(spec.font)
+      let imageNames = caseName == "shapes" ? [] : spec.images
+      let images = try imageNames.map
+      {
+         name -> UIImage in
+         let parts = name.split(separator: ".", maxSplits: 1).map(String.init)
+         guard parts.count == 2, let image = UIImage(named: name) ?? Bundle.main.path(forResource: parts[0], ofType: parts[1]).flatMap(UIImage.init(contentsOfFile:)) else
+         {
+            throw NSError(domain: "CoreSuite", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing bundled \(name)"])
+         }
+         return image
+      }
+      return CoreResources(spec: spec, font: font, images: images)
+   }
+
+   private static func loadFont(_ asset: String) throws -> UIFont
+   {
+      let fontParts = asset.split(separator: ".", maxSplits: 1).map(String.init)
       guard fontParts.count == 2,
             let fontURL = Bundle.main.url(forResource: fontParts[0], withExtension: fontParts[1]),
             let provider = CGDataProvider(url: fontURL as CFURL),
@@ -49,17 +66,7 @@ private struct CoreResources
       {
          throw NSError(domain: "CoreSuite", code: 4, userInfo: [NSLocalizedDescriptionKey: "Unable to load bundled Noto Sans"])
       }
-      let images = try spec.images.map
-      {
-         name -> UIImage in
-         let parts = name.split(separator: ".", maxSplits: 1).map(String.init)
-         guard parts.count == 2, let image = UIImage(named: name) ?? Bundle.main.path(forResource: parts[0], ofType: parts[1]).flatMap(UIImage.init(contentsOfFile:)) else
-         {
-            throw NSError(domain: "CoreSuite", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing bundled \(name)"])
-         }
-         return image
-      }
-      return CoreResources(spec: spec, font: font, images: images)
+      return font
    }
 }
 

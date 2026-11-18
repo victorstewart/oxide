@@ -313,8 +313,16 @@ fn native_offscreen_smokes_all_cases_and_preserves_text_local_checkpoint_pixels(
    native_set_retained_text_enabled(true);
    for name in NATIVE_CASES
    {
+      let atlas_before = RUNTIME.get().unwrap().lock().unwrap().as_ref().unwrap().text.atlas_handle;
       native_init(name, false);
       let (width, height, pixels) = native_offscreen_pixels(0.0, 1);
+      if matches!(*name, "shapes" | "images")
+      {
+         let slot = RUNTIME.get().unwrap().lock().unwrap();
+         let runtime = slot.as_ref().unwrap();
+         assert_eq!(runtime.text.atlas_handle, atlas_before, "{name} allocated an unused glyph atlas");
+         assert_eq!(runtime.suite.as_ref().unwrap().images.len(), if *name == "images" {IMAGE_BYTES.len()} else {0});
+      }
       assert_eq!((width, height), (1_170, 2_532), "{name} offscreen dimensions");
       assert!(pixels.iter().any(|pixel| *pixel != 0), "{name} offscreen target was empty");
    }

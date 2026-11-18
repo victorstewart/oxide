@@ -97,6 +97,11 @@ enum Case {Shapes, Text, Local, Images, Animation, Scroll}
 
 impl Case
 {
+   fn uses_text(self) -> bool
+   {
+      !matches!(self, Self::Shapes | Self::Images)
+   }
+
    fn parse(name: &str) -> Option<Self>
    {
       match name
@@ -278,9 +283,10 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
    let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
    if slot.is_none() {*slot = new_runtime().ok();}
    let Some(runtime) = slot.as_mut() else {return -4;};
-   let font_id = runtime.text.fonts.add_font(text::Font::from_static_bytes(FONT_BYTES));
-   let mut images = Vec::with_capacity(4);
-   for bytes in IMAGE_BYTES
+   let font_id = case.uses_text().then(|| runtime.text.fonts.add_font(text::Font::from_static_bytes(FONT_BYTES)));
+   let source_images = if matches!(case, Case::Shapes) {&[][..]} else {&IMAGE_BYTES[..]};
+   let mut images = Vec::with_capacity(source_images.len());
+   for bytes in source_images
    {
       let Ok((pixels, width, height)) = decode_png(bytes) else {return -5;};
       let handle = runtime.renderer.image_create_rgba8_immutable(width, height, &pixels, width as usize * 4, true);
@@ -288,10 +294,15 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
       images.push(Image {handle, width, height});
    }
    let collection = ui::collection::CollectionView::new(ui::collection::CollectionMode::VerticalGrid {col_width: fixture.viewport[0] as f32, spacing: 0.0});
-   let text_labels = labels(&fixture.text.template, fixture.text.count, font_id, fixture.text.font_size, fixture.text_color, false);
-   let local_labels = labels(&fixture.local.template, fixture.local.count, font_id, fixture.local.font_size, fixture.text_color, false);
-   let card_labels = labels(&fixture.animation.template, fixture.animation.count, font_id, fixture.animation.font_size, fixture.text_color, false);
-   let row_labels = labels(&fixture.scroll.template, fixture.scroll.count, font_id, fixture.scroll.font_size, fixture.text_color, true);
+   let (text_labels, local_labels, card_labels, row_labels) = font_id.map(|font|
+   {
+      (
+         labels(&fixture.text.template, fixture.text.count, font, fixture.text.font_size, fixture.text_color, false),
+         labels(&fixture.local.template, fixture.local.count, font, fixture.local.font_size, fixture.text_color, false),
+         labels(&fixture.animation.template, fixture.animation.count, font, fixture.animation.font_size, fixture.text_color, false),
+         labels(&fixture.scroll.template, fixture.scroll.count, font, fixture.scroll.font_size, fixture.text_color, true),
+      )
+   }).unwrap_or_default();
    let buttons = (0..fixture.local.count).map(|_| Button {
       text: fixture.local.button_title.clone(),
       style: ui::elements::ButtonStyle {text_px: fixture.local.font_size, color: rgba(fixture.local.button_color), ..Default::default()},
@@ -306,7 +317,7 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
       button_states: (0..fixture.local.count).map(|_| ButtonState::default()).collect(),
       card_labels, row_labels, collection, fixture, images, animation_sequence: None, retained: None,
    });
-   warm_glyphs(runtime, font_id);
+   if let Some(font) = font_id {warm_glyphs(runtime, font);}
    if matches!(case, Case::Animation) && prepare_animation(runtime).is_err() {return -7;}
    if matches!(case, Case::Text | Case::Local) && retained_text_enabled() && prepare_retained_suite(runtime).is_err() {return -8;}
    0
@@ -670,7 +681,7 @@ fn render_suite(runtime: &mut Runtime, time: f64, generation: u64)
    let suite = suite.as_mut().unwrap();
    builder.clear();
    builder.rrect(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), [0.0; 4], rgba([1.0; 4]));
-   text.begin_frame_at_scale(*raster_scale);
+   if suite.case.uses_text() {text.begin_frame_at_scale(*raster_scale);}
    match suite.case
    {
       Case::Shapes => draw_shapes(suite, time, generation, builder),
@@ -680,7 +691,7 @@ fn render_suite(runtime: &mut Runtime, time: f64, generation: u64)
       Case::Scroll => draw_scroll(suite, time, *raster_scale, text, renderer, builder),
       Case::Animation => unreachable!("animation uses retained chunks"),
    }
-   text.finish_frame(&mut MtlUploader {renderer}, builder);
+   if suite.case.uses_text() {text.finish_frame(&mut MtlUploader {renderer}, builder);}
 }
 
 fn draw_shapes(suite: &mut Suite, time: f64, generation: u64, builder: &mut ui::DrawListBuilder)
