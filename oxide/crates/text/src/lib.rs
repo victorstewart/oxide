@@ -7,6 +7,7 @@
     clippy::cast_precision_loss
 )]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -31,7 +32,7 @@ self_cell!
 {
    struct CachedRbFace
    {
-      owner: std::sync::Arc<Vec<u8>>,
+      owner: std::sync::Arc<Cow<'static, [u8]>>,
 
       #[covariant]
       dependent: RbFace,
@@ -80,6 +81,17 @@ mod variation_cache_tests
    }
 
    #[test]
+   fn bundled_font_variations_borrow_the_original_storage()
+   {
+      let regular = Font::from_static_bytes(VARIABLE_FONT);
+      let bold = Font::from_static_bytes_with_variations(VARIABLE_FONT, &[FontVariation {tag: *b"wght", value: 700.0}]);
+      assert_eq!(regular.data.as_ptr(), VARIABLE_FONT.as_ptr());
+      assert_eq!(bold.data.as_ptr(), VARIABLE_FONT.as_ptr());
+      assert!(regular.supports_cluster("A"));
+      assert!(bold.supports_cluster("A"));
+   }
+
+   #[test]
    fn rustybuzz_face_is_reused()
    {
       fn assert_font_thread_traits<T: Send + Sync>()
@@ -115,7 +127,7 @@ pub struct FontVariation
 }
 
 pub struct Font {
-    data: std::sync::Arc<Vec<u8>>,
+    data: std::sync::Arc<Cow<'static, [u8]>>,
     parsed: Option<ParsedFont>,
     variations: Box<[RbVariation]>,
     rb_face: Option<CachedRbFace>,
@@ -139,6 +151,25 @@ impl Font {
 
     #[must_use]
     pub fn from_bytes_with_variations(data: Vec<u8>, variations: &[FontVariation]) -> Self {
+        Self::from_source(Cow::Owned(data), variations)
+    }
+
+   /// Parses a bundled font directly from its immutable bytes.
+   #[must_use]
+   pub fn from_static_bytes(data: &'static [u8]) -> Self
+   {
+      Self::from_source(Cow::Borrowed(data), &[])
+   }
+
+   /// Parses a bundled font at the specified variation coordinates.
+   #[must_use]
+   pub fn from_static_bytes_with_variations(data: &'static [u8], variations: &[FontVariation]) -> Self
+   {
+      Self::from_source(Cow::Borrowed(data), variations)
+   }
+
+   fn from_source(data: Cow<'static, [u8]>, variations: &[FontVariation]) -> Self
+   {
         let data = std::sync::Arc::new(data);
         let parsed = FontRef::from_index(&data, 0).map(|font| ParsedFont {
             swash_offset: font.offset,
@@ -149,7 +180,7 @@ impl Font {
             value: variation.value,
         }).collect();
         let rb_face = CachedRbFace::try_new(std::sync::Arc::clone(&data), |data| {
-           let mut face = RbFace::from_slice(data.as_slice(), 0).ok_or(())?;
+           let mut face = RbFace::from_slice(data, 0).ok_or(())?;
            if !variations.is_empty()
            {
               face.set_variations(&variations);

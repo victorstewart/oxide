@@ -9,7 +9,6 @@ use ui::elements::{TextInput, TextInputState, TextInputStyle};
 use super::MtlUploader;
 
 const FIXTURE: &str = include_str!("../../fixtures/visual.json");
-const SCALE: f32 = 3.0;
 
 pub(super) struct VisualEditingEdges
 {
@@ -48,11 +47,11 @@ impl VisualEditingEdges
       }
       let input = TextInput {style: text_style(&self.fixture, self.font_id, number(&spec["font_px"])), ..Default::default()};
       let mut uploader = MtlUploader {renderer};
-      input.encode(&self.long, rect(&spec["rects"][0]), SCALE, text, &mut uploader, builder);
-      input.encode(&self.floating, rect(&spec["rects"][1]), SCALE, text, &mut uploader, builder);
-      input.encode(&self.composition, rect(&spec["rects"][2]), SCALE, text, &mut uploader, builder);
-      input.encode(&self.otp, rect(&spec["rects"][3]), SCALE, text, &mut uploader, builder);
-      input.encode(&self.otp_full, rect(&spec["rects"][4]), SCALE, text, &mut uploader, builder);
+      input.encode(&self.long, rect(&spec["rects"][0]), super::raster_scale(), text, &mut uploader, builder);
+      input.encode(&self.floating, rect(&spec["rects"][1]), super::raster_scale(), text, &mut uploader, builder);
+      input.encode(&self.composition, rect(&spec["rects"][2]), super::raster_scale(), text, &mut uploader, builder);
+      input.encode(&self.otp, rect(&spec["rects"][3]), super::raster_scale(), text, &mut uploader, builder);
+      input.encode(&self.otp_full, rect(&spec["rects"][4]), super::raster_scale(), text, &mut uploader, builder);
    }
 
    fn apply_stage(&mut self, stage: usize, spec: &Value)

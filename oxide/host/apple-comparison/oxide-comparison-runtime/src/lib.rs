@@ -155,6 +155,7 @@ struct Advance
 
 struct Runtime
 {
+   raster_scale: f32,
    renderer: metal::MetalRenderer,
    builder: ui::DrawListBuilder,
    coalesced: Vec<gfx::DrawCmd>,
@@ -167,6 +168,7 @@ struct Runtime
 }
 
 static RUNTIME: OnceLock<Mutex<Option<Runtime>>> = OnceLock::new();
+static RASTER_SCALE: OnceLock<f32> = OnceLock::new();
 #[cfg(feature = "native-measurement")]
 static RETAINED_TEXT_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -200,11 +202,30 @@ impl ui::elements::ImageUploader for MtlUploader
 
 fn new_runtime() -> Result<Runtime, ()>
 {
+   let scale = raster_scale();
    let mut renderer = metal::MetalRenderer::new_with_config_and_sdr_compositing(metal::MetalRendererConfig::visible_host(), metal::SdrCompositing::SrgbSourceOver).map_err(|_| ())?;
-   renderer.resize(1_170, 2_532, 3.0).map_err(|_| ())?;
-   Ok(Runtime {renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text: TextCtx::default(), suite: None, visual: None,
+   renderer.resize(raster_extent(390.0, scale), raster_extent(844.0, scale), scale).map_err(|_| ())?;
+   Ok(Runtime {raster_scale: scale, renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text: TextCtx::default(), suite: None, visual: None,
       visual_checkpoint: false, visual_stage: 0,
       native_measurement: native_metrics::NativeMeasurement::default()})
+}
+
+fn raster_scale() -> f32
+{
+   *RASTER_SCALE.get_or_init(|| 3.0)
+}
+
+fn raster_extent(points: f32, scale: f32) -> u32
+{
+   (points * scale).round().max(1.0) as u32
+}
+
+/// Sets the host view's backing scale before the renderer is initialized.
+#[no_mangle]
+pub extern "C" fn oxide_core_set_raster_scale(scale: f32) -> i32
+{
+   if !scale.is_finite() || scale <= 0.0 {return -1;}
+   if *RASTER_SCALE.get_or_init(|| scale) == scale {0} else {-2}
 }
 
 #[no_mangle]
@@ -257,7 +278,7 @@ pub unsafe extern "C" fn oxide_core_suite_init(name: *const c_char, checkpoint: 
    let mut slot = RUNTIME.get_or_init(|| Mutex::new(None)).lock().unwrap();
    if slot.is_none() {*slot = new_runtime().ok();}
    let Some(runtime) = slot.as_mut() else {return -4;};
-   let font_id = runtime.text.fonts.add_font(text::Font::from_bytes(FONT_BYTES.to_vec()));
+   let font_id = runtime.text.fonts.add_font(text::Font::from_static_bytes(FONT_BYTES));
    let mut images = Vec::with_capacity(4);
    for bytes in IMAGE_BYTES
    {
@@ -627,7 +648,8 @@ fn submit_snapshot(runtime: &mut Runtime, drawable: *mut c_void, snapshot: &gfx:
 fn warm_glyphs(runtime: &mut Runtime, font_id: usize)
 {
    runtime.builder.clear();
-   runtime.text.begin_frame_at_scale(3.0);
+   let scale = runtime.raster_scale;
+   runtime.text.begin_frame_at_scale(scale);
    let mut uploader = MtlUploader {renderer: &mut runtime.renderer};
    for size in [12.0, 14.0]
    {
@@ -636,7 +658,7 @@ fn warm_glyphs(runtime: &mut Runtime, font_id: usize)
          color: rgba([0.0, 0.0, 0.0, 1.0]), align: ui::elements::Align::Left,
          wrap: false, font_id, font_px: size,
       };
-      label.encode(gfx::RectF::new(0.0, 0.0, 2000.0, 60.0), 3.0, &mut runtime.text, &mut uploader, &mut runtime.builder);
+      label.encode(gfx::RectF::new(0.0, 0.0, 2000.0, 60.0), scale, &mut runtime.text, &mut uploader, &mut runtime.builder);
    }
    runtime.text.finish_frame(&mut uploader, &mut runtime.builder);
    runtime.builder.clear();
@@ -644,18 +666,18 @@ fn warm_glyphs(runtime: &mut Runtime, font_id: usize)
 
 fn render_suite(runtime: &mut Runtime, time: f64, generation: u64)
 {
-   let Runtime {renderer, builder, text, suite, ..} = runtime;
+   let Runtime {raster_scale, renderer, builder, text, suite, ..} = runtime;
    let suite = suite.as_mut().unwrap();
    builder.clear();
    builder.rrect(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), [0.0; 4], rgba([1.0; 4]));
-   text.begin_frame_at_scale(3.0);
+   text.begin_frame_at_scale(*raster_scale);
    match suite.case
    {
       Case::Shapes => draw_shapes(suite, time, generation, builder),
-      Case::Text => draw_text(suite, time, text, renderer, builder),
-      Case::Local => draw_local(suite, time, text, renderer, builder),
+      Case::Text => draw_text(suite, time, *raster_scale, text, renderer, builder),
+      Case::Local => draw_local(suite, time, *raster_scale, text, renderer, builder),
       Case::Images => draw_images(suite, time, builder),
-      Case::Scroll => draw_scroll(suite, time, text, renderer, builder),
+      Case::Scroll => draw_scroll(suite, time, *raster_scale, text, renderer, builder),
       Case::Animation => unreachable!("animation uses retained chunks"),
    }
    text.finish_frame(&mut MtlUploader {renderer}, builder);
@@ -778,36 +800,36 @@ fn decimal_width(mut value: usize) -> usize
    width
 }
 
-fn draw_text(suite: &mut Suite, time: f64, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
+fn draw_text(suite: &mut Suite, time: f64, scale: f32, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
 {
    let spec = &suite.fixture.text;
    let _ = advance(&mut suite.text_values, &mut suite.text_labels, &mut suite.last_text_step, time, spec.interval, &spec.template);
    let mut uploader = MtlUploader {renderer};
-   for index in 0..suite.text_labels.len() {encode_text_unit(suite, index, text, &mut uploader, builder);}
+   for index in 0..suite.text_labels.len() {encode_text_unit(suite, index, scale, text, &mut uploader, builder);}
 }
 
-fn draw_local(suite: &mut Suite, time: f64, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
+fn draw_local(suite: &mut Suite, time: f64, scale: f32, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
 {
    let spec = &suite.fixture.local;
    let _ = advance(&mut suite.local_values, &mut suite.local_labels, &mut suite.last_local_step, time, spec.interval, &spec.template);
    let mut uploader = MtlUploader {renderer};
-   for index in 0..spec.count {encode_local_unit(suite, index, time, text, &mut uploader, builder);}
+   for index in 0..spec.count {encode_local_unit(suite, index, time, scale, text, &mut uploader, builder);}
 }
 
-fn encode_text_unit(suite: &Suite, index: usize, text: &mut TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
+fn encode_text_unit(suite: &Suite, index: usize, scale: f32, text: &mut TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
 {
    let spec = &suite.fixture.text;
    let x = spec.origin[0] + (index % spec.columns) as f32 * spec.stride[0];
    let y = spec.origin[1] + (index / spec.columns) as f32 * spec.stride[1];
-   suite.text_labels[index].encode(gfx::RectF::new(x, y, spec.size[0], spec.size[1]), 3.0, text, uploader, builder);
+   suite.text_labels[index].encode(gfx::RectF::new(x, y, spec.size[0], spec.size[1]), scale, text, uploader, builder);
 }
 
-fn encode_local_unit(suite: &Suite, index: usize, time: f64, text: &mut TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
+fn encode_local_unit(suite: &Suite, index: usize, time: f64, scale: f32, text: &mut TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
 {
    let spec = &suite.fixture.local;
    let origin = [spec.origin[0] + (index % spec.columns) as f32 * spec.stride[0], spec.origin[1] + (index / spec.columns) as f32 * spec.stride[1]];
-   suite.local_labels[index].encode(gfx::RectF::new(origin[0], origin[1], spec.label_size[0], spec.label_size[1]), 3.0, text, uploader, builder);
-   suite.buttons[index].encode(offset(origin, spec.button_rect), 3.0, text, uploader, &suite.button_states[index], builder);
+   suite.local_labels[index].encode(gfx::RectF::new(origin[0], origin[1], spec.label_size[0], spec.label_size[1]), scale, text, uploader, builder);
+   suite.buttons[index].encode(offset(origin, spec.button_rect), scale, text, uploader, &suite.button_states[index], builder);
    ui::elements::ProgressBar {
       value: Some((suite.local_values[index] % 100) as f32 / 100.0),
       track: rgba(spec.progress_track_color), fill: rgba(spec.progress_fill_color),
@@ -817,7 +839,7 @@ fn encode_local_unit(suite: &Suite, index: usize, time: f64, text: &mut TextCtx,
 
 fn prepare_retained_suite(runtime: &mut Runtime) -> Result<(), ()>
 {
-   let Runtime {renderer, builder, text, suite, ..} = runtime;
+   let Runtime {raster_scale, renderer, builder, text, suite, ..} = runtime;
    let suite = suite.as_mut().ok_or(())?;
    let mut unit_builder = ui::DrawListBuilder::new();
    builder.clear();
@@ -828,7 +850,7 @@ fn prepare_retained_suite(runtime: &mut Runtime) -> Result<(), ()>
    let mut revisions = Vec::with_capacity(count);
    for index in 0..count
    {
-      encode_retained_unit(suite, index, 0.0, text, renderer, &mut unit_builder);
+      encode_retained_unit(suite, index, 0.0, *raster_scale, text, renderer, &mut unit_builder);
       let chunk = gfx::RenderChunk::new(gfx::RenderChunkId(10_001 + index as u64), gfx::RenderChunkRevisions {structural: 1, ..Default::default()}, unit_builder.drawlist().clone(), gfx::ChunkIndexMode::Local, &[]).map_err(|_| ())?;
       units.push(gfx::RenderChunkInstance::new(chunk, [0.0; 2]));
       revisions.push(1);
@@ -837,15 +859,15 @@ fn prepare_retained_suite(runtime: &mut Runtime) -> Result<(), ()>
    Ok(())
 }
 
-fn encode_retained_unit(suite: &Suite, index: usize, time: f64, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
+fn encode_retained_unit(suite: &Suite, index: usize, time: f64, scale: f32, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
 {
    builder.clear();
-   text.begin_frame_at_scale(3.0);
+   text.begin_frame_at_scale(scale);
    let mut uploader = MtlUploader {renderer};
    match suite.case
    {
-      Case::Text => encode_text_unit(suite, index, text, &mut uploader, builder),
-      Case::Local => encode_local_unit(suite, index, time, text, &mut uploader, builder),
+      Case::Text => encode_text_unit(suite, index, scale, text, &mut uploader, builder),
+      Case::Local => encode_local_unit(suite, index, time, scale, text, &mut uploader, builder),
       _ => unreachable!(),
    }
    text.finish_frame(&mut uploader, builder);
@@ -859,7 +881,7 @@ fn submit_retained_suite(runtime: &mut Runtime, drawable: *mut c_void, time: f64
 
 fn retained_snapshot(runtime: &mut Runtime, time: f64) -> Result<gfx::RenderSnapshot, ()>
 {
-   let Runtime {renderer, text, suite, ..} = runtime;
+   let Runtime {raster_scale, renderer, text, suite, ..} = runtime;
    let suite = suite.as_mut().unwrap();
    let advance = match suite.case
    {
@@ -876,7 +898,7 @@ fn retained_snapshot(runtime: &mut Runtime, time: f64) -> Result<gfx::RenderSnap
       {
          for index in 0..retained.units.len()
          {
-            if rebuild_retained_unit(suite, &mut retained, index, time, text, renderer).is_err()
+            if rebuild_retained_unit(suite, &mut retained, index, time, *raster_scale, text, renderer).is_err()
             {
                suite.retained = Some(retained);
                return Err(());
@@ -888,7 +910,7 @@ fn retained_snapshot(runtime: &mut Runtime, time: f64) -> Result<gfx::RenderSnap
          for step in advance.first..=advance.last
          {
             let index = step as usize % retained.units.len();
-            if rebuild_retained_unit(suite, &mut retained, index, time, text, renderer).is_err()
+            if rebuild_retained_unit(suite, &mut retained, index, time, *raster_scale, text, renderer).is_err()
             {
                suite.retained = Some(retained);
                return Err(());
@@ -904,9 +926,9 @@ fn retained_snapshot(runtime: &mut Runtime, time: f64) -> Result<gfx::RenderSnap
    snapshot.map_err(|_| ())
 }
 
-fn rebuild_retained_unit(suite: &Suite, retained: &mut RetainedSuite, index: usize, time: f64, text: &mut TextCtx, renderer: &mut metal::MetalRenderer) -> Result<(), ()>
+fn rebuild_retained_unit(suite: &Suite, retained: &mut RetainedSuite, index: usize, time: f64, scale: f32, text: &mut TextCtx, renderer: &mut metal::MetalRenderer) -> Result<(), ()>
 {
-   encode_retained_unit(suite, index, time, text, renderer, &mut retained.builder);
+   encode_retained_unit(suite, index, time, scale, text, renderer, &mut retained.builder);
    retained.revisions[index] = retained.revisions[index].wrapping_add(1).max(1);
    let chunk = gfx::RenderChunk::new(gfx::RenderChunkId(10_001 + index as u64), gfx::RenderChunkRevisions {structural: retained.revisions[index], ..Default::default()}, retained.builder.drawlist().clone(), gfx::ChunkIndexMode::Local, &[]).map_err(|_| ())?;
    retained.units[index] = gfx::RenderChunkInstance::new(chunk, [0.0; 2]);
@@ -937,7 +959,7 @@ fn draw_images(suite: &Suite, time: f64, builder: &mut ui::DrawListBuilder)
 
 fn prepare_animation(runtime: &mut Runtime) -> Result<(), ()>
 {
-   let Runtime {renderer, builder, text, suite, ..} = runtime;
+   let Runtime {raster_scale, renderer, builder, text, suite, ..} = runtime;
    let suite = suite.as_mut().unwrap();
    let spec = &suite.fixture.animation;
    let mut instances = Vec::with_capacity(spec.count + 1);
@@ -948,12 +970,12 @@ fn prepare_animation(runtime: &mut Runtime) -> Result<(), ()>
    for index in 0..spec.count
    {
       builder.clear();
-      text.begin_frame_at_scale(3.0);
+      text.begin_frame_at_scale(*raster_scale);
       builder.rrect(gfx::RectF::new(0.0, 0.0, spec.size[0], spec.size[1]), [8.0; 4], rgba([0.94, 0.95, 0.97, 1.0]));
       let source = &suite.images[index % suite.images.len()];
       image(source, offset([0.0; 2], spec.image_rect), 1.0, builder);
       let mut uploader = MtlUploader {renderer};
-      suite.card_labels[index].encode(offset([0.0; 2], spec.label_rect), 3.0, text, &mut uploader, builder);
+      suite.card_labels[index].encode(offset([0.0; 2], spec.label_rect), *raster_scale, text, &mut uploader, builder);
       text.finish_frame(&mut uploader, builder);
       let dependency = gfx::RenderResourceDependency {image: source.handle, generation: renderer.image_generation(source.handle).ok_or(())?};
       let chunk = gfx::RenderChunk::new(gfx::RenderChunkId(index as u64 + 2), gfx::RenderChunkRevisions::default(), builder.drawlist().clone(), gfx::ChunkIndexMode::Local, &[dependency]).map_err(|_| ())?;
@@ -997,6 +1019,7 @@ impl ui::collection::Measure for ScrollMeasure
 
 struct ScrollRenderer<'a>
 {
+   scale: f32,
    fixture: &'a Fixture,
    images: &'a [Image],
    labels: &'a [Label],
@@ -1011,11 +1034,11 @@ impl ui::collection::CellRenderer for ScrollRenderer<'_>
       if index % 2 == 1 {builder.rrect(rect, [0.0; 4], rgba([0.94, 0.95, 0.97, 1.0]));}
       let spec = &self.fixture.scroll;
       image(&self.images[index % self.images.len()], offset([rect.x, rect.y], spec.image_rect), 1.0, builder);
-      self.labels[index].encode(offset([rect.x, rect.y], spec.label_rect), 3.0, self.text, &mut MtlUploader {renderer: self.renderer}, builder);
+      self.labels[index].encode(offset([rect.x, rect.y], spec.label_rect), self.scale, self.text, &mut MtlUploader {renderer: self.renderer}, builder);
    }
 }
 
-fn draw_scroll(suite: &mut Suite, time: f64, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
+fn draw_scroll(suite: &mut Suite, time: f64, scale: f32, text: &mut TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
 {
    let spec = &suite.fixture.scroll;
    // Repeat the established out-and-back path for the full timed workload.
@@ -1025,7 +1048,7 @@ fn draw_scroll(suite: &mut Suite, time: f64, text: &mut TextCtx, renderer: &mut 
    suite.collection.set_count(spec.count);
    suite.collection.set_scroll(spec.distance * progress as f32);
    let mut measure = ScrollMeasure {row_height: spec.row_height};
-   let mut cells = ScrollRenderer {fixture: &suite.fixture, images: &suite.images, labels: &suite.row_labels, text, renderer};
+   let mut cells = ScrollRenderer {scale, fixture: &suite.fixture, images: &suite.images, labels: &suite.row_labels, text, renderer};
    suite.collection.layout_and_render(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), &mut measure, &mut cells, builder);
 }
 
@@ -1068,5 +1091,17 @@ mod native_api_tests
       assert_eq!(template("μ %04d / %02d / %04d", 7, 42), "μ 0042 / 07 / 0042");
       assert_eq!(template("é%02d🙂%04d", 123, 12_345), "é123🙂12345");
       assert_eq!(template("literal %0xd", 3, 9), "literal %0xd");
+   }
+
+   #[test]
+   fn host_scale_preserves_fixture_viewport_and_label_coordinates()
+   {
+      let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+      assert_eq!((raster_extent(fixture.viewport[0] as f32, 2.0), raster_extent(fixture.viewport[1] as f32, 2.0)), (780, 1_688));
+      assert_eq!((raster_extent(fixture.viewport[0] as f32, 3.0), raster_extent(fixture.viewport[1] as f32, 3.0)), (1_170, 2_532));
+      let index = fixture.text.columns + 1;
+      let x = fixture.text.origin[0] + (index % fixture.text.columns) as f32 * fixture.text.stride[0];
+      let y = fixture.text.origin[1] + (index / fixture.text.columns) as f32 * fixture.text.stride[1];
+      assert_eq!([x, y], [fixture.text.origin[0] + fixture.text.stride[0], fixture.text.origin[1] + fixture.text.stride[1]]);
    }
 }

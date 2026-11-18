@@ -110,7 +110,7 @@ impl VisualExtended
       if stage < 2 {self.image_view(self.replacement, ImageFit::Stretch).encode(replacement_rect, None, builder);}
       for (index, y) in [54.0, 220.0, 394.0, 594.0].into_iter().enumerate()
       {
-         self.label(spec["captions"][index].as_str().unwrap(), 13.0).encode(gfx::RectF::new(20.0, y, 350.0, 24.0), 3.0, text, &mut MtlUploader {renderer}, builder);
+         self.label(spec["captions"][index].as_str().unwrap(), 13.0).encode(gfx::RectF::new(20.0, y, 350.0, 24.0), super::raster_scale(), text, &mut MtlUploader {renderer}, builder);
       }
    }
 
@@ -134,12 +134,12 @@ impl VisualExtended
       }
       for index in 0..3
       {
-         self.label(spec["texts"][index].as_str().unwrap(), number(&spec["font_sizes"][index])).encode(rect(&spec["text_rects"][index]), 3.0, text, &mut MtlUploader {renderer}, builder);
+         self.label(spec["texts"][index].as_str().unwrap(), number(&spec["font_sizes"][index])).encode(rect(&spec["text_rects"][index]), super::raster_scale(), text, &mut MtlUploader {renderer}, builder);
       }
       let bounds = rect(&spec["scaled_rect"]);
       let scale = number(&spec["text_scales"][stage]);
       let mut local = ui::DrawListBuilder::new();
-      self.label(spec["scaled_text"].as_str().unwrap(), number(&spec["scaled_font_px"])).encode(gfx::RectF::new(0.0, 0.0, bounds.w, bounds.h), 3.0, text, &mut MtlUploader {renderer}, &mut local);
+      self.label(spec["scaled_text"].as_str().unwrap(), number(&spec["scaled_font_px"])).encode(gfx::RectF::new(0.0, 0.0, bounds.w, bounds.h), super::raster_scale(), text, &mut MtlUploader {renderer}, &mut local);
       // Stage state reaches this fixed glyph geometry through its transform slot.
       let mut chunk = VisualChunk::new(local, 810, 0);
       chunk.slots.push(gfx::RenderPropertySlotId(8100));

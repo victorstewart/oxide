@@ -62,7 +62,7 @@ fn retained_runtime(case: Case) -> Runtime
       card_labels, row_labels, collection, fixture, images, animation_sequence: None, retained: None,
    };
    let mut runtime = Runtime {
-      renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text, suite: Some(suite), visual: None,
+      raster_scale: 3.0, renderer, builder: ui::DrawListBuilder::new(), coalesced: Vec::new(), text, suite: Some(suite), visual: None,
       visual_checkpoint: false, visual_stage: 0, native_measurement: native_metrics::NativeMeasurement::default(),
    };
    warm_glyphs(&mut runtime, font_id);

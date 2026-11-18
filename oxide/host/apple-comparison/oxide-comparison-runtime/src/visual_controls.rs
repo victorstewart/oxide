@@ -13,7 +13,6 @@ use super::MtlUploader;
 use super::visual_boards::VisualChunk;
 
 const FIXTURE: &str = include_str!("../../fixtures/visual.json");
-const SCALE: f32 = 3.0;
 
 pub(super) struct VisualControls
 {
@@ -120,7 +119,7 @@ impl VisualControls
       for index in 0..3
       {
          let button = Button {text: titles[index].clone(), style};
-         button.encode_at(rect(&spec["buttons"][index]), SCALE, text, &mut uploader, &self.buttons[index], elapsed(&spec, stage), builder);
+         button.encode_at(rect(&spec["buttons"][index]), super::raster_scale(), text, &mut uploader, &self.buttons[index], elapsed(&spec, stage), builder);
       }
       let toggle = Toggle {style: ui::elements::ToggleStyle {track_on: color(&self.fixture, "green"), track_off: color(&self.fixture, "muted"), ..Default::default()}};
       toggle.encode(rect(&spec["toggle_rect"]), &self.toggle, builder);
@@ -175,7 +174,7 @@ impl VisualControls
       for index in 0..3
       {
          let button = Button {text: titles[index].clone(), style};
-         button.encode_at(rect(&spec["buttons"][index]), SCALE, text, &mut uploader, &self.buttons[index], elapsed_ms, builder);
+         button.encode_at(rect(&spec["buttons"][index]), super::raster_scale(), text, &mut uploader, &self.buttons[index], elapsed_ms, builder);
       }
       let toggle = Toggle {style: ui::elements::ToggleStyle {track_on: color(&self.fixture, "green"), track_off: color(&self.fixture, "muted"), ..Default::default()}};
       toggle.encode(rect(&spec["toggle_rect"]), &self.toggle, builder);
@@ -234,7 +233,7 @@ impl VisualControls
       };
       let input = TextInput {style, ..Default::default()};
       let mut uploader = MtlUploader {renderer};
-      for index in 0..4 {input.encode(&self.inputs[index], rect(&spec["rects"][index]), SCALE, text, &mut uploader, builder);}
+      for index in 0..4 {input.encode(&self.inputs[index], rect(&spec["rects"][index]), super::raster_scale(), text, &mut uploader, builder);}
    }
 
    fn draw_typography(&mut self, stage: usize, text: &mut ui::elements::TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
@@ -252,7 +251,7 @@ impl VisualControls
          if index == 1 || (index == 3 && stage == 1) {bounds.w = number(&spec["narrow_width"]);}
          let font_id = if index == 1 || index == 2 {self.bold_id} else {self.font_id};
          Label {text: spec["texts"][stage.min(2)][index].as_str().unwrap().into(), color: color(&self.fixture, "text"), align, wrap: true, font_id, font_px: number(&spec["sizes"][index])}
-            .encode_with_wrap_mode(bounds, SCALE, LabelWrapMode::WordOrGrapheme, text, &mut uploader, builder);
+            .encode_with_wrap_mode(bounds, super::raster_scale(), LabelWrapMode::WordOrGrapheme, text, &mut uploader, builder);
       }
    }
 
@@ -283,15 +282,15 @@ impl VisualControls
          }
       }
       let mut uploader = MtlUploader {renderer};
-      self.picker.encode(&PickerStyle {font_id: self.font_id, font_px: 18.0, baseline_shift: 0.0, highlight: color(&self.fixture, "panel"), text_color: color(&self.fixture, "text"), ..Default::default()}, rect(&spec["picker_rect"]), SCALE, text, &mut uploader, builder);
+      self.picker.encode(&PickerStyle {font_id: self.font_id, font_px: 18.0, baseline_shift: 0.0, highlight: color(&self.fixture, "panel"), text_color: color(&self.fixture, "text"), ..Default::default()}, rect(&spec["picker_rect"]), super::raster_scale(), text, &mut uploader, builder);
       let popup_rect = rect(&spec["popup_rect"]);
       let progress = self.overlay.progress();
-      Overlay {style: OverlayStyle {tint: gfx::Color::from_srgba(0.0, 0.0, 0.0, 1.0), alpha: 0.08, blur_sigma: 0.0}}.encode(&self.overlay, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), SCALE, builder);
+      Overlay {style: OverlayStyle {tint: gfx::Color::from_srgba(0.0, 0.0, 0.0, 1.0), alpha: 0.08, blur_sigma: 0.0}}.encode(&self.overlay, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), super::raster_scale(), builder);
       if progress > 0.01
       {
          let mut local = ui::DrawListBuilder::new();
          let local_rect = gfx::RectF::new(0.0, 0.0, popup_rect.w, popup_rect.h);
-         PopupWindow {style: popup_style(color(&self.fixture, "panel"), 12.0 / popup_rect.w)}.encode(local_rect, SCALE, &mut local);
+         PopupWindow {style: popup_style(color(&self.fixture, "panel"), 12.0 / popup_rect.w)}.encode(local_rect, super::raster_scale(), &mut local);
          label(spec["popup_title"].as_str().unwrap(), self.bold_id, 18.0, Align::Center, color(&self.fixture, "text"), gfx::RectF::new(0.0, popup_rect.h * 0.16, popup_rect.w, 30.0), text, &mut uploader, &mut local);
          label(spec["popup_body"].as_str().unwrap(), self.font_id, 14.0, Align::Center, color(&self.fixture, "text"), gfx::RectF::new(20.0, popup_rect.h * 0.46, popup_rect.w - 40.0, 50.0), text, &mut uploader, &mut local);
          let mut chunk = VisualChunk::new(local, 120, stage as u64);
@@ -307,7 +306,7 @@ impl VisualControls
          {
             let size = size(&spec["popover_size"]);
             let popover_rect = PopupWindow::place_near_anchor(rect(anchor), size, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), number(&spec["viewport_margin"]));
-            PopupWindow {style: popup_style(color(&self.fixture, "panel"), 8.0 / popover_rect.w)}.encode(popover_rect, SCALE, builder);
+            PopupWindow {style: popup_style(color(&self.fixture, "panel"), 8.0 / popover_rect.w)}.encode(popover_rect, super::raster_scale(), builder);
             label(spec["popover_text"].as_str().unwrap(), self.font_id, 14.0, Align::Center, color(&self.fixture, "text"), popover_rect, text, &mut uploader, builder);
          }
       }
@@ -343,15 +342,15 @@ impl VisualControls
    fn encode_pickers(&mut self, spec: &Value, stage: usize, text: &mut ui::elements::TextCtx, renderer: &mut metal::MetalRenderer, builder: &mut ui::DrawListBuilder)
    {
       let mut uploader = MtlUploader {renderer};
-      self.picker.encode(&PickerStyle {font_id: self.font_id, font_px: 18.0, baseline_shift: 0.0, highlight: color(&self.fixture, "panel"), text_color: color(&self.fixture, "text"), ..Default::default()}, rect(&spec["picker_rect"]), SCALE, text, &mut uploader, builder);
+      self.picker.encode(&PickerStyle {font_id: self.font_id, font_px: 18.0, baseline_shift: 0.0, highlight: color(&self.fixture, "panel"), text_color: color(&self.fixture, "text"), ..Default::default()}, rect(&spec["picker_rect"]), super::raster_scale(), text, &mut uploader, builder);
       let popup_rect = rect(&spec["popup_rect"]);
       let progress = self.overlay.progress();
-      Overlay {style: OverlayStyle {tint: gfx::Color::from_srgba(0.0, 0.0, 0.0, 1.0), alpha: 0.08, blur_sigma: 0.0}}.encode(&self.overlay, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), SCALE, builder);
+      Overlay {style: OverlayStyle {tint: gfx::Color::from_srgba(0.0, 0.0, 0.0, 1.0), alpha: 0.08, blur_sigma: 0.0}}.encode(&self.overlay, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), super::raster_scale(), builder);
       if progress > 0.01
       {
          let mut local = ui::DrawListBuilder::new();
          let local_rect = gfx::RectF::new(0.0, 0.0, popup_rect.w, popup_rect.h);
-         PopupWindow {style: popup_style(color(&self.fixture, "panel"), 12.0 / popup_rect.w)}.encode(local_rect, SCALE, &mut local);
+         PopupWindow {style: popup_style(color(&self.fixture, "panel"), 12.0 / popup_rect.w)}.encode(local_rect, super::raster_scale(), &mut local);
          label(spec["popup_title"].as_str().unwrap(), self.bold_id, 18.0, Align::Center, color(&self.fixture, "text"), gfx::RectF::new(0.0, popup_rect.h * 0.16, popup_rect.w, 30.0), text, &mut uploader, &mut local);
          label(spec["popup_body"].as_str().unwrap(), self.font_id, 14.0, Align::Center, color(&self.fixture, "text"), gfx::RectF::new(20.0, popup_rect.h * 0.46, popup_rect.w - 40.0, 50.0), text, &mut uploader, &mut local);
          let mut chunk = VisualChunk::new(local, 120, stage as u64);
@@ -367,7 +366,7 @@ impl VisualControls
          {
             let size = size(&spec["popover_size"]);
             let popover_rect = PopupWindow::place_near_anchor(rect(anchor), size, gfx::RectF::new(0.0, 0.0, 390.0, 844.0), number(&spec["viewport_margin"]));
-            PopupWindow {style: popup_style(color(&self.fixture, "panel"), 8.0 / popover_rect.w)}.encode(popover_rect, SCALE, builder);
+            PopupWindow {style: popup_style(color(&self.fixture, "panel"), 8.0 / popover_rect.w)}.encode(popover_rect, super::raster_scale(), builder);
             label(spec["popover_text"].as_str().unwrap(), self.font_id, 14.0, Align::Center, color(&self.fixture, "text"), popover_rect, text, &mut uploader, builder);
          }
       }
@@ -387,7 +386,7 @@ fn popup_style(shell_color: gfx::Color, corner_radius_scale: f32) -> PopupStyle 
 
 fn label(value: &str, font_id: usize, font_px: f32, align: Align, color: gfx::Color, rect: gfx::RectF, text: &mut ui::elements::TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
 {
-   Label {text: value.into(), color, align, wrap: true, font_id, font_px}.encode(rect, SCALE, text, uploader, builder);
+   Label {text: value.into(), color, align, wrap: true, font_id, font_px}.encode(rect, super::raster_scale(), text, uploader, builder);
 }
 
 fn advance_stage(current: &mut Option<usize>, stage: usize) -> Vec<usize>

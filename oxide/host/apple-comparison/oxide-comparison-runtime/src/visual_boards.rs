@@ -53,8 +53,8 @@ impl VisualBoards
 {
    pub(super) fn new(name: &str, text: &mut TextCtx, renderer: &mut metal::MetalRenderer) -> Result<Self, ()>
    {
-      let font_id = text.fonts.add_font(text::Font::from_bytes(FONT_BYTES.to_vec()));
-      let bold_id = text.fonts.add_font(text::Font::from_bytes_with_variations(FONT_BYTES.to_vec(), &[text::FontVariation {tag: *b"wght", value: 700.0}]));
+      let font_id = text.fonts.add_font(text::Font::from_static_bytes(FONT_BYTES));
+      let bold_id = text.fonts.add_font(text::Font::from_static_bytes_with_variations(FONT_BYTES, &[text::FontVariation {tag: *b"wght", value: 700.0}]));
       let mut images = Vec::new();
       for bytes in IMAGE_BYTES
       {
@@ -100,8 +100,8 @@ impl VisualBoards
    {
       builder.clear();
       builder.rrect(gfx::RectF::new(0.0, 0.0, 390.0, 844.0), [0.0; 4], rgba([1.0; 4]));
-      text.begin_frame_at_scale(3.0);
-      self.heading.encode(gfx::RectF::new(20.0, 12.0, 350.0, 32.0), 3.0, text, &mut MtlUploader {renderer}, builder);
+      text.begin_frame_at_scale(raster_scale());
+      self.heading.encode(gfx::RectF::new(20.0, 12.0, 350.0, 32.0), raster_scale(), text, &mut MtlUploader {renderer}, builder);
       if let Some((elapsed_ms, stage_elapsed_ms)) = timed_elapsed_ms
       {
          self.controls.draw_timed(&self.name, stage, elapsed_ms, stage_elapsed_ms, text, renderer, builder);

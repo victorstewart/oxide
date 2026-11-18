@@ -5,6 +5,8 @@ import os.signpost
 
 @_silgen_name("oxide_core_init")
 private func oxideCoreInit() -> Int32
+@_silgen_name("oxide_core_set_raster_scale")
+private func oxideCoreSetRasterScale(_ scale: Float) -> Int32
 @_silgen_name("oxide_core_draw")
 private func oxideCoreDraw(_ drawable: UnsafeMutableRawPointer, _ values: UnsafePointer<Float>, _ count: Int) -> Int32
 @_silgen_name("oxide_core_suite_init")
@@ -43,10 +45,12 @@ final class OxideScenarioAdapter: CoreProbeAdapter
       layer.device = MTLCreateSystemDefaultDevice()
       layer.pixelFormat = .bgra8Unorm
       layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-      layer.framebufferOnly = true
-      layer.contentsScale = 3
-      layer.drawableSize = CGSize(width: 1170, height: 2532)
       window.rootViewController?.view.addSubview(view)
+      let scale = window.traitCollection.displayScale
+      layer.framebufferOnly = true
+      layer.contentsScale = scale
+      layer.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
+      guard oxideCoreSetRasterScale(Float(scale)) == 0 else {throw CoreProbeError.renderer}
       guard oxideCoreInit() == 0 else {throw CoreProbeError.renderer}
    }
 
@@ -85,10 +89,12 @@ final class OxideCoreSuiteAdapter: CoreSuiteAdapter, CoreSuiteInstrumentation
       layer.device = MTLCreateSystemDefaultDevice()
       layer.pixelFormat = .bgra8Unorm
       layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-      layer.framebufferOnly = true
-      layer.contentsScale = 3
-      layer.drawableSize = CGSize(width: 1170, height: 2532)
       window.rootViewController?.view.addSubview(view)
+      let scale = window.traitCollection.displayScale
+      layer.framebufferOnly = true
+      layer.contentsScale = scale
+      layer.drawableSize = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
+      guard oxideCoreSetRasterScale(Float(scale)) == 0 else {throw CoreProbeError.renderer}
       let result = caseName.withCString {oxideCoreSuiteInit($0, checkpoint ? 1 : 0)}
       guard result == 0 else {throw CoreProbeError.renderer}
    }

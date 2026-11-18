@@ -144,7 +144,7 @@ final class UIKitExtendedBoards: NSObject, CoreSuiteAdapter
    {
       let offset = board.offsets![stage]
       for view in geometryViews {view.transform = CGAffineTransform(translationX: offset, y: offset)}
-      let scale = board.text_scales![stage]; scaledLabel?.layer.contentsScale = 3; scaledLabel?.transform = CGAffineTransform(scaleX: scale, y: scale)
+      let scale = board.text_scales![stage]; scaledLabel?.transform = CGAffineTransform(scaleX: scale, y: scale)
    }
 
    @discardableResult private func addLabel(_ text: String, rect: CGRect, size: CGFloat) -> UILabel

@@ -12,7 +12,6 @@ use super::MtlUploader;
 use super::visual_boards::VisualChunk;
 
 const FIXTURE: &str = include_str!("../../fixtures/visual.json");
-const SCALE: f32 = 3.0;
 
 pub(super) struct VisualStructure
 {
@@ -127,7 +126,7 @@ impl VisualStructure
          let mut uploader = MtlUploader {renderer};
          label(value, self.font_id, number(&spec["font_px"]), label_rect, text, &mut uploader, builder);
          ui::elements::Button {text: "Continue".into(), style: ui::elements::ButtonStyle {color: color(&self.fixture, "blue"), ..Default::default()}}
-            .encode(button_rect, SCALE, text, &mut uploader, &ui::elements::ButtonState::default(), builder);
+            .encode(button_rect, super::raster_scale(), text, &mut uploader, &ui::elements::ButtonState::default(), builder);
       }
       if self.list_stage != Some(stage)
       {
@@ -211,7 +210,7 @@ fn layout_rect(tree: &ui::NodeTree, node: ui::NodeId) -> gfx::RectF
 }
 fn label(value: &str, font_id: usize, font_px: f32, rect: gfx::RectF, text: &mut TextCtx, uploader: &mut MtlUploader, builder: &mut ui::DrawListBuilder)
 {
-   Label {text: value.into(), color: gfx::Color::from_srgba(0.12, 0.16, 0.2, 1.0), align: Align::Left, wrap: true, font_id, font_px}.encode(rect, SCALE, text, uploader, builder);
+   Label {text: value.into(), color: gfx::Color::from_srgba(0.12, 0.16, 0.2, 1.0), align: Align::Left, wrap: true, font_id, font_px}.encode(rect, super::raster_scale(), text, uploader, builder);
 }
 
 #[cfg(test)]
