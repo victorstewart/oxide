@@ -84,6 +84,13 @@ architecture-specific `.xctestrun` under the resulting `Build/Products`. The
 runner prepares a copy for each run and arms XCTest before launching the measured
 app. The named run-begin signal starts the gesture sequence.
 
+The armed scroll driver drags up the center of the window from 74% to 30% of
+its height in 220 ms. It waits 50 ms after XCTest confirms the lift, then
+drags down from 28% through 66% and 72% at 270 and 400 ms. Only the signed UI
+test runner uses the Xcode 27.2 event-synthesis interfaces. An unavailable
+interface fails the test. Standalone visual review uses ordinary coordinate
+drags so it can capture the initial, forward and reversed states.
+
 ```sh
 cargo xtask ios compare-core --case scroll --profile scroll-input \
   --device "$IPHONE_UDID" --apps "$PRODUCTS/Release-iphoneos" \

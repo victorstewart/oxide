@@ -46,6 +46,7 @@
 		D2952671FFC14D820B14473B /* image-1.png in Resources */ = {isa = PBXBuildFile; fileRef = 48D2B9A7BF147523FC02866A /* image-1.png */; };
 		D4E6B5CD2B0A6D1A73A53E26 /* NotoSans-VF.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 5A536B3A09A957A71EE0F1B4 /* NotoSans-VF.ttf */; };
 		D517B7205B8425861EAD3664 /* ScrollInputUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9373B405460D3A0EFE5AD0DF /* ScrollInputUITests.swift */; };
+		D612CCD3B454BB244421D2EC /* CoreTimedScroll.m in Sources */ = {isa = PBXBuildFile; fileRef = B812BC1D2B5F131CC5E06924 /* CoreTimedScroll.m */; };
 		D70286CD46E786EA7DA77833 /* TransportProbeAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FD12DEE8E7E81A4B46782D5 /* TransportProbeAppDelegate.swift */; };
 		DD7D2A00356CAD9C1BB17B68 /* visual-nine.png in Resources */ = {isa = PBXBuildFile; fileRef = 4FF2A23FDF68BEF893E1F580 /* visual-nine.png */; };
 		E1F1F09B24DD786AAE9EB9D4 /* CorePresentationProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0F200C827D01D53030F6DFD /* CorePresentationProbe.swift */; };
@@ -78,6 +79,7 @@
 		1270D40AC6764BA65768C0A5 /* CoreResourcePhases.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreResourcePhases.swift; sourceTree = "<group>"; };
 		12DB95BBD8E4078442B10056 /* visual.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = visual.json; sourceTree = "<group>"; };
 		1FD12DEE8E7E81A4B46782D5 /* TransportProbeAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportProbeAppDelegate.swift; sourceTree = "<group>"; };
+		2EEEBE374616D371B6EB154E /* CoreTimedScroll.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoreTimedScroll.h; sourceTree = "<group>"; };
 		3B616B11FA755BB8BD9F4228 /* UIKitExtendedBoards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIKitExtendedBoards.swift; sourceTree = "<group>"; };
 		4245E7DF512448B1904FB8E2 /* CoreScrollInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreScrollInput.swift; sourceTree = "<group>"; };
 		48D2B9A7BF147523FC02866A /* image-1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "image-1.png"; sourceTree = "<group>"; };
@@ -95,6 +97,7 @@
 		9373B405460D3A0EFE5AD0DF /* ScrollInputUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollInputUITests.swift; sourceTree = "<group>"; };
 		A85BBD19F1B6ABD97AA74E32 /* CoreComparisonUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CoreComparisonUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B0F200C827D01D53030F6DFD /* CorePresentationProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CorePresentationProbe.swift; sourceTree = "<group>"; };
+		B812BC1D2B5F131CC5E06924 /* CoreTimedScroll.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CoreTimedScroll.m; sourceTree = "<group>"; };
 		BF06EF495B6FC0DA95A2CD92 /* image-0.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "image-0.png"; sourceTree = "<group>"; };
 		C2CB01F35C222819E7296247 /* CoreDriverArm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDriverArm.swift; sourceTree = "<group>"; };
 		C6B052E22F32CB532A4122A4 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
@@ -166,6 +169,8 @@
 			isa = PBXGroup;
 			children = (
 				C2CB01F35C222819E7296247 /* CoreDriverArm.swift */,
+				2EEEBE374616D371B6EB154E /* CoreTimedScroll.h */,
+				B812BC1D2B5F131CC5E06924 /* CoreTimedScroll.m */,
 				F601CFA1AB662066EE21FF1D /* ImageOpenInputTests.swift */,
 				9373B405460D3A0EFE5AD0DF /* ScrollInputUITests.swift */,
 			);
@@ -369,6 +374,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				19B32399282AF9080765F515 /* CoreDriverArm.swift in Sources */,
+				D612CCD3B454BB244421D2EC /* CoreTimedScroll.m in Sources */,
 				3376FC7D531B5684FBAC9BB1 /* ImageOpenInputTests.swift in Sources */,
 				D517B7205B8425861EAD3664 /* ScrollInputUITests.swift in Sources */,
 			);
@@ -547,6 +553,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.oxide.comparison.coreuitests;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = CoreComparisonUITests/CoreTimedScroll.h;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = OxideBenchIOS;
 			};
@@ -565,6 +572,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.oxide.comparison.coreuitests;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = CoreComparisonUITests/CoreTimedScroll.h;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = OxideBenchIOS;
 			};

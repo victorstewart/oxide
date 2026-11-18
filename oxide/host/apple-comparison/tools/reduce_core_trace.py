@@ -42,10 +42,15 @@ class Trace:
         self.ids = {e.get('id'): e for e in self.root.iter() if e.get('id')}
         tables = ET.parse(toc).getroot().findall('.//run/data/table')
         self.tables = {}
+        self.scoped_signpost_tables = []
         for node in self.root.findall('node'):
             index = int(re.search(r'table\[(\d+)\]', node.get('xpath')).group(1)) - 1
-            schema = tables[index].get('schema')
-            self.tables.setdefault(schema, []).extend(node.findall('row'))
+            table = tables[index]
+            schema = table.get('schema')
+            rows = node.findall('row')
+            if schema == 'os-signpost' and table.get('category') == 'PointsOfInterest' and table.get('target-pid') == 'SINGLE':
+                self.scoped_signpost_tables.append(rows)
+            self.tables.setdefault(schema, []).extend(rows)
 
     def deref(self, element):
         seen = set()
@@ -71,24 +76,33 @@ class Trace:
         return int(self.raw(element).strip())
 
     def signs(self, app):
-        signs = []
-        for row in self.tables.get('os-signpost', []):
-            c = list(row)
-            process = self.fmt(c[2])
-            if self.fmt(c[9]) != 'com.oxide.compare-core' or not process.startswith(app + ' ('):
-                continue
-            message = self.raw(c[11])
-            signs.append({'ns': self.number(c[0]), 'process': process,
-                          'type': self.fmt(c[3]), 'name': self.fmt(c[6]),
-                          'generation': metadata_number(message, 'generation'),
-                          'scheduled': metadata_number(message, 'scheduled'),
-                          'source': metadata_number(message, 'source'),
-                          'presented': metadata_number(message, 'time'),
-                          'input_timestamp_ns': metadata_number(message, 'timestamp_ns'),
-                          'gpu_frame': metadata_number(message, 'frame'),
-                          'gpu_ms': metadata_number(message, 'ms'),
-                          'memory_bytes': metadata_number(message, 'bytes')})
-        return signs
+        def app_events(rows):
+            for row in rows:
+                c = list(row)
+                process = self.fmt(c[2])
+                if self.fmt(c[9]) == 'com.oxide.compare-core' and process.startswith(app + ' ('):
+                    yield self.number(c[0]), process, self.fmt(c[3]), self.fmt(c[6]), self.raw(c[11])
+
+        if self.scoped_signpost_tables:
+            # Instruments can expose the same app stream through multiple instruments.
+            # Compare the complete ordered events before decoding or rounding their metadata.
+            streams = (list(app_events(rows)) for rows in self.scoped_signpost_tables)
+            events = next((stream for stream in streams if stream), [])
+            if any(stream and stream != events for stream in streams):
+                raise ValueError('conflicting duplicate PID-scoped PointsOfInterest signpost tables')
+        else:
+            events = app_events(self.tables.get('os-signpost', []))
+
+        return [{'ns': ns, 'process': process, 'type': kind, 'name': name,
+                 'generation': metadata_number(message, 'generation'),
+                 'scheduled': metadata_number(message, 'scheduled'),
+                 'source': metadata_number(message, 'source'),
+                 'presented': metadata_number(message, 'time'),
+                 'input_timestamp_ns': metadata_number(message, 'timestamp_ns'),
+                 'gpu_frame': metadata_number(message, 'frame'),
+                 'gpu_ms': metadata_number(message, 'ms'),
+                 'memory_bytes': metadata_number(message, 'bytes')}
+                for ns, process, kind, name, message in events]
 
 
 def summarize_process_cpu(trace, process, start, stop, mutations):

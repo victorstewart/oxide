@@ -9,8 +9,18 @@ final class ScrollInputUITests: XCTestCase
       let bundle = ProcessInfo.processInfo.environment["OXIDE_SCROLL_INPUT_BUNDLE"] ?? "com.oxide.comparison.oxidebenchios"
       let app = XCUIApplication(bundleIdentifier: bundle)
       let window = app.windows.firstMatch
-      XCTAssertTrue(window.waitForExistence(timeout: 15))
-      let visualReview = !armed && ProcessInfo.processInfo.environment["OXIDE_CORE_VISUAL_REVIEW"] == "1"
+      guard window.waitForExistence(timeout: 15) else
+      {
+         XCTFail("The benchmark window did not appear")
+         return
+      }
+      if armed
+      {
+         let error = CoreTimedScroll(window.frame)
+         XCTAssertNil(error, error?.localizedDescription ?? "")
+         return
+      }
+      let visualReview = ProcessInfo.processInfo.environment["OXIDE_CORE_VISUAL_REVIEW"] == "1"
       if visualReview
       {
          let attachment = XCTAttachment(screenshot: app.screenshot())

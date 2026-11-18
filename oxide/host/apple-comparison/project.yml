@@ -138,4 +138,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.oxide.comparison.coreuitests
         TEST_TARGET_NAME: OxideBenchIOS
         IPHONEOS_DEPLOYMENT_TARGET: 18.0
+        SWIFT_OBJC_BRIDGING_HEADER: CoreComparisonUITests/CoreTimedScroll.h
         GENERATE_INFOPLIST_FILE: YES
