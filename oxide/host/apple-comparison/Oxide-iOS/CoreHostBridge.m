@@ -6,6 +6,17 @@ void oxide_cam_start_default(void) {}
 void oxide_cam_stop(void) {}
 void oxide_cam_release_acquired(uint32_t slot, uint64_t generation) {}
 
+uint64_t oxide_cam_peek_latest_generation(void) {return 0;}
+uint64_t oxide_cam_peek_latest_timestamp_ns(void) {return 0;}
+void oxide_cam_mark_presented_generation(uint64_t generation) {(void)generation;}
+
+int32_t oxide_cam_acquire_latest_frame_ex(uint64_t after, void *frame)
+{
+   (void)after;
+   (void)frame;
+   return 0;
+}
+
 int32_t oxide_cam_get_latest_bgra(void **texture, int32_t *width, int32_t *height)
 {
    if (texture) *texture = NULL;
@@ -45,4 +56,19 @@ int32_t oxide_host_power_lowpower(void)
 int32_t oxide_host_thermal_state(void)
 {
    return (int32_t)NSProcessInfo.processInfo.thermalState;
+}
+
+// The 2D comparison has no camera tracing session. Match the minimal Metal host ABI.
+uint64_t oxide_host_perf_signpost_begin(const char *name, size_t length)
+{
+   (void)name;
+   (void)length;
+   return 0;
+}
+
+void oxide_host_perf_signpost_end(const char *name, size_t length, uint64_t identifier)
+{
+   (void)name;
+   (void)length;
+   (void)identifier;
 }

@@ -8,7 +8,11 @@ import statistics
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-CASES = ('shapes', 'text', 'images', 'local', 'animation', 'scroll')
+CASES = ('shapes', 'text', 'images', 'local', 'animation', 'scroll',
+         'visual-controls', 'visual-editing', 'visual-typography',
+         'visual-composition', 'visual-layout', 'visual-pickers',
+         'visual-opacity', 'visual-images', 'visual-geometry',
+         'visual-editing-edges')
 
 
 def distribution(values):
@@ -80,6 +84,7 @@ class Trace:
                           'scheduled': metadata_number(message, 'scheduled'),
                           'source': metadata_number(message, 'source'),
                           'presented': metadata_number(message, 'time'),
+                          'input_timestamp_ns': metadata_number(message, 'timestamp_ns'),
                           'gpu_frame': metadata_number(message, 'frame'),
                           'gpu_ms': metadata_number(message, 'ms'),
                           'memory_bytes': metadata_number(message, 'bytes')})
@@ -200,11 +205,11 @@ def reduce_trace(xml, toc, app, case, completion, *, trace=None, signs=None, inc
         if latency is not None:
             latency_events.setdefault(generation, []).append((timestamp, latency))
     excluded_zero = 0
+    source_offsets = [event['ns'] - event['source'] * 1e9 for event in mutations if event['source'] is not None]
+    trace_offset = statistics.median(source_offsets) if source_offsets else None
     if app == 'OxideBenchIOS':
-        offsets = [event['ns'] - event['source'] * 1e9 for event in mutations if event['source'] is not None]
-        trace_offset = statistics.median(offsets) if offsets else None
         for event in signs:
-            if event['name'] != 'CorePresented':
+            if event['name'] not in ('CorePresented', 'CoreInputPresented'):
                 continue
             presented = event['presented']
             if presented is None or presented <= 0:
@@ -294,21 +299,97 @@ def reduce_trace(xml, toc, app, case, completion, *, trace=None, signs=None, inc
     actions = [event for event in signs if event['name'] == 'CoreAction' and event['process'] == process and start <= event['ns'] <= stop]
     action_latencies = []
     missing_actions = []
-    for action in actions:
+    transition_actions = []
+    for index, action in enumerate(actions):
+        relative_seconds = (action['ns'] - start) / 1e9
+        segment = max(0, int((relative_seconds + .02) / 2))
+        stage = ('initial', 'changed', 'settled')[segment % 3]
+        info = {'stage': stage, 'cycle': segment // 3, 'generation': action['generation']}
         candidates = latency_events.get(action['generation'], [])
         if len(candidates) == 1 and action['source'] is not None and action['scheduled'] is not None:
             latency = (candidates[0][0] - action['ns']) / 1e6 + (action['source'] - action['scheduled']) * 1000
             if 0 <= latency < 5000:
                 action_latencies.append(latency)
+                transition_actions.append({**info, 'latency_ms': latency, 'presented_trace_ns': candidates[0][0]})
                 continue
         missing_actions.append(action['generation'])
+        transition_actions.append({**info, 'latency_ms': None, 'missing': True})
     transition_coverage = {'declared_actions': len(actions), 'attributed_actions': len(action_latencies),
                            'missing_generations': missing_actions,
                            'expected_actions': math.ceil(measured_seconds / 2) if case.startswith('visual-') else None}
     source_cohort_complete = (source_generations == set(source_latency) and len(source_generations) == len(mutations)
                               and completion.get('skipped_updates', 0) == 0)
     source_cohort_latency = distribution(list(source_latency.values())) if source_cohort_complete else None
+    image_phases_visible = []
+    image_generations = completion.get('image_generations', {})
+    image_request = completion.get('image_open_requested_uptime')
+    entry = completion.get('entry_uptime')
+    if isinstance(image_generations, dict):
+        for phase, generation in image_generations.items():
+            values = latency_events.get(generation, [])
+            row = {'phase': phase, 'generation': generation, 'visible_trace_ns': None, 'request_to_visible_ms': None, 'entry_to_visible_ms': None}
+            request = completion.get('image_request_uptimes', {}).get(phase, image_request if phase == 'cold-open' else None)
+            if len(values) == 1 and trace_offset is not None:
+                visible = values[0][0]
+                row['visible_trace_ns'] = visible
+                if isinstance(request, (int, float)): row['request_to_visible_ms'] = (visible - (request * 1e9 + trace_offset)) / 1e6
+                if isinstance(entry, (int, float)): row['entry_to_visible_ms'] = (visible - (entry * 1e9 + trace_offset)) / 1e6
+            else: row['missing'] = True
+            image_phases_visible.append(row)
+    raw_inputs = [event for event in signs if event['name'] == 'CoreInput' and start <= event['ns'] <= stop
+                  and event.get('input_timestamp_ns') is not None]
+    # A raw touch is not enough: a stationary/end touch can be followed by an
+    # unrelated previously submitted frame.  Hosts therefore emit CoreInputChanged
+    # only when that raw move caused the first changed-offset submission, carrying
+    # both the raw timestamp and exact submission generation.
+    input_events = [event for event in signs if event['name'] == 'CoreInputChanged' and start <= event['ns'] <= stop
+                    and event.get('input_timestamp_ns') is not None and event.get('generation') is not None]
+    presentation_by_generation = {}
+    for event in presentation_events:
+        if event.get('generation') is not None:
+            presentation_by_generation.setdefault(event['generation'], []).append(event['timestamp'])
+    input_latency, missing_input_generations, ambiguous_input_generations = [], [], []
+    if trace_offset is not None:
+        for event in input_events:
+            presentations = presentation_by_generation.get(event['generation'], [])
+            if len(presentations) != 1:
+                (missing_input_generations if not presentations else ambiguous_input_generations).append(event['generation'])
+                continue
+            input_time = int(round(event['input_timestamp_ns'] + trace_offset))
+            latency = (presentations[0] - input_time) / 1e6
+            if 0 <= latency < 5000: input_latency.append(latency)
+            else: missing_input_generations.append(event['generation'])
+    else:
+        missing_input_generations.extend(event['generation'] for event in input_events)
+    input_complete = bool(input_events) and len(input_latency) == len(input_events) and not ambiguous_input_generations
+    input_scope = 'CoreInputChanged raw move timestamp to identity-proven actual presentation of its exact changed-offset generation; complete targeted cohort required'
     cadence_valid = cadence is not None and len(window_presentations) >= 2
+    budget = 1000 / 120
+    cadence_values = []
+    motion_seconds = 0
+    profile = completion.get('profile', 'baseline')
+    if profile == 'scroll-input':
+        receipt = completion.get('scroll_input', {})
+        offsets = receipt.get('offsets', [])
+        times = [row['timestamp_ns'] for row in offsets if row.get('timestamp_ns')]
+        motion = [(max(start, min(times) + trace_offset), min(stop, max(times) + trace_offset))] if times and trace_offset is not None else []
+    elif profile == 'baseline' and case in ('shapes', 'images', 'animation', 'scroll', 'visual-controls', 'visual-pickers'):
+        motion = [(start, stop)]
+    else:
+        motion = []
+    for low, high in motion:
+        if high <= low or not cadence_valid:
+            continue
+        frames = [t for t in window_presentations if low <= t <= high]
+        cadence_values.extend((b - a) / 1e6 for a, b in zip(frames, frames[1:]))
+        motion_seconds += (high - low) / 1e9
+    over_budget = sum(value > budget for value in cadence_values)
+    deadline = {'valid': bool(cadence_values), 'budget_ms': budget,
+                'scope': 'observed app presentations during active motion at the requested 120 Hz; reported gaps require independent delivery coverage',
+                'intervals': len(cadence_values), 'over_budget_intervals': over_budget,
+                'over_budget_fraction': over_budget / len(cadence_values) if cadence_values else None,
+                'observed_excess_interval_ms_per_motion_second': sum(max(0, value - budget) for value in cadence_values) / motion_seconds if cadence_values and motion_seconds else None,
+                'interval_ms': distribution(cadence_values)}
     unavailable = []
     if not source_cohort_complete and discrete:
         unavailable.append('scheduled latency headline requires every scheduled update to be attributable')
@@ -318,6 +399,8 @@ def reduce_trace(xml, toc, app, case, completion, *, trace=None, signs=None, inc
     cpu = summarize_process_cpu(trace, process, start, stop, len(mutations))
     result = {'schema_version': 2, 'valid_capture': valid, 'case': case, 'app': app,
             'process': process, 'duration_seconds': duration, 'mutations': len(mutations),
+            'profile': profile, 'resource_phases': completion.get('resource_phases', []),
+            'first_input_accepted_ms': completion.get('first_input_accepted_ms'),
             'skipped_updates': completion.get('skipped_updates', 0),
             'presentation_interval_ms': cadence, 'window_presentation_interval_ms': cadence,
             'displayed_swaps': len(display_times),
@@ -338,11 +421,19 @@ def reduce_trace(xml, toc, app, case, completion, *, trace=None, signs=None, inc
             'attributed_latency_ms_diagnostic': distribution(list(source_latency.values())) if discrete else None,
             'latency_attribution': attribution, 'attributed_updates': covered,
             'transition_latency_ms': distribution(action_latencies), 'transition_coverage': transition_coverage,
+            'transition_actions': transition_actions,
+            'image_phases_visible': image_phases_visible,
+            'input_to_visible_latency_ms': distribution(input_latency) if input_complete else None,
+            'input_to_visible_coverage': {'raw_inputs': len(raw_inputs), 'targeted_inputs': len(input_events), 'attributed_inputs': len(input_latency),
+                                          'missing_generations': missing_input_generations, 'ambiguous_generations': ambiguous_input_generations,
+                                          'valid': input_complete, 'scope': input_scope},
+            'observed_deadline': deadline,
             'zero_presented_timestamps_excluded': excluded_zero,
             'validity': {'capture': {'valid': valid, 'scope': 'single CoreRun duration and source mutation accounting'},
                          'presentation_cadence': {'valid': cadence_valid, 'coverage': 'observed-stream-only; complete app-stream coverage is unknown', 'scope': 'unique identity-proven actual presentation timestamps inside CoreRun; independent of source mutation coverage'},
                          'window_presentation_cadence': {'valid': cadence_valid, 'coverage': 'observed-stream-only; complete app-stream coverage is unknown', 'scope': 'unique identity-proven actual presentation timestamps inside CoreRun'},
                          'source_cohort_latency': {'valid': source_cohort_latency is not None, 'scope': 'every scheduled source mutation in CoreRun has one attributable presentation by five-second post-window drain'},
+                         'input_to_visible_latency': {'valid': input_complete, 'scope': input_scope},
                          'app_process_cpu': {'valid': cpu['valid'], 'scope': cpu.get('scope', cpu.get('reason'))},
                          'energy': {'valid': False, 'scope': 'unavailable: no Power Profiler schema or physical-unit parser'}},
             'cpu': cpu, 'memory': memory, 'gpu': distribution(list(gpu_samples.values())),
@@ -474,17 +565,45 @@ def summarize(directory):
     runs = json.loads((directory/'runs.json').read_text())
     identity = json.loads((directory/'identity.json').read_text())
     visuals = identity.get('visual_evidence', {}).get('cases', {})
+    selected = tuple(identity.get('protocol', {}).get('cases', ()))
+    if not selected:
+        observed = {run.get('case') for run in runs if run.get('case') in CASES} or (set(visuals) & set(CASES))
+        observed.update(case for case, entry in visuals.items() if entry.get('status') == 'blocked')
+        selected = tuple(case for case in CASES if case in observed) or CASES
     score = []
-    for case in CASES:
+    for case in selected:
         pairs = [p for p in runs if p['case'] == case and p['accepted']]
-        metric = 'scheduled_update_to_present_ms' if case in ('text', 'local') else 'presentation_interval_ms'
-        deltas, relative = [], []
+        profile = identity.get('profile') or 'baseline'
+        if profile == 'images-lifecycle':
+            metric = 'image_phases_visible'
+        elif profile == 'scroll-input':
+            metric = 'input_to_visible_latency_ms'
+        elif case in ('text', 'local'):
+            metric = 'scheduled_update_to_present_ms'
+        elif case.startswith('visual-'):
+            metric = 'transition_latency_ms'
+        else:
+            metric = 'presentation_interval_ms'
+        deltas, relative, paired_ranges = [], [], []
         for pair in pairs:
-            sides = {r['side']: r['metrics'].get(metric) for r in pair['runs']}
-            if sides.get('oxide') and sides.get('uikit'):
-                ox, ui = sides['oxide']['p95'], sides['uikit']['p95']
-                deltas.append(ox-ui)
-                relative.append((ox-ui)/ui if ui else 0)
+            tails = {}
+            for run in pair['runs']:
+                metrics = run['metrics']
+                value = metrics.get(metric)
+                if not isinstance(value, dict) or value.get('p95') is None:
+                    continue
+                if metric in ('transition_latency_ms', 'input_to_visible_latency_ms') and value.get('count', 0) < 20:
+                    continue
+                if metric == 'transition_latency_ms':
+                    coverage = metrics.get('transition_coverage', {})
+                    if not coverage.get('expected_actions') or coverage.get('attributed_actions') != coverage['expected_actions']:
+                        continue
+                tails[run['side']] = value['p95']
+            paired_ranges.append({'pair': pair.get('pair'), 'oxide_p95_ms': tails.get('oxide'), 'uikit_p95_ms': tails.get('uikit')})
+            if 'oxide' in tails and 'uikit' in tails and tails['uikit'] > 0:
+                difference = tails['oxide'] - tails['uikit']
+                deltas.append(difference)
+                relative.append(difference / tails['uikit'])
         outcome = 'unavailable'
         if len(pairs) == len(deltas) == 5:
             outcome = 'unresolved'
@@ -504,9 +623,11 @@ def summarize(directory):
             reason = failures[-1]
         score.append({'reason': reason, 'case': case, 'accepted_pairs': len(pairs), 'metric': metric, 'result': outcome,
                       'paired_oxide_minus_uikit_p95_ms': deltas,
-                      'median_paired_difference_ms': statistics.median(deltas) if deltas else None})
+                      'median_paired_difference_ms': statistics.median(deltas) if deltas else None,
+                      'paired_ranges_ms': paired_ranges,
+                      'evidence': ordinary_pair_evidence(case, pairs)})
     (directory/'scorecard.json').write_text(json.dumps(score, indent=2)+'\n')
-    lines = ['# Six-case iOS baseline', '',
+    lines = ['# iOS selected-case baseline', '',
              'Schema-2 cadence reports identity-proven observations with explicit completeness limits. Source-cohort latency requires complete update attribution. System-wide swaps are diagnostic only. These workload-specific results do not establish general renderer superiority.', '',
              '| Case | Accepted pairs | Metric | Result | Median Oxide − UIKit p95 (ms) |',
              '| --- | ---: | --- | --- | ---: |']
@@ -514,8 +635,52 @@ def summarize(directory):
         value = row['median_paired_difference_ms']
         lines.append(f"| {row['case']} | {row['accepted_pairs']}/5 | {row['metric']} | {row['result']} | {value if value is not None else 'unavailable'} |")
     lines += ['', *[f"- {row['case']}: {row['reason']}" for row in score if row['reason']]]
-    lines += ['', 'A directional result requires all five paired differences to agree and a median relative difference of at least 5%. Otherwise the comparison is unresolved. Individual attempts, failures, timing distributions and coverage are retained in runs.json. Cross-framework hitch time, CPU, memory and GPU comparisons remain unavailable.', '']
+    for row in score:
+        resources = row['evidence']['resources']
+        if resources:
+            lines += ['', f"## {row['case']} paired resources", '', '| Resource | Paired observations | Median Oxide − UIKit | Practical margin | Scope |', '| --- | ---: | ---: | ---: | --- |']
+            for item in resources:
+                lines.append(f"| {item['name']} | {item['count']} | {item['median_delta']} | {item['practical_margin']} | {item['scope']} |")
+    lines += ['', 'A directional result requires all five paired differences to agree and a median relative difference of at least 5%. Otherwise the comparison is unresolved. Individual attempts, failures, timing distributions and coverage are retained in runs.json. CPU and footprint use their own evidence and coverage. Comparable GPU duration and calibrated hitch time require independent attribution.', '']
     (directory/'scorecard.md').write_text('\n'.join(lines))
+
+
+def ordinary_pair_evidence(case, pairs):
+    """Compatibility adapter for nested ordinary captures; no synthetic pairing."""
+    from scorecard_ios import resource_phase_metrics
+    evidence = {'latency': {'status': 'see primary metric'}, 'resources': [], 'per_action': [], 'profile_phases': []}
+    for pair in pairs:
+        sides = {run['side']: run.get('metrics', {}) for run in pair['runs']}
+        if set(sides) != {'oxide', 'uikit'}:
+            continue
+        for side, metric in sides.items():
+            for key in ('transition_actions', 'image_phases_visible'):
+                if metric.get(key):
+                    evidence['per_action'].append({'pair': pair.get('pair'), 'side': side, key: metric[key]})
+        phases = resource_phase_metrics(sides)
+        if phases:
+            evidence['profile_phases'].append({'pair': pair.get('pair'), 'phases': phases})
+        resources = [
+            ('process CPU per mutation', 'cpu', 'app_process_running_ms_per_mutation', 'PID-owned thread running core-ms per mutation'),
+            ('sampled footprint', 'memory', 'sampled_max_bytes', 'sampled app physical footprint in bytes'),
+        ]
+        for name, group, key, scope in resources:
+            attrs = [sides[side].get(group) or {} for side in ('oxide', 'uikit')]
+            if not all(attr.get('valid') and isinstance(attr.get(key), (int, float)) for attr in attrs):
+                continue
+            ox, ui = (attr[key] for attr in attrs)
+            row = next((item for item in evidence['resources'] if item['name'] == name), None)
+            if row is None:
+                row = {'name': name, 'values': [], 'scope': scope, 'practical_margin': .05}
+                evidence['resources'].append(row)
+            row['values'].append({'pair': pair.get('pair'), 'oxide': ox, 'uikit': ui, 'oxide_minus_uikit': ox - ui})
+    for item in evidence['resources']:
+        deltas = [v['oxide_minus_uikit'] for v in item['values']]
+        ratios = [v['oxide_minus_uikit'] / v['uikit'] for v in item['values'] if v['uikit'] > 0]
+        item.update(count=len(deltas), median_delta=statistics.median(deltas), observed_delta_range=[min(deltas), max(deltas)],
+                    median_relative_delta=statistics.median(ratios) if ratios else None,
+                    all_five_beyond_margin=len(ratios) == 5 and (max(ratios) <= -.05 or min(ratios) >= .05))
+    return evidence
 
 
 def main():

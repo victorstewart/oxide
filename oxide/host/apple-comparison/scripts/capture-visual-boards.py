@@ -27,6 +27,8 @@ a.cases = a.cases or cases
 if any(case not in cases for case in a.cases):
     p.error('Unknown case for selected suite')
 stages = [0, 10, 19.9] if a.suite == 'core' else [0, 1, 2]
+cycle = stages + [0] if a.suite == 'visual' else stages
+restorations = {}
 prefix = '' if a.suite == 'core' else 'visual-'
 if a.output.exists() and any(a.output.iterdir()):
     p.error("Use a new output directory to preserve existing evidence")
@@ -62,21 +64,25 @@ for side, app in [('oxide', 'OxideBenchIOS'), ('uikit', 'UIKitBenchIOS')]:
     bundle = 'com.oxide.comparison.' + side + 'benchios'
     container = pathlib.Path(sim('get_app_container', a.device, bundle, 'data'))
     for case in a.cases:
-        for stage in stages:
-            name = f'{side}-{prefix}{case}-{stage}'
-            run_id = name + '-' + str(time.time_ns())
+        for i, stage in enumerate(cycle):
+            restored = i == 3
+            name = f'{side}-{prefix}{case}-' + ('restored' if restored else str(stage))
             receipt = container / 'Documents/core-result.json'
-            receipt.unlink(missing_ok=True)
-            (container / "tmp/oxide-visual-render-error.txt").unlink(missing_ok=True)
-            sim('launch', '--terminate-running-process', a.device, bundle,
-                '-oxide-core-case', prefix + case, '-oxide-core-checkpoint', str(stage),
-                '-oxide-core-run-id', run_id)
+            if a.suite == 'core' or i == 0:
+                run_id = name + '-' + str(time.time_ns())
+                receipt.unlink(missing_ok=True)
+                (container / "tmp/oxide-visual-render-error.txt").unlink(missing_ok=True)
+                sim('launch', '--terminate-running-process', a.device, bundle,
+                    '-oxide-core-case', prefix + case, '-oxide-core-checkpoint', str(stage),
+                    '-oxide-core-run-id', run_id, *(['-oxide-core-restore'] if a.suite == 'visual' else []))
+            else:
+                sim('spawn', a.device, 'notifyutil', '-p', 'com.oxide.compare-core.next.' + run_id)
             result = None
             for _ in range(100):
                 if receipt.exists():
                     result = json.loads(receipt.read_text())
                     if result.get('run_id') == run_id:
-                        if result['status'] == 'checkpoint-ready':
+                        if result['status'] == 'checkpoint-ready' and (a.suite == 'core' or result.get('checkpoint_cycle_index') == i):
                             break
                         if result.get('error'):
                             (a.output / (name + '.json')).write_text(json.dumps(result, indent=2) + '\n')
@@ -87,15 +93,62 @@ for side, app in [('oxide', 'OxideBenchIOS'), ('uikit', 'UIKitBenchIOS')]:
                 time.sleep(.2)
             else:
                 raise RuntimeError((run_id, result))
-            time.sleep(.25)
-            sim('io', a.device, 'screenshot', str(a.output / (name + '.png')))
+            previous = None
+            # A ready receipt can precede the OS foreground transition. Require a stable
+            # viewport before comparing decoded pixels from a fixed checkpoint.
+            for _ in range(12):
+                time.sleep(.2)
+                sim('io', a.device, 'screenshot', str(a.output / (name + '.png')))
+                with Image.open(a.output / (name + '.png')) as raw:
+                    w, h = raw.size
+                    x, y = (w - 1170) // 2, (h - 2532) // 2
+                    current = raw.convert('RGB').crop((x, y, x + 1170, y + 2532)).tobytes()
+                if current == previous:
+                    break
+                previous = current
+            else:
+                raise RuntimeError(f'{name}: fixed checkpoint did not settle to repeatable pixels')
             (a.output / (name + '.json')).write_text(json.dumps(result, indent=2) + '\n')
             # Fixed 390x844-point content centered in the simulator screenshot.
             screenshot = Image.open(a.output / (name + '.png')).convert('RGB')
             width, height = screenshot.size
             left, top = (width - 1170) // 2, (height - 2532) // 2
             screenshot.crop((left, top, left + 1170, top + 2532)).save(a.output / (name + '-crop.png'))
+            if restored:
+                with Image.open(a.output / f'{side}-{prefix}{case}-0-crop.png') as first:
+                    with Image.open(a.output / (name + '-crop.png')) as last:
+                        restorations.setdefault(prefix + case, {})[side] = {
+                            'run_id': run_id, 'stages': cycle,
+                            'initial_pixels_sha256': hashlib.sha256(first.tobytes()).hexdigest(),
+                            'restored_pixels_sha256': hashlib.sha256(last.tobytes()).hexdigest(),
+                            'exact_restoration': first.tobytes() == last.tobytes()}
             print(name, flush=True)
+# Candidate manifest. The reviewer decides cross-framework equivalence after
+# inspecting both sides, including motion where the fixture animates.
+workspace = root / 'oxide'
+source = subprocess.check_output(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'xtask', '--', 'ios', 'compare-core', '--source-identity'],
+    cwd=workspace, text=True, timeout=120).strip()
+manifest = {'source_sha256': source, 'device': a.device, 'scope': 'simulator correctness', 'cases': {}}
+for case in a.cases:
+    key = prefix + case
+    entry = {'status': 'review-required', 'repeated_cycles_verified': False, 'checkpoints': []}
+    for stage in stages:
+        check = {'time': stage}
+        for side in ('oxide', 'uikit'):
+            path = a.output / f'{side}-{key}-{stage}-crop.png'
+            check[side] = {'path': path.name, 'sha256': sha(path)}
+        entry['checkpoints'].append(check)
+    if key in restorations:
+        entry['restoration'] = {}
+        for side, proof in restorations[key].items():
+            restored = a.output / f'{side}-{key}-restored-crop.png'
+            entry['restoration'][side] = {**proof, 'path': restored.name, 'sha256': sha(restored)}
+        entry['repeated_cycles_verified'] = all(proof['exact_restoration'] for proof in restorations[key].values())
+    manifest['cases'][key] = entry
+(a.output / 'visual-evidence.json').write_text(json.dumps(manifest, indent=2) + '\n')
+if restorations:
+    (a.output / 'restoration.json').write_text(json.dumps(restorations, indent=2) + '\n')
 (a.output / 'identities.json').write_text(json.dumps(identity, indent=2) + '\n')
 parts = ['<!doctype html><meta charset="utf-8"><title>Oxide / UIKit visual boards</title>',
          '<style>body{font:16px system-ui;margin:24px;background:#eee}section{display:grid;grid-template-columns:1fr 1fr;gap:12px}img{width:100%}h2,h3{grid-column:1/-1}</style>',

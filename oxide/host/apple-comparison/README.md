@@ -65,3 +65,79 @@ timed population.
 links the Rust static library for the Oxide app; the UIKit adapter uses the same
 fixtures directly. `scripts/guard-cargo-target.sh` protects the Xcode Cargo target,
 and the visual capture/color scripts validate the simulator checkpoint review path.
+
+## Focused iPhone profiles
+
+Each profile uses one of the existing sixteen cases. Omit the profile to replay
+its original workload. Use the same signed Release products for visual review
+and acquisition.
+
+| Case | Profile | Work and observations |
+| --- | --- | --- |
+| `scroll` | `scroll-input` | Two window-coordinate drags through the OS in a 1,000-row collection. Receipts retain raw touch phases, release offsets, rows, interruption during deceleration and settle. Input latency requires a changed generation with a unique actual presentation. |
+| `images` | `images-lifecycle` | A fresh process opens two local images, reveals two others, releases the page, reopens the originals and settles. Records phase footprint, completed submissions and actual content-presentation timing where attributable. Standalone XCTest records executable entry to its first accepted zoom tap. |
+| `local` | `local-capacity` | Four seconds each of idle, 10 Hz sparse work, 30 Hz, 60 Hz and settled idle. The 20-second cycle repeats in longer recordings. Phase receipts keep CPU, interrupt wakeups, entry/end and sampled peak footprint, requested/submitted counts and time to pause the display link. |
+
+From the Rust workspace, build the UI tests for the chosen physical iPhone with
+the `CoreComparison` scheme and Release configuration. Use the
+architecture-specific `.xctestrun` under the resulting `Build/Products`. The
+runner prepares a copy for each run and arms XCTest before launching the measured
+app. The named run-begin signal starts the gesture sequence.
+
+```sh
+cargo xtask ios compare-core --case scroll --profile scroll-input \
+  --device "$IPHONE_UDID" --apps "$PRODUCTS/Release-iphoneos" \
+  --input-xctestrun "$SIGNED_TEST_PLAN" --visual-evidence "$REVIEW" --output "$NEW_OUTPUT"
+```
+
+For local and images, `scripts/capture-resource-phases.py --profile PROFILE
+--device UDID --products RELEASE_PRODUCTS --output NEW_DIRECTORY` produces a
+physical review manifest. Each screenshot is bracketed by matching phase and run
+receipts. For scroll, use the standalone UI test with
+`scripts/prepare-input-driver.py TEMPLATE PLAN SIDE RUN_ID --direct --visual-review`.
+Launch the scroll app with the same ID and the scroll-input profile before running
+the test. Export its initial, forward and reversed attachments as `initial.png`,
+`forward.png` and `reversed.png` under each side directory. Retain the device
+UDID, profile, run ID and executable SHA-256 in `review.json` beside them, and pass
+their parent to `capture-resource-phases.py --scroll-captures`. The screenshots
+belong to a separate correctness pass. Review the two sides and repeated cycles
+before marking a case passed. A blocked case carries the exact reason.
+
+The image UI test also supports standalone fresh launches and external trace
+coordination. Standalone accepted-input latency includes the delay until XCTest
+actually sends the first tap. A traced launch that waits for the recorder reports
+screen-open timing separately. The eviction step releases the app's page references
+and renderer handles. OS filesystem cache state is uncontrolled.
+
+## Visual transitions and restoration
+
+`scripts/capture-visual-boards.py` advances each visual case through stages
+0, 1, 2 and 0 in one process per framework and waits for stable fixture pixels.
+`restoration.json` reports decoded initial/restored equality. The separate
+`scripts/capture-visual-motion.py --device SIMULATOR_UDID --products SIM_PRODUCTS
+--case visual-controls --output NEW_DIRECTORY` samples the live board around the
+two- and four-second transitions. It retains the actual screenshot time bounds,
+decoded viewport changes, timestamped filmstrips and timed receipts.
+Both scripts require Pillow. Use an environment where it is installed.
+
+## Matched native Mac control
+
+Build `cargo build --release -p oxide-macos-comparison`. Run
+`tools/run_macos_opaque_tiles.py --binary target/release/oxide-macos-comparison
+--output NEW_DIRECTORY --repeats 5` from the Rust workspace with Python and
+Pillow. Each fresh foreground process draws the same 64 overlapping opaque
+tiles at the screen's native scale and mutates eight per generation. Review
+decoded color-managed initial, changed and restored frames, visibility, equal
+submitted work, CPU and footprint. Oxide's drawable presentation callbacks and
+Core Animation's transaction submissions have different scopes. Process CPU
+excludes WindowServer work.
+
+The visual-board capture also writes a candidate `visual-evidence.json`. Its
+restoration records bind each restored screenshot to its run ID, stage sequence
+and decoded initial/restored pixel hashes. The runner verifies the restoration
+artifact for every selected visual board. Merge separately captured selected
+cases only when their source and build identities agree.
+
+Ordinary and diagnostic measured windows sample app physical footprint at 1 Hz
+on both sides. The reported maximum is a sampled maximum. Whole-device energy
+recordings omit this process sampler.

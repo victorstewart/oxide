@@ -56,6 +56,7 @@ fn retained_runtime(case: Case) -> Runtime
    }).collect();
    let collection = ui::collection::CollectionView::new(ui::collection::CollectionMode::VerticalGrid {col_width: fixture.viewport[0] as f32, spacing: 0.0});
    let suite = Suite {
+      interaction_scroll: None, interaction_events: 0,
       case, checkpoint: false, shapes: vec![0.0; fixture.shapes.count], text_values: vec![0; fixture.text.count],
       local_values: vec![0; fixture.local.count], last_text_step: None, last_local_step: None, text_labels,
       local_labels, buttons, button_states: (0..fixture.local.count).map(|_| ButtonState::default()).collect(),

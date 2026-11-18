@@ -40,3 +40,32 @@ presentation accounting.
 The comparison harness preserves its shared fixtures, hosts, reducers, visual
 goldens, and physical-device restrictions. Historical benchmark evidence is not an
 admission dependency.
+
+## Delivery and resource decisions
+
+The ordinary five-pair report retains every selected case. Continuous cases
+report attributable presentation intervals. Sparse visual transitions retain
+individual action latencies, with a p95 headline only for a complete cohort
+of at least twenty observations. Synthetic scroll and OS-driven scroll have
+separate identities. Latency from real input requires the timestamp of a
+changed move and the actual presentation of that generation. Keep per-pair
+resource differences, their observed range, sample coverage and a practical
+margin beside a directional result. An observed range across five pairs is
+descriptive uncertainty.
+
+The optional image, capacity and input profiles are phases of the existing
+cases. Match profile, device, signed executable, fixture and reviewed output
+before scoring. Separate idle holds from active motion. Report CPU in process
+core time, footprint in bytes and energy in whole-device battery percentage
+points. Energy uses a counterbalanced quartet with pre/post controls, a
+complete matching attempt and contemporaneous delivered-quality evidence.
+Retain unequal trajectories, lost updates, missing presentation attribution,
+visual mismatches and unstable controls as explicit limitations.
+
+The scroll energy gate permits up to 25% difference in measured gesture
+duration and travel, and one row difference at the ends of the observed row
+range. Both paths must interrupt inertia, reverse, settle, and provide complete
+attribution for the targeted updates. Compare the paired active presentation
+interval and changed-input latency within one 120 Hz display period. Use the
+observed maximum below twenty events. These are comparison tolerances, and the
+scorecard retains the underlying values.

@@ -11,6 +11,7 @@ use oxide_comparison_runtime as runtime;
 use serde::Serialize;
 
 mod profile;
+mod tile_control;
 
 struct CountingAllocator;
 static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
@@ -667,6 +668,10 @@ fn run_offscreen() -> i32
 
 fn main()
 {
+   if std::env::var_os("OXIDE_MAC_TILE_CONTROL").is_some()
+   {
+      std::process::exit(tile_control::run());
+   }
    if std::env::var_os("OXIDE_MAC_OFFSCREEN").is_some()
    {
       if std::env::var_os("OXIDE_MAC_PROFILE_SECONDS").is_some()

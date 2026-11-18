@@ -13,6 +13,8 @@ private func oxideCoreSuiteInit(_ name: UnsafePointer<CChar>, _ checkpoint: UInt
 private func oxideCoreSuiteDraw(_ drawable: UnsafeMutableRawPointer, _ time: Double, _ generation: UInt64) -> Int32
 @_silgen_name("oxide_core_suite_settle")
 private func oxideCoreSuiteSettle()
+@_silgen_name("oxide_core_suite_image_page")
+private func oxideCoreSuiteImagePage(_ page: Int32) -> Int32
 @_silgen_name("oxide_core_suite_reset")
 private func oxideCoreSuiteReset()
 @_silgen_name("oxide_core_suite_advance")
@@ -89,7 +91,8 @@ final class OxideCoreSuiteAdapter: CoreSuiteAdapter, CoreSuiteInstrumentation
       layer.contentsScale = 3
       layer.drawableSize = CGSize(width: 1170, height: 2532)
       window.rootViewController?.view.addSubview(view)
-      let result = caseName.withCString {oxideCoreSuiteInit($0, checkpoint ? 1 : 0)}
+      let initializationName = try CoreWorkloadProfile.requested(for: caseName) == .imagesLifecycle ? "images-lifecycle" : caseName
+      let result = initializationName.withCString {oxideCoreSuiteInit($0, checkpoint ? 1 : 0)}
       guard result == 0 else {throw CoreProbeError.renderer}
    }
 
@@ -183,5 +186,15 @@ final class OxideCoreSuiteAdapter: CoreSuiteAdapter, CoreSuiteInstrumentation
 
 func makeCoreSuiteAdapter(window: UIWindow, caseName: String, checkpoint: Bool) throws -> CoreSuiteAdapter
 {
-   try OxideCoreSuiteAdapter(window: window, caseName: caseName, checkpoint: checkpoint)
+   if CommandLine.arguments.contains("scroll-input") {return try OxideScrollInputAdapter(window: window)}
+   return try OxideCoreSuiteAdapter(window: window, caseName: caseName, checkpoint: checkpoint)
+}
+
+
+extension OxideCoreSuiteAdapter: CoreImageLifecycle
+{
+   func selectImagePage(_ page: Int?) throws
+   {
+      guard oxideCoreSuiteImagePage(Int32(page ?? -1)) == 0 else {throw CoreProbeError.renderer}
+   }
 }

@@ -16,7 +16,7 @@ struct Cli
 {
    cases: Vec<String>, device: Option<String>, output: Option<PathBuf>,
    team: Option<String>, apps: Option<PathBuf>, visual: Option<PathBuf>, qualification: Option<PathBuf>, pilot: bool,
-   sweep: bool, sweep_energy_only: bool, sweep_attempt_limit: Option<usize>, sweep_resume: Option<PathBuf>, pilot_renewal: bool, instruments_launch: bool, pilot_resume: Option<PathBuf>, pilot_history: Vec<PathBuf>, pilot_order: Option<String>,
+   sweep: bool, sweep_energy_only: bool, sweep_attempt_limit: Option<usize>, sweep_resume: Option<PathBuf>, pilot_renewal: bool, instruments_launch: bool, pilot_resume: Option<PathBuf>, pilot_history: Vec<PathBuf>, pilot_order: Option<String>, profile: Option<String>, input_xctestrun: Option<PathBuf>,
 }
 
 pub(super) fn run(args: &[String]) -> Result<()>
@@ -28,36 +28,33 @@ pub(super) fn run(args: &[String]) -> Result<()>
    }
    let cli = parse(args)?;
    let root = super::locate_workspace_root()?;
+   validate_profile(cli.profile.as_deref(), &cli.cases)?;
+   ensure!(cli.profile.as_deref() != Some("scroll-input") || cli.input_xctestrun.as_ref().is_some_and(|path| path.is_file()), "--profile scroll-input requires a prebuilt signed --input-xctestrun file");
+   if let Some(path) = &cli.input_xctestrun {ensure!(path.is_file() && matches!(cli.profile.as_deref(), Some("scroll-input" | "images-lifecycle")), "--input-xctestrun requires a signed test plan and an input profile");}
    if cli.sweep {return run_sweep(&root, cli);}
    ensure!(!(cli.pilot && cli.pilot_renewal), "--pilot and --pilot-renewal are mutually exclusive");
    ensure!(cli.pilot_renewal || cli.pilot_resume.is_none(), "--pilot-resume requires --pilot-renewal");
    ensure!(!cli.instruments_launch || cli.pilot_renewal, "--instruments-launch requires --pilot-renewal");
-   if cli.pilot {return run_pilot(&root, cli);}
-   if cli.pilot_renewal {return run_pilot_renewal(&root, cli);}
+   if cli.pilot {ensure!(cli.profile.is_none(), "--profile is supported only by compare-core and --sweep"); return run_pilot(&root, cli);}
+   if cli.pilot_renewal {ensure!(cli.profile.is_none(), "--profile is supported only by compare-core and --sweep"); return run_pilot_renewal(&root, cli);}
    ensure!(cli.pilot_history.is_empty() && cli.pilot_order.is_none(), "pilot history/order require --pilot or --pilot-renewal");
    let cases: Vec<String> = if cli.cases.is_empty() {CASES.iter().map(|v| v.to_string()).collect()} else {cli.cases};
    for case in &cases {ensure!(CASES.contains(&case.as_str()), "unknown case {case}");}
+   ensure!(cli.profile.is_none() || cases.len() == 1, "--profile requires one focused --case");
    let visual_path = cli.visual.context("--visual-evidence must name a current-run visual evidence JSON")?;
    let visual: Value = serde_json::from_slice(&fs::read(&visual_path)?)?;
+   ensure!(visual["profile"] == json!(cli.profile.as_deref()), "visual evidence profile differs from requested run profile");
    let source_hash = source_hash(&root)?;
    ensure!(visual["source_sha256"].as_str() == Some(&source_hash), "visual evidence source identity does not match current fixtures");
    for case in &cases
    {
-      let checks = visual["cases"][case]["checkpoints"].as_array().context("missing visual checkpoints")?;
-      ensure!(visual["cases"][case]["status"] == "passed" && checks.len() == 3, "{case}: visual equivalence is blocked: {}", visual["cases"][case]["reason"]);
-      for (check, time) in checks.iter().zip(checkpoint_times(case))
-      {
-         ensure!(check["time"].as_f64() == Some(time), "invalid checkpoint time");
-         for side in ["oxide", "uikit"]
-         {
-            let path = Path::new(check[side]["path"].as_str().context("missing checkpoint path")?);
-            let path = if path.is_absolute() {path.to_path_buf()} else {visual_path.parent().unwrap().join(path)};
-            ensure!(check[side]["sha256"].as_str() == Some(&hash_file(&path)?), "checkpoint hash mismatch: {}", path.display());
-         }
-      }
+      let entry = &visual["cases"][case];
+      ensure!(entry["status"] == "passed", "{case}: visual equivalence is blocked: {}", entry["reason"]);
+      validate_checkpoints(case, cli.profile.as_deref(), entry, &visual_path)?;
    }
    let device = super::resolve_uikit_physical_device(&root, cli.device.as_deref())?;
    ensure!(device.product_type.starts_with("iPhone"), "official comparison requires the physical ProMotion iPhone");
+   if cli.profile.is_some() {ensure!(visual["device"] == device.udid, "profile visual evidence belongs to a different device");}
    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
    let out = cli.output.unwrap_or_else(|| std::env::temp_dir().join(format!("oxide-core-{stamp}")));
    ensure!(!out.exists() || fs::read_dir(&out)?.next().is_none(), "output must be new or empty; retained runs are never overwritten");
@@ -69,6 +66,7 @@ pub(super) fn run(args: &[String]) -> Result<()>
       let app = find_app(&apps, name)?;
       let executable_sha256 = hash_file(&app.join(name))?;
       let side = if name == "OxideBenchIOS" {"oxide"} else {"uikit"};
+      if cli.profile.is_some() {ensure!(visual["device_binaries"][side].as_str().is_some(), "profile comparison requires profile-specific reviewed binary identity for {side}");}
       if let Some(expected) = visual.get("device_binaries").and_then(|binaries| binaries[side].as_str())
       {
          ensure!(expected == executable_sha256, "visual evidence binary identity differs for {side}");
@@ -79,7 +77,7 @@ pub(super) fn run(args: &[String]) -> Result<()>
    write_json(&out.join("identity.json"), &json!({"schema_version":2,"source_sha256":source_hash,"visual_evidence":visual,
       "visual_evidence_path":visual_path,"visual_evidence_sha256":hash_file(&visual_path)?,
       "device":{"name":device.name,"udid":device.udid,"product_type":device.product_type,"os_version":device.os_version,"os_build":device.os_build},
-      "apps":identities,"protocol":{"warmup_seconds":5,"measured_seconds":20,"settled_seconds":5,"pairs":5,"maximum_replacement_pairs":1}}))?;
+      "apps":identities,"profile":cli.profile,"protocol":{"cases":cases,"profile":cli.profile,"warmup_seconds":5,"measured_seconds":20,"settled_seconds":5,"pairs":5,"maximum_replacement_pairs":1}}))?;
    let mut results = Vec::new();
    for case in &cases
    {
@@ -98,7 +96,7 @@ pub(super) fn run(args: &[String]) -> Result<()>
                let directory = out.join(format!("{case}-pair{pair}-attempt{attempt}-{side}"));
                fs::create_dir(&directory)?;
                println!("Core comparison: {case}, pair {}, attempt {}, {side}", pair + 1, attempt + 1);
-               match capture(&root, &device, &directory, case, side)
+               match capture(&root, &device, &directory, case, side, cli.profile.as_deref(), cli.input_xctestrun.as_deref())
                {
                   Ok(result) => acquired.push(json!({"side":side,"directory":directory,"metrics":result})),
                   Err(error) =>
@@ -129,9 +127,9 @@ fn sweep_order(case_index: usize) -> [&'static str; 4]
    if case_index % 2 == 0 {["oxide", "uikit", "uikit", "oxide"]} else {["uikit", "oxide", "oxide", "uikit"]}
 }
 
-fn sweep_diagnostic(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str) -> Result<Value>
+fn sweep_diagnostic(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str, profile: Option<&str>, input_xctestrun: Option<&Path>) -> Result<Value>
 {
-   let completion = record_capture(root, device, out, case, side, "diagnostic", false, true)?;
+   let completion = record_capture(root, device, out, case, side, "diagnostic", false, true, profile, input_xctestrun)?;
    let trace = out.join("capture.trace");
    let toc = out.join("trace-toc.xml");
    let xml = out.join("trace.xml");
@@ -160,7 +158,8 @@ fn completed_sweep_group(runs: &[Value], case_index: usize, mode: &str) -> Optio
 
 fn run_sweep(root: &Path, cli: Cli) -> Result<()>
 {
-   ensure!(!cli.pilot && !cli.pilot_renewal && cli.pilot_resume.is_none() && cli.pilot_history.is_empty() && cli.pilot_order.is_none() && cli.cases.is_empty(), "--sweep uses the fixed sixteen-case protocol");
+   ensure!(!cli.pilot && !cli.pilot_renewal && cli.pilot_resume.is_none() && cli.pilot_history.is_empty() && cli.pilot_order.is_none(), "--sweep is incompatible with pilot options");
+   if let Some(profile) = &cli.profile {ensure!(cli.cases.len() == 1, "--profile requires one focused --case in --sweep"); validate_profile(Some(profile), &cli.cases)?;}
    ensure!(!cli.sweep_energy_only || cli.sweep_resume.is_some(), "energy-only continuation requires retained diagnostic failure evidence");
    let diagnostic_blocker = if cli.sweep_energy_only {Some("Repeated Instruments diagnostic recordings lack a complete measurement window; detailed diagnostics remain blocked. Whole-device energy is measured independently.")} else {None};
    let attempt_limit = cli.sweep_attempt_limit.unwrap_or(102);
@@ -168,29 +167,23 @@ fn run_sweep(root: &Path, cli: Cli) -> Result<()>
    let qualification_path = cli.qualification.as_ref().context("--sweep requires --qualification naming a current-run qualification JSON")?;
    let qualification: Value = serde_json::from_slice(&fs::read(qualification_path)?)?;
    ensure!(qualification["normal_and_stall_probes_valid"] == true && qualification["energy_captures_in_quartet"] == 4, "measurement qualification is incomplete");
+   if !qualification["profile"].is_null() {ensure!(qualification["profile"] == json!(cli.profile.as_deref()), "qualification is restricted to another profile");}
    let visual_path = cli.visual.context("--sweep requires refreshed --visual-evidence")?;
    let visual: Value = serde_json::from_slice(&fs::read(&visual_path)?)?;
+   ensure!(visual["profile"] == json!(cli.profile.as_deref()), "visual evidence profile differs from requested sweep profile");
    let source = source_hash(root)?;
    ensure!(visual["source_sha256"] == source, "visual source identity differs from measured fixtures");
-   for case in CASES
+   let selected_cases: Vec<&str> = if cli.cases.is_empty() {CASES.to_vec()} else {cli.cases.iter().map(String::as_str).collect()};
+   for case in &selected_cases {ensure!(CASES.contains(case), "unknown case {case}");}
+   for case in &selected_cases
    {
       let entry = &visual["cases"][*case];
       if entry["status"] == "blocked" {ensure!(entry["reason"].as_str().is_some_and(|v| !v.is_empty()), "blocked case requires exact reason"); continue;}
       ensure!(entry["status"] == "passed" && entry["repeated_cycles_verified"] == true, "{case}: visual/repeated-cycle verification is incomplete");
-      let checkpoints = entry["checkpoints"].as_array().context("missing checkpoints")?;
-      ensure!(checkpoints.len() == 3, "{case}: three checkpoints required");
-      for (check, expected) in checkpoints.iter().zip(checkpoint_times(case))
-      {
-         ensure!(check["time"].as_f64() == Some(expected), "checkpoint time mismatch");
-         for side in ["oxide", "uikit"]
-         {
-            let path = PathBuf::from(check[side]["path"].as_str().context("missing screenshot path")?);
-            let path = if path.is_absolute() {path} else {visual_path.parent().unwrap().join(path)};
-            ensure!(check[side]["sha256"] == hash_file(&path)?, "screenshot identity mismatch");
-         }
-      }
+      validate_checkpoints(case, cli.profile.as_deref(), entry, &visual_path)?;
    }
    let device = super::resolve_uikit_physical_device(root, cli.device.as_deref())?;
+   if cli.profile.is_some() {ensure!(visual["device"] == device.udid, "profile visual evidence belongs to a different device");}
    let out = cli.output.context("--sweep requires a new --output directory")?;
    ensure!(!out.exists() || fs::read_dir(&out)?.next().is_none(), "sweep output must be new; attempts are preserved");
    fs::create_dir_all(&out)?;
@@ -209,11 +202,14 @@ fn run_sweep(root: &Path, cli: Cli) -> Result<()>
       identities.insert(side.into(), json!({"app":app,"executable_sha256":hash}));
       bounded(root, "xcrun", &strings(&["devicectl", "device", "install", "app", "--device", &device.udid, &app.to_string_lossy()]), &out.join(format!("install-{side}.log")), 120)?;
    }
-   write_json(&out.join("identity.json"), &json!({"source_sha256":source,"apps":identities,"visual":visual,"device":details,"protocol":{"cases":CASES,"energy_captures":64,"diagnostic_captures":32,"maximum_energy_replacement_quartets":1,"maximum_diagnostic_replacement_pairs":1,"maximum_sweep_attempts":attempt_limit,"diagnostic_blocker":diagnostic_blocker,"qualification_attempts":18,"maximum_program_attempts":120}}))?;
+   if let Some(qualification_cases) = qualification.get("cases") {ensure!(qualification_cases == &json!(selected_cases), "qualification cases differ from requested sweep cases");}
+   write_json(&out.join("identity.json"), &json!({"source_sha256":source,"apps":identities,"visual":visual,"device":details,"profile":cli.profile,"protocol":{"cases":selected_cases,"energy_captures":selected_cases.len() * 4,"diagnostic_captures":selected_cases.len() * 2,"maximum_energy_replacement_quartets":1,"maximum_diagnostic_replacement_pairs":1,"maximum_sweep_attempts":attempt_limit,"diagnostic_blocker":diagnostic_blocker,"qualification_attempts":18,"maximum_program_attempts":120}}))?;
    let mut runs = Vec::new();
    if let Some(previous) = &cli.sweep_resume
    {
       let old: Value = serde_json::from_slice(&fs::read(previous.join("identity.json"))?)?;
+      ensure!(old["profile"] == json!(cli.profile.as_deref()), "resume profile differs");
+      ensure!(old["protocol"]["cases"] == json!(selected_cases), "resume cases differ");
       ensure!(old["device"]["result"]["identifier"].as_str().context("missing resume device identity")? == details["result"]["identifier"].as_str().context("missing current device identity")?, "resume device differs");
       for side in ["oxide", "uikit"] {ensure!(old["apps"][side]["executable_sha256"] == identities[side]["executable_sha256"], "resume app binary differs");}
       let retained: Vec<Value> = serde_json::from_slice(&fs::read(previous.join("runs.json"))?)?;
@@ -261,7 +257,7 @@ fn run_sweep(root: &Path, cli: Cli) -> Result<()>
    let mut energy_replacement_used = false;
    let mut diagnostic_replacement_used = false;
    let mut attempts = 0;
-   for (case_index, case) in CASES.iter().enumerate()
+   for (case_index, case) in CASES.iter().enumerate().filter(|(_, case)| selected_cases.contains(case))
    {
       if visual["cases"][*case]["status"] == "blocked"
       {
@@ -293,9 +289,9 @@ fn run_sweep(root: &Path, cli: Cli) -> Result<()>
                println!("Batch {} / 4: {case} {mode}, attempt {attempt}, {side}", case_index / 4 + 1);
                let result = if mode == "energy"
                {
-                  (|| -> Result<Value> {let completion = record_capture(root, &device, &directory, case, side, "energy", false, true)?; let power = reduce_energy_capture(root, &directory, side, &completion)?; Ok(json!({"completion":completion,"power":power}))})()
+                  (|| -> Result<Value> {let completion = record_capture(root, &device, &directory, case, side, "energy", false, true, cli.profile.as_deref(), cli.input_xctestrun.as_deref())?; let power = reduce_energy_capture(root, &directory, side, &completion)?; Ok(json!({"completion":completion,"power":power}))})()
                }
-               else {sweep_diagnostic(root, &device, &directory, case, side)};
+               else {sweep_diagnostic(root, &device, &directory, case, side, cli.profile.as_deref(), cli.input_xctestrun.as_deref())};
                if directory.join("recording.json").is_file() {attempts += 1;}
                match result
                {
@@ -323,12 +319,45 @@ fn run_sweep(root: &Path, cli: Cli) -> Result<()>
       if !completed
       {
          let reason = runs.last().and_then(|run| run.get("reason")).cloned().unwrap_or(json!("acquisition failed"));
-         for pending in &CASES[case_index + 1..] {cases.push(json!({"case":pending,"status":"acquisition-blocked","reason":reason}));}
+         for pending in CASES.iter().skip(case_index + 1).filter(|pending| selected_cases.contains(pending)) {cases.push(json!({"case":pending,"status":"acquisition-blocked","reason":reason}));}
          write_json(&out.join("cases.json"), &json!(cases))?;
          break;
       }
    }
    write_json(&out.join("status.json"), &json!({"status":"sweep-acquisition-complete-review-pending","attempts":attempts,"cases":cases,"energy_replacement_used":energy_replacement_used,"diagnostic_replacement_used":diagnostic_replacement_used,"equal_delivery_efficiency_claim":false}))?;
+   let scorecard = root.join("host/apple-comparison/tools/scorecard_ios.py");
+   bounded(root, "python3", &strings(&[&scorecard.to_string_lossy(), "--sweep", &out.to_string_lossy()]), &out.join("scorecard.log"), 30)?;
+   Ok(())
+}
+
+fn validate_checkpoints(case: &str, profile: Option<&str>, entry: &Value, manifest: &Path) -> Result<()>
+{
+   let checks = entry["checkpoints"].as_array().context("missing visual checkpoints")?;
+   let expected = profile_checkpoint_names(profile);
+   ensure!(checks.len() == expected.len(), "{case}: expected {} checkpoints", expected.len());
+   for (index, check) in checks.iter().enumerate()
+   {
+      if profile.is_some() {ensure!(check["name"] == expected[index], "{case}: expected checkpoint {}", expected[index]);}
+      else {ensure!(check["time"].as_f64() == Some(checkpoint_times(case)[index]), "{case}: checkpoint time mismatch");}
+      for side in ["oxide", "uikit"]
+      {
+         let file = manifest.parent().unwrap_or(Path::new(".")).join(check[side]["path"].as_str().context("missing screenshot path")?);
+         ensure!(check[side]["sha256"] == hash_file(&file)?, "{case}: checkpoint hash mismatch: {}", file.display());
+      }
+   }
+   if case.starts_with("visual-")
+   {
+      ensure!(entry["repeated_cycles_verified"] == true, "{case}: same-process restoration has not been verified");
+      for side in ["oxide", "uikit"]
+      {
+         let proof = &entry["restoration"][side];
+         ensure!(proof["stages"] == json!([0, 1, 2, 0]) && proof["run_id"].as_str().is_some_and(|id| !id.is_empty()), "{case}/{side}: missing restoration sequence or run ID");
+         ensure!(proof["exact_restoration"] == true && proof["initial_pixels_sha256"].as_str().is_some_and(|value| value.len() == 64)
+            && proof["initial_pixels_sha256"] == proof["restored_pixels_sha256"], "{case}/{side}: restoration pixels differ");
+         let path = manifest.parent().unwrap_or(Path::new(".")).join(proof["path"].as_str().context("missing restored screenshot")?);
+         ensure!(proof["sha256"] == hash_file(&path)?, "{case}/{side}: restored screenshot hash mismatch");
+      }
+   }
    Ok(())
 }
 
@@ -336,6 +365,17 @@ fn checkpoint_times(case: &str) -> [f64; 3]
 {
    if case.starts_with("visual-") {[0.0, 1.0, 2.0]}
    else {[0.0, 10.0, 19.9]}
+}
+
+fn profile_checkpoint_names(profile: Option<&str>) -> &'static [&'static str]
+{
+   match profile
+   {
+      Some("scroll-input") => &["initial", "forward", "reversed"],
+      Some("images-lifecycle") => &["cold-open", "reveal", "leave", "revisit"],
+      Some("local-capacity") => &["idle", "sparse-10hz", "burst-30hz", "burst-60hz", "settled"],
+      _ => &["baseline-0", "baseline-1", "baseline-2"],
+   }
 }
 
 fn parse(args: &[String]) -> Result<Cli>
@@ -364,10 +404,20 @@ fn parse(args: &[String]) -> Result<Cli>
          "--apps" => cli.apps = Some(value.into()),
          "--visual-evidence" => cli.visual = Some(value.into()),
          "--qualification" => cli.qualification = Some(value.into()),
+         "--profile" => cli.profile = Some(value.clone()),
+         "--input-xctestrun" => cli.input_xctestrun = Some(value.into()),
          _ => bail!("unknown option {option}"),
       }
    }
    Ok(cli)
+}
+
+fn validate_profile(profile: Option<&str>, cases: &[String]) -> Result<()>
+{
+   let Some(profile) = profile else {return Ok(());};
+   let expected = match profile {"scroll-input" => "scroll", "images-lifecycle" => "images", "local-capacity" => "local", _ => bail!("unknown --profile {profile}")};
+   ensure!(cases.is_empty() || cases.iter().all(|case| case == expected), "--profile {profile} requires --case {expected}");
+   Ok(())
 }
 
 fn strings(values: &[&str]) -> Vec<String> {values.iter().map(|v| v.to_string()).collect()}
@@ -388,7 +438,7 @@ fn source_hash(root: &Path) -> Result<String>
    }
    let base = root.join("host/apple-comparison");
    let mut files = Vec::new();
-   for name in ["Shared", "Oxide-iOS", "UIKit-iOS", "oxide-comparison-runtime", "fixtures"] {visit(&base.join(name), &mut files)?;}
+   for name in ["Shared", "Oxide-iOS", "UIKit-iOS", "CoreComparisonUITests", "oxide-comparison-runtime", "fixtures"] {visit(&base.join(name), &mut files)?;}
    // Production rendering changes invalidate fixture equivalence too.
    for name in ["renderer-metal", "renderer-api", "text", "ui-core", "platform-ios", "platform-apple", "input", "timing", "utils", "image-store"]
    {
@@ -399,6 +449,13 @@ fn source_hash(root: &Path) -> Result<String>
    files.push(base.join("AppleComparison.xcodeproj/project.pbxproj"));
    files.push(base.join("tools/reduce_core_trace.py"));
    files.push(base.join("tools/reduce_power_trace.py"));
+   files.push(base.join("tools/scorecard_ios.py"));
+   files.push(base.join("scripts/prepare-input-driver.py"));
+   files.push(base.join("scripts/capture-resource-phases.py"));
+   files.push(base.join("scripts/capture-visual-boards.py"));
+   files.push(base.join("scripts/capture-visual-motion.py"));
+   files.push(base.join("project.yml"));
+   files.push(base.join("AppleComparison.xcodeproj/xcshareddata/xcschemes/CoreComparison.xcscheme"));
    files.push(base.join("CoreEnergy.tracetemplate"));
    files.push(root.join("xtask/src/ios_core_comparison.rs"));
    files.push(root.join("xtask/src/lib.rs"));
@@ -531,7 +588,7 @@ fn host_child(root: &Path, program: &str, args: &[String], out: &Path, label: &s
    Ok(HostChild(super::spawn_command_owned_with_output_paths(root, program, args, &out.join(format!("{label}.log")), &out.join(format!("{label}.stderr.log")))?))
 }
 
-fn record_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str, mode: &str, attach_by_name: bool, managed_launch: bool) -> Result<Value>
+fn record_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str, mode: &str, attach_by_name: bool, managed_launch: bool, profile: Option<&str>, input_xctestrun: Option<&Path>) -> Result<Value>
 {
    // Prime Instruments' device discovery for each launch, rather than trusting
    // CoreDevice's independent availability view or a previous run's connection.
@@ -550,18 +607,28 @@ fn record_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, 
    let ack_args = super::uikit_device_notification_observe_args(device, &started_name, 150);
    let mut ready = host_child(root, "xcrun", &ready_args, out, "ready")?;
    let mut ack = host_child(root, "xcrun", &ack_args, out, "ack")?;
+   let mut driver = if let Some(source) = input_xctestrun
+   {
+      let profile = profile.context("--input-xctestrun requires scroll-input or images-lifecycle")?;
+      Some(arm_input_driver(root, device, source, out, side, profile, &run_id)?)
+   } else {None};
    let mut app_args = strings(&["-oxide-core-run-id", &run_id, "-oxide-core-wait-for-trace"]);
    if mode.starts_with("probe")
    {
       if mode == "probe-delay" {app_args.push("-oxide-core-probe-delay".into());}
    }
-   else {app_args.extend(strings(&["-oxide-core-case", case, "-oxide-core-mode", mode]));}
+   else
+   {
+      app_args.extend(strings(&["-oxide-core-case", case, "-oxide-core-mode", mode]));
+      if let Some(profile) = profile {app_args.extend(strings(&["-oxide-core-profile", profile]));}
+   }
    let trace = out.join("capture.trace");
    let energy_template = root.join("host/apple-comparison/CoreEnergy.tracetemplate");
    let template = if mode == "energy" {energy_template.to_str().context("invalid energy template path")?} else {"Animation Hitches"};
    let seconds = match mode {"energy" => 240, "diagnostic" => 90, _ => 45};
    let mut trace_args = strings(&["xctrace", "record", "--template", template, "--instrument", "Points of Interest", "--device", &device.udid,
       "--time-limit", &format!("{seconds}s"), "--output", &trace.to_string_lossy(), "--no-prompt", "--notify-tracing-started", &trace_name]);
+   if mode == "energy" && profile == Some("scroll-input") {trace_args.extend(strings(&["--instrument", "Hitches"]));}
    let mut trace_ready = host_child(root, "notifyutil", &strings(&["-1", &trace_name]), out, "trace-ready")?;
    let mut recorder = None;
    let mut launched = None;
@@ -644,10 +711,29 @@ fn record_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, 
          &started_name, &out.join("launch.log"), &format!("CORE_STARTED {run_id}"), Duration::from_secs(10))?;
       super::wait_for_xctrace_record_with_timeout("xcrun", &trace_args, recorder, &out.join("trace.log"), &out.join("trace.stderr.log"), Duration::from_secs(seconds + 180))?;
       recorder.commit()?;
+      if let Some(driver) = driver.as_mut()
+      {
+         let deadline = Instant::now() + Duration::from_secs(45);
+         loop
+         {
+            if let Some(status) = driver.0.try_wait()? {ensure!(status.success(), "input driver failed ({status}); see input-driver.log"); break;}
+            ensure!(Instant::now() < deadline, "input driver timed out; see input-driver.log");
+            thread::sleep(Duration::from_millis(200));
+         }
+      }
       let completion = out.join("completion.json");
       copy_receipt(root, device, &bundle, receipt_name, &completion, &out.join("completion-copy.log"))?;
       let completed: Value = serde_json::from_slice(&fs::read(&completion)?)?;
       ensure!(capture_completed(&completed, &run_id, mode), "requested workload did not complete: {completed}");
+      if profile.is_some()
+      {
+         ensure!(completed["profile"] == json!(profile), "completion profile differs from requested workload");
+      }
+      if profile == Some("scroll-input")
+      {
+         ensure!(completed["screen_maximum_fps"].as_u64().unwrap_or(0) >= 120 && completed["display_link_scheduled_120hz_ticks"].as_u64().unwrap_or(0) > 0, "scroll requires observed native ProMotion scheduling");
+         wait_for_scroll_input_receipt(root, device, &bundle, &run_id, out)?;
+      }
       Ok(completed)
    })();
    if result.is_err()
@@ -678,6 +764,51 @@ fn record_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, 
    {
       Ok(value) => {cleanup?; Ok(value)}
       Err(error) => Err(error),
+   }
+}
+
+fn arm_input_driver(root: &Path, device: &super::UIKitPhysicalDevice, source: &Path, out: &Path, side: &str, profile: &str, run_id: &str) -> Result<HostChild>
+{
+   let selector = match profile
+   {
+      "scroll-input" => "ScrollInputUITests/testWindowCoordinateDragReleaseInterruptAndReverse",
+      "images-lifecycle" => "ImageOpenInputTests/testFreshImageScreenAcceptsFirstTap",
+      _ => bail!("an input driver requires the scroll-input or images-lifecycle profile"),
+   };
+   let ready = format!("com.oxide.compare-core.driver-ready.{run_id}");
+   let args = super::uikit_device_notification_observe_args(device, &ready, 120);
+   let mut observer = host_child(root, "xcrun", &args, out, "driver-ready")?;
+   let xctestrun = out.join("input.xctestrun");
+   let prepare = root.join("host/apple-comparison/scripts/prepare-input-driver.py");
+   bounded(root, "python3", &strings(&[&prepare.to_string_lossy(), &source.to_string_lossy(), &xctestrun.to_string_lossy(), side, run_id]), &out.join("prepare-input.log"), 15)?;
+   let cmd = strings(&["test-without-building", "-xctestrun", &xctestrun.to_string_lossy(),
+      "-destination", &format!("id={}", device.udid), "-parallel-testing-enabled", "NO",
+      &format!("-only-testing:CoreComparisonUITests/{selector}"), "-resultBundlePath", &out.join("input.xcresult").to_string_lossy()]);
+   let driver = host_child(root, "xcodebuild", &cmd, out, "input-driver")?;
+   super::wait_for_device_notification_or_console_marker("xcrun", &args, &mut observer.0, &out.join("driver-ready.log"), &out.join("driver-ready.stderr.log"),
+      &ready, &out.join("input-driver.log"), &format!("CORE_DRIVER_READY {run_id}"), Duration::from_secs(115))?;
+   Ok(driver)
+}
+
+fn wait_for_scroll_input_receipt(root: &Path, device: &super::UIKitPhysicalDevice, bundle: &str, run_id: &str, out: &Path) -> Result<()>
+{
+   let destination = out.join("scroll-input-receipt.json");
+   let deadline = Instant::now() + Duration::from_secs(15);
+   loop
+   {
+      if copy_receipt(root, device, bundle, "scroll-input-receipt.json", &destination, &out.join("scroll-input-copy.log")).is_ok()
+      {
+         let receipt: Value = serde_json::from_slice(&fs::read(&destination)?)?;
+         let phases = &receipt["phases"];
+         let valid = receipt["schema"] == 1 && receipt["run_id"] == run_id && receipt["delivered_count"].as_u64().unwrap_or(0) > 0
+            && receipt["truncated_offsets"] != true && phases["begin"].as_u64().unwrap_or(0) >= 2 && phases["move"].as_u64().unwrap_or(0) >= 4
+            && phases["end"].as_u64().unwrap_or(0) >= 2 && receipt["releases"].as_array().is_some_and(|v| v.len() >= 2)
+            && receipt["interruptions"].as_u64().unwrap_or(0) >= 1 && receipt["offsets"].as_array().is_some_and(|v| v.len() >= 4)
+            && receipt["final_row"].as_i64().unwrap_or(-1) >= 0 && receipt["settled"] == true;
+         if valid {return Ok(());}
+      }
+      if Instant::now() >= deadline {bail!("scroll-input driver completed without a valid settled receipt");}
+      thread::sleep(Duration::from_millis(250));
    }
 }
 
@@ -786,7 +917,7 @@ fn run_pilot(root: &Path, cli: Cli) -> Result<()>
       println!("Power qualification {}/{}: {side}", index + 1, order.len());
       let result = (|| -> Result<Value>
       {
-         let completion = record_capture(root, &device, &directory, "images", side, "energy", false, false)?;
+         let completion = record_capture(root, &device, &directory, "images", side, "energy", false, false, None, None)?;
          let power = reduce_energy_capture(root, &directory, side, &completion)?;
          Ok(json!({"completion":completion,"power":power,"comparative_energy":null}))
       })();
@@ -824,7 +955,11 @@ fn reduce_energy_capture(root: &Path, directory: &Path, side: &str, completion: 
       let xpath = format!("/trace-toc/run[@number='1']/data/table[@schema='{schema}']");
       export_trace(root, &strings(&["xctrace", "export", "--input", &trace.to_string_lossy(), "--xpath", &xpath, "--output", &directory.join(format!("{schema}.xml")).to_string_lossy()]), &directory.join(format!("{schema}-export.log")), 120)?;
    }
-   export_trace(root, &strings(&["xctrace", "export", "--input", &trace.to_string_lossy(), "--xpath", "/trace-toc/run[@number='1']/data/table", "--output", &directory.join("trace.xml").to_string_lossy()]), &directory.join("export.log"), 180)?;
+   if completion["profile"] == "scroll-input"
+   {
+      let xpath = "/trace-toc/run[@number='1']/data/table[@schema='hitches-updates' or @schema='display-surface-swap' or @schema='hitches' or @schema='os-signpost']";
+      export_trace(root, &strings(&["xctrace", "export", "--input", &trace.to_string_lossy(), "--xpath", xpath, "--output", &directory.join("trace.xml").to_string_lossy()]), &directory.join("delivery-export.log"), 180)?;
+   }
    let recording: Value = serde_json::from_slice(&fs::read(directory.join("recording.json"))?)?;
    let reducer = root.join("host/apple-comparison/tools/reduce_power_trace.py");
    bounded(root, "python3", &strings(&[&reducer.to_string_lossy(), "--xml", &directory.join("SystemPowerLevel.xml").to_string_lossy(),
@@ -985,7 +1120,7 @@ fn run_pilot_renewal(root: &Path, cli: Cli) -> Result<()>
       fs::create_dir(&directory)?;
       let result = (|| -> Result<Value>
       {
-         let completion = record_capture(root, &device, &directory, "images", side, "energy", true, cli.instruments_launch)?;
+         let completion = record_capture(root, &device, &directory, "images", side, "energy", true, cli.instruments_launch, None, None)?;
          let power = reduce_energy_capture(root, &directory, side, &completion)?;
          Ok(json!({"completion":completion,"power":power,"comparative_energy":null}))
       })();
@@ -1015,7 +1150,7 @@ fn run_pilot_renewal(root: &Path, cli: Cli) -> Result<()>
 fn probe_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, side: &str, delayed: bool, normal_metrics: Option<&Path>, managed_launch: bool) -> Result<Value>
 {
    let mode = if delayed {"probe-delay"} else {"probe"};
-   let completion = record_capture(root, device, out, "images", side, mode, true, managed_launch)?;
+   let completion = record_capture(root, device, out, "images", side, mode, true, managed_launch, None, None)?;
    ensure!(completion["battery_state"] == 1 && completion["low_power_mode"] == false, "probe ended charging or in low power mode: {completion}");
    let trace = out.join("capture.trace");
    let toc = out.join("trace-toc.xml");
@@ -1037,9 +1172,9 @@ fn probe_capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, s
    Ok(reduced)
 }
 
-fn capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str) -> Result<Value>
+fn capture(root: &Path, device: &super::UIKitPhysicalDevice, out: &Path, case: &str, side: &str, profile: Option<&str>, input_xctestrun: Option<&Path>) -> Result<Value>
 {
-   record_capture(root, device, out, case, side, "legacy", false, false)?;
+   record_capture(root, device, out, case, side, "legacy", false, false, profile, input_xctestrun)?;
    let name = app_name(side);
    let trace = out.join("capture.trace");
    let completion = out.join("completion.json");
