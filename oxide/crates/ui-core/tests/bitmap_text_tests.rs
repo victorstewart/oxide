@@ -371,6 +371,67 @@ fn aligned_draw_centers_and_right_aligns_width() {
     );
 }
 
+#[test]
+fn left_aligned_draws_match_unaligned_origins()
+{
+   let style = TextStyle::new(8.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+   let rect = RectF::new(-12.0, 20.0, 200.0, 24.0);
+   let mut atlas = BitmapTextAtlas::new();
+   atlas.set_handle(ImageHandle(77));
+
+   let mut aligned = CollectingEncoder::default();
+   let mut direct = CollectingEncoder::default();
+   assert!(atlas.draw_text_aligned(&mut aligned, "AB", rect, TextAlign::Left, style, 1.0));
+   assert!(atlas.draw_text(&mut direct, "AB", rect.x, rect.y, style, 1.0));
+   assert_eq!(aligned.glyph_vertices, direct.glyph_vertices);
+
+   let spans = [TextSpan::new("A", style), TextSpan::new("B", style).with_y_offset(2.0)];
+   aligned.glyph_vertices.clear();
+   direct.glyph_vertices.clear();
+   assert!(atlas.draw_text_spans_aligned(&mut aligned, &spans, rect, TextAlign::Left, 1.0));
+   assert!(atlas.draw_text_spans(&mut direct, &spans, rect.x, rect.y, 1.0));
+   assert_eq!(aligned.glyph_vertices, direct.glyph_vertices);
+}
+
+#[test]
+#[ignore = "Release timing of two-atlas startup and 24 warm scrolling labels"]
+fn bitmap_text_startup_and_scrolling_labels()
+{
+   use std::hint::black_box;
+   use std::time::Instant;
+
+   let style = TextStyle::new(14.0, Color::rgba(0.1, 0.1, 0.1, 1.0));
+   let start = Instant::now();
+   let mut atlas = BitmapTextAtlas::new();
+   let second = BitmapTextAtlas::new();
+   black_box(text_width("Sample", style));
+   let startup = start.elapsed();
+   black_box(&second);
+
+   atlas.set_handle(ImageHandle(77));
+   let labels: Vec<_> = (0..24).map(|i| format!("Contact {i:02}  •  Latest message preview")).collect();
+   let mut encoder = CollectingEncoder::default();
+   let mut samples = Vec::with_capacity(180);
+   for frame in 0..181
+   {
+      encoder.glyph_vertices.clear();
+      let offset = (frame % 64) as f32 * 0.25;
+      let start = Instant::now();
+      for (row, label) in labels.iter().enumerate()
+      {
+         let rect = RectF::new(12.0, row as f32 * 32.0 - offset, 360.0, 32.0);
+         assert!(atlas.draw_text_aligned(&mut encoder, label, rect, TextAlign::Left, style, 3.0));
+      }
+      black_box(&encoder.glyph_vertices);
+      if frame > 0
+      {
+         samples.push(start.elapsed());
+      }
+   }
+   samples.sort_unstable();
+   eprintln!("two_atlases_and_first_width={startup:?} labels_p50={:?} labels_p95={:?}", samples[90], samples[170]);
+}
+
 fn draw_bitmap_reference(
     encoder: &mut dyn RenderEncoder,
     ch: char,

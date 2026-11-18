@@ -68,13 +68,13 @@ impl TextWidthKey {
     }
 }
 
-struct SmoothTextState {
+struct BundledFontFaces {
     regular: Option<Font>,
     bold: Option<Font>,
     italic: Option<Font>,
 }
 
-impl SmoothTextState {
+impl BundledFontFaces {
     fn new() -> Self {
         let (regular, bold, italic) = load_host_fonts();
         Self { regular, bold, italic }
@@ -89,8 +89,7 @@ impl SmoothTextState {
     }
 }
 
-static SMOOTH_TEXT_STATE: Lazy<Mutex<SmoothTextState>> =
-    Lazy::new(|| Mutex::new(SmoothTextState::new()));
+static BUNDLED_FONT_FACES: Lazy<BundledFontFaces> = Lazy::new(BundledFontFaces::new);
 static SMOOTH_TEXT_WIDTHS: Lazy<Mutex<HashMap<TextWidthKey, f32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -192,7 +191,7 @@ pub struct BitmapTextAtlas {
     row_y: u32,
     row_h: u32,
     glyphs: HashMap<RasterKey, BitmapTextAtlasEntry>,
-    smooth: SmoothTextState,
+    smooth: &'static BundledFontFaces,
     layout: Layout,
     scratch_vertices: Vec<Vertex>,
     scratch_indices: Vec<u16>,
@@ -262,7 +261,7 @@ impl BitmapTextAtlas {
             row_y: 1,
             row_h: 0,
             glyphs: HashMap::new(),
-            smooth: SmoothTextState::new(),
+            smooth: Lazy::force(&BUNDLED_FONT_FACES),
             layout: Layout::new(CoordinateSystem::PositiveYDown),
             scratch_vertices: Vec::with_capacity(256),
             scratch_indices: Vec::with_capacity(384),
@@ -430,7 +429,7 @@ impl BitmapTextAtlas {
         style: TextStyle,
         device_scale: f32,
     ) -> bool {
-        let x = aligned_x(rect, self.measure_text(text, style), align).max(rect.x);
+        let x = aligned_x(rect, align, || self.measure_text(text, style));
         self.draw_text(encoder, text, x, rect.y, style, device_scale)
     }
 
@@ -470,12 +469,10 @@ impl BitmapTextAtlas {
         align: TextAlign,
         device_scale: f32,
     ) -> bool {
-        let width = spans
-            .iter()
+        let x = aligned_x(rect, align, || spans.iter()
             .filter(|span| !span.text.is_empty())
             .map(|span| self.measure_text(span.text, span.style))
-            .sum();
-        let x = aligned_x(rect, width, align).max(rect.x);
+            .sum());
         self.draw_text_spans(encoder, spans, x, rect.y, device_scale)
     }
 
@@ -755,18 +752,17 @@ fn smooth_enabled(style: TextStyle) -> bool {
     if style.px < SMOOTH_MIN_PX {
         return false;
     }
-    match SMOOTH_TEXT_STATE.lock() {
-        Ok(state) => state.font_for_face(style.face).is_some(),
-        Err(_) => false,
-    }
+    BUNDLED_FONT_FACES.font_for_face(style.face).is_some()
 }
 
-fn aligned_x(rect: RectF, width: f32, align: TextAlign) -> f32 {
-    match align {
-        TextAlign::Left => rect.x,
-        TextAlign::Center => rect.x + (rect.w - width) * 0.5,
-        TextAlign::Right => rect.x + rect.w - width,
-    }
+fn aligned_x(rect: RectF, align: TextAlign, measure_width: impl FnOnce() -> f32) -> f32
+{
+   match align
+   {
+      TextAlign::Left => rect.x,
+      TextAlign::Center => (rect.x + (rect.w - measure_width()) * 0.5).max(rect.x),
+      TextAlign::Right => (rect.x + rect.w - measure_width()).max(rect.x),
+   }
 }
 
 fn smooth_text_width(text: &str, style: TextStyle, pixel_snapped: bool) -> Option<f32> {
@@ -782,8 +778,7 @@ fn smooth_text_width(text: &str, style: TextStyle, pixel_snapped: bool) -> Optio
             return Some(*width);
         }
     }
-    let state = SMOOTH_TEXT_STATE.lock().ok()?;
-    let font = state.font_for_face(style.face)?;
+    let font = BUNDLED_FONT_FACES.font_for_face(style.face)?;
     let scaled_px = style.px * SMOOTH_OVERSAMPLE;
     let mut width = 0.0_f32;
     for ch in text.chars() {
