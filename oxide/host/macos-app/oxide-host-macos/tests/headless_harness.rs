@@ -2,7 +2,7 @@
 mod harness {
     use oxide_host_macos::{
         host_harness_reset, host_harness_snapshot, macos_app_frame, macos_app_frame_with_drawable,
-        macos_app_init, macos_app_request_redraw, macos_app_should_render,
+        macos_app_init, macos_app_on_memory_pressure, macos_app_request_redraw, macos_app_should_render,
         macos_app_wake_generation, macos_emit_key, macos_emit_pinch, macos_emit_pointer, macos_emit_rotate,
         macos_emit_text_commit, macos_emit_text_composition, macos_emit_text_selection,
         macos_emit_touch, macos_set_key_callback, macos_set_pinch_callback,
@@ -264,6 +264,35 @@ mod harness {
             oxide_platform_api::current_platform_if_registered().is_none(),
             "reset should clear the process-global platform after the smoke test"
         );
+    }
+
+    #[test]
+    fn memory_pressure_warning_reaches_the_live_host_and_requests_a_redraw() {
+        let _guard = test_lock();
+        const W: u32 = 1280;
+        const H: u32 = 720;
+        const SCALE: f32 = 2.0;
+
+        host_harness_reset();
+        assert_eq!(macos_app_init(W, H, SCALE), 0, "macOS host should initialize");
+        macos_emit_key(0, b"2".as_ptr(), 1, 0, 0, 0);
+        for _ in 0..3 {
+            assert_eq!(macos_app_frame(W, H, SCALE), 0, "warm host frame should submit");
+        }
+        assert_eq!(macos_app_should_render(), 0, "settled host should be idle before pressure");
+        let before_pressure = host_harness_snapshot();
+
+        macos_app_on_memory_pressure(1);
+        let pressured = host_harness_snapshot();
+        assert_eq!(
+            pressured.layer_cache_purges,
+            Some(before_pressure.layer_cache_purges.expect("initialized renderer purge count") + 1),
+            "memory pressure should reach the live Metal renderer",
+        );
+        assert_eq!(macos_app_should_render(), 1, "memory pressure should wake a rebuild frame");
+        assert_eq!(macos_app_frame(W, H, SCALE), 0, "post-pressure rebuild frame should submit");
+
+        host_harness_reset();
     }
 
     #[test]

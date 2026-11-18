@@ -3372,6 +3372,19 @@ impl MetalRenderer {
       self.purge_layer_cache_for_reason(LAYER_PURGE_MEMORY_WARNING);
    }
 
+   /// Releases rebuildable Metal caches after an operating-system memory warning.
+   ///
+   /// Immutable application images and frame-owned resources deliberately remain
+   /// resident. Command buffers retain any cache resource they already reference,
+   /// while subsequent scene preparation recreates these caches lazily.
+   pub fn purge_rebuildable_caches_for_memory_warning(&mut self)
+   {
+      self.purge_effect_targets();
+      self.purge_prepared_chunks();
+      self.purge_layer_cache_for_memory_warning();
+      self.purge_id_mask_field_cache();
+   }
+
    /// Returns the hard byte budget for immutable ID-mask raster and JFA fields.
    pub fn id_mask_cache_budget_bytes(&self) -> u64
    {
@@ -7687,6 +7700,13 @@ impl api::Renderer for MetalRenderer {
         self.main_shaded_px = 0;
         // Capture frame-level scissor in dp when enabled
         if self.damage_enabled {
+            // A partial frame preserves an offscreen target and blits it to the
+            // drawable. Framebuffer-only textures must be rendered to directly.
+            let present_texture = self.pending_present_texture as *mut MTLTexture;
+            let damage = damage.filter(|damage| {
+                damage.rects.is_empty() || present_texture.is_null()
+                    || !unsafe { TextureRef::from_ptr(present_texture) }.framebuffer_only()
+            });
             if let Some(d) = damage {
                 self.frame_damage_rects = d.rects.len() as u32;
                 // Union of provided rects (dp)
@@ -8763,6 +8783,8 @@ impl api::Renderer for MetalRenderer {
         if culled_main > 0 {
             self.acc_culled = self.acc_culled.saturating_add(culled_main as u32);
         }
+        // The list can begin with an unclipped background or contain no clip commands.
+        apply_scissor_dp(&enc, self, main_scissor, &mut None);
         encode_draws(&enc, &mut pf, self, list_main_view, false, main_scissor);
         if used_filtered_main {
             self.acc_commands_copied = self
@@ -8773,6 +8795,11 @@ impl api::Renderer for MetalRenderer {
         self.filtered_main = filtered_main;
         self.frames[slot] = pf;
         enc.end_encoding();
+        self.main_shaded_px = if use_damage {
+            self.frame_damage_px
+        } else {
+            u64::from(self.target_w) * u64::from(self.target_h)
+        };
 
         // Snapshot last stats
         self.last_stats.vb_bytes = self.frames[slot].vb_used as u64;
@@ -12451,7 +12478,9 @@ impl MetalRenderer {
         }
     }
 
-    fn memory_stats(&self) -> PerfMemoryStats {
+   /// Samples current renderer-owned storage, including allocations since the last frame report.
+   pub fn memory_stats(&self) -> PerfMemoryStats
+   {
         let mut seen = self.memory_texture_seen.borrow_mut();
         seen.clear();
         let draw_target_main_bytes = Self::unique_texture_category_bytes(

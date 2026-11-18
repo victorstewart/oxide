@@ -269,6 +269,11 @@ fn process_telemetry_commands(app: &mut AppState) {
                 if let Some(router) = app.router.as_mut() {
                     router.trim_memory();
                 }
+                if matches!(command.reason, TelemetryCommandReason::MemoryPressure(_)) {
+                    if let Some(renderer) = app.renderer.as_mut() {
+                        renderer.purge_rebuildable_caches_for_memory_warning();
+                    }
+                }
             }
             TelemetryAction::FlushMetrics => log_telemetry_metrics(app, command.reason),
             TelemetryAction::PauseSensors
@@ -289,6 +294,7 @@ pub struct HostHarnessSnapshot {
     pub last_ms: u64,
     pub router_scene: Option<test_scenes::SceneKind>,
     pub telemetry_lifecycle: Option<TelemetryLifecycleState>,
+    pub layer_cache_purges: Option<u64>,
 }
 
 #[cfg(feature = "host-testing")]
@@ -332,6 +338,7 @@ pub fn host_harness_snapshot() -> HostHarnessSnapshot {
         let stats = renderer.last_stats();
         snap.draws = Some(stats.draws);
         snap.instanced = Some(stats.instanced);
+        snap.layer_cache_purges = Some(stats.layer_cache_purges);
     }
     if let Some(telemetry) = app.telemetry.as_ref() {
         let snapshot = telemetry.snapshot();

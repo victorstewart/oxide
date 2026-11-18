@@ -578,6 +578,154 @@ fn prepared_small_damage_queries_one_glyph_or_mesh_without_vertex_scans()
 }
 
 #[test]
+fn small_damage_flat_pass_matches_full_redraw_after_tile_update()
+{
+   fn tiles(colors: &[api::Color; 8]) -> api::DrawList
+   {
+      let mut list = api::DrawList::default();
+      let mut push_quad = |x: f32, y: f32, w: f32, h: f32, color: api::Color| {
+         let offset = list.vertices.len() as u32;
+         for (x, y) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+         {
+            list.vertices.push(api::Vertex {x, y, u: 0.0, v: 0.0, rgba: 0});
+         }
+         list.items.push(api::DrawCmd::Solid {
+            vb: api::VertexSpan {offset, len: 4},
+            ib: api::IndexSpan {offset: 0, len: 0},
+            color,
+         });
+      };
+      push_quad(0.0, 0.0, 128.0, 64.0, api::Color::rgba(0.1, 0.1, 0.1, 1.0));
+      for (index, color) in colors.iter().copied().enumerate()
+      {
+         push_quad(4.0 + index as f32 * 15.0, 12.0, 12.0, 40.0, color);
+      }
+      list
+   }
+
+   let before = [api::Color::rgba(0.2, 0.3, 0.4, 1.0); 8];
+   let mut after = before;
+   after[3] = api::Color::rgba(0.8, 0.1, 0.6, 1.0);
+   let before_list = tiles(&before);
+   let after_list = tiles(&after);
+
+   let mut damaged = MetalRenderer::new_default().expect("metal");
+   damaged.resize(128, 64, 1.0).expect("resize");
+   damaged.set_damage_options(true, 0.70, 0.30);
+   let token = damaged.begin_frame(&api::FrameTarget, None);
+   damaged.encode_pass(&before_list);
+   damaged.submit(token).expect("submit warm full redraw");
+   let _ = damaged.readback_bgra8().expect("read warm full redraw");
+   let damage = api::Damage {rects: vec![api::RectI::new(49, 12, 12, 40)]};
+   let token = damaged.begin_frame(&api::FrameTarget, Some(&damage));
+   damaged.encode_pass(&after_list);
+   damaged.submit(token).expect("submit damaged tile update");
+   let damaged_stats = damaged.last_stats();
+   let (_, _, damaged_pixels) = damaged.readback_bgra8().expect("read damaged tile update");
+
+   let mut full = MetalRenderer::new_default().expect("reference metal");
+   full.resize(128, 64, 1.0).expect("reference resize");
+   let token = full.begin_frame(&api::FrameTarget, None);
+   full.encode_pass(&after_list);
+   full.submit(token).expect("submit reference full redraw");
+   let (_, _, full_pixels) = full.readback_bgra8().expect("read reference full redraw");
+
+   assert_eq!(damaged_stats.damage_forced_full_refreshes, 0);
+   assert_eq!(damaged_stats.persistent_target_valid, 1);
+   assert!(damaged_pixels == full_pixels, "tile damage differs from a full redraw");
+   assert_eq!(damaged_stats.damage_rects, 1);
+   assert_eq!(damaged_stats.damage_px, 480);
+   assert_eq!(damaged_stats.shaded_damage_px, 480);
+   assert!(damaged_stats.culled >= 7);
+}
+
+#[test]
+fn small_damage_framebuffer_only_drawable_uses_direct_rendering()
+{
+   let mut renderer = MetalRenderer::new_default().expect("Metal renderer");
+   renderer.resize(128, 64, 1.0).expect("resize");
+   renderer.set_damage_options(true, 0.70, 0.30);
+   let layer = metal::MetalLayer::new();
+   layer.set_device(&metal::Device::system_default().expect("Metal device"));
+   layer.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm_sRGB);
+   layer.set_framebuffer_only(true);
+   let mut size = layer.drawable_size();
+   size.width = 128.0;
+   size.height = 64.0;
+   layer.set_drawable_size(size);
+   let drawable = layer.next_drawable().expect("framebuffer-only drawable");
+   renderer.prepare_direct_present_texture_for_snapshot(drawable.texture());
+
+   let mut list = DrawListBuilder::new();
+   list.rrect(api::RectF::new(0.0, 0.0, 128.0, 64.0), [0.0; 4], api::Color::rgba(1.0, 1.0, 1.0, 1.0));
+   let damage = api::Damage {rects: vec![api::RectI::new(8, 4, 16, 16)]};
+   let token = renderer.begin_frame(&api::FrameTarget, Some(&damage));
+   renderer.encode_pass(list.drawlist());
+   assert!(renderer.frame_uses_direct_present_for_snapshot());
+   renderer.submit(token).expect("submit framebuffer-only frame");
+   assert_eq!(renderer.last_stats().texture_copy_bytes, 0);
+}
+
+#[test]
+fn small_damage_replays_eight_localized_translucent_rounded_shape_updates()
+{
+   const RECTS: [api::RectF; 8] = [
+      api::RectF::new(14.0, 16.0, 42.0, 38.0),
+      api::RectF::new(38.0, 16.0, 42.0, 38.0),
+      api::RectF::new(62.0, 16.0, 42.0, 38.0),
+      api::RectF::new(86.0, 16.0, 42.0, 38.0),
+      api::RectF::new(14.0, 48.0, 42.0, 38.0),
+      api::RectF::new(38.0, 48.0, 42.0, 38.0),
+      api::RectF::new(62.0, 48.0, 42.0, 38.0),
+      api::RectF::new(86.0, 48.0, 42.0, 38.0),
+   ];
+   fn shapes(colors: &[api::Color; 8]) -> api::DrawList
+   {
+      let mut list = api::DrawList::default();
+      list.items.push(api::DrawCmd::RRect {
+         rect: api::RectF::new(0.0, 0.0, 142.0, 102.0),
+         radii: [0.0; 4],
+         color: api::Color::rgba(1.0, 1.0, 1.0, 1.0),
+      });
+      for (rect, color) in RECTS.iter().zip(colors)
+      {
+         list.items.push(api::DrawCmd::RRect {rect: *rect, radii: [12.0; 4], color: *color});
+      }
+      list
+   }
+
+   let mut colors = [api::Color::rgba(0.25, 0.45, 0.90, 0.55); 8];
+   let mut damaged = MetalRenderer::new_default().expect("metal");
+   damaged.resize(142, 102, 1.0).expect("resize");
+   damaged.set_damage_options(true, 0.70, 0.30);
+   let initial = shapes(&colors);
+   let token = damaged.begin_frame(&api::FrameTarget, None);
+   damaged.encode_pass(&initial);
+   damaged.submit(token).expect("submit warm rounded shapes");
+   let _ = damaged.readback_bgra8().expect("read warm rounded shapes");
+
+   let mut full = MetalRenderer::new_default().expect("reference metal");
+   full.resize(142, 102, 1.0).expect("reference resize");
+   for index in 0..RECTS.len()
+   {
+      colors[index] = api::Color::rgba(0.90, 0.15 + index as f32 * 0.05, 0.30, 0.55);
+      let list = shapes(&colors);
+      let rect = RECTS[index];
+      let damage = api::Damage {rects: vec![api::RectI::new(rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32)]};
+      let token = damaged.begin_frame(&api::FrameTarget, Some(&damage));
+      damaged.encode_pass(&list);
+      damaged.submit(token).expect("submit localized rounded-shape damage");
+      let (_, _, actual) = damaged.readback_bgra8().expect("read localized rounded-shape damage");
+      let token = full.begin_frame(&api::FrameTarget, None);
+      full.encode_pass(&list);
+      full.submit(token).expect("submit full rounded-shape reference");
+      let (_, _, expected) = full.readback_bgra8().expect("read full rounded-shape reference");
+      assert_eq!(actual, expected, "localized rounded-shape update {index}");
+      assert_eq!(damaged.last_stats().damage_forced_full_refreshes, 0);
+   }
+}
+
+#[test]
 fn prepared_snapshot_rebuilds_only_the_dirty_chunk()
 {
    let mut renderer = MetalRenderer::new_default().expect("metal");

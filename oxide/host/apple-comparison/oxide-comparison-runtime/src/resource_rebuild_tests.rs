@@ -186,6 +186,47 @@ fn visual_boards_restore_repeated_cycles_through_the_production_snapshot_path()
 }
 
 #[test]
+fn visual_opacity_rebuilds_exactly_after_repeated_memory_warning_cache_purges()
+{
+   let mut renderer = renderer();
+   renderer.resize(1_170, 2_532, 3.0).expect("viewport");
+   let mut text = TextCtx::default();
+   let mut board = visual_boards::VisualBoards::new("visual-opacity", &mut text, &mut renderer).expect("opacity board");
+   let mut builder = ui::DrawListBuilder::new();
+
+   for stage in [0, 1, 2, 0, 1, 2, 0]
+   {
+      let snapshot = board.draw(stage, &mut text, &mut renderer, &mut builder).expect("opacity snapshot");
+      let token = renderer.begin_frame(&gfx::FrameTarget, None);
+      renderer.encode_snapshot(&snapshot).expect("encode baseline opacity frame");
+      renderer.submit(token).expect("submit baseline opacity frame");
+      let expected = renderer.readback_bgra8().expect("complete baseline opacity frame").2;
+
+      // Trim after submission and before waiting for the cached frame.
+      let token = renderer.begin_frame(&gfx::FrameTarget, None);
+      renderer.encode_snapshot(&snapshot).expect("encode in-flight opacity frame");
+      renderer.submit(token).expect("submit in-flight opacity frame");
+      let warm_memory = renderer.memory_stats();
+      assert!(warm_memory.layer_cache_bytes > 0, "opacity stage {stage} did not populate the retained-layer cache");
+
+      renderer.purge_rebuildable_caches_for_memory_warning();
+      let purged = renderer.memory_stats();
+      assert_eq!(purged.layer_cache_bytes, 0, "opacity stage {stage} retained layer textures after pressure");
+      assert!(purged.total_bytes < warm_memory.total_bytes, "opacity stage {stage} did not reclaim renderer-owned bytes");
+      let in_flight = renderer.readback_bgra8().expect("complete in-flight opacity frame after pressure").2;
+      assert_eq!(in_flight, expected, "opacity stage {stage} changed while its command buffer was in flight");
+
+      let rebuilt_snapshot = board.draw(stage, &mut text, &mut renderer, &mut builder).expect("rebuild opacity snapshot");
+      let token = renderer.begin_frame(&gfx::FrameTarget, None);
+      renderer.encode_snapshot(&rebuilt_snapshot).expect("encode rebuilt opacity frame");
+      renderer.submit(token).expect("submit rebuilt opacity frame");
+      let rebuilt = renderer.readback_bgra8().expect("complete rebuilt opacity frame").2;
+      assert_eq!(rebuilt, expected, "opacity stage {stage} changed after memory-pressure rebuild");
+      assert!(renderer.memory_stats().layer_cache_bytes > 0, "opacity stage {stage} did not rebuild its layer cache");
+   }
+}
+
+#[test]
 fn timed_visual_cycle_repeats_action_boundaries()
 {
    assert_eq!(visual_stage_at(-1.0), 0);
