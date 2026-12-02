@@ -597,10 +597,12 @@ static void emit_peripheral_snapshot(int32_t kind,
 @property(nonatomic, strong) NSMutableDictionary<NSUUID *, NametagPeripheralState *> *records;
 @property(nonatomic, strong) NSMutableSet<NSUUID *> *connecting;
 @property(nonatomic, strong) CBPeripheralManager *peripheralManager;
-@property(nonatomic, strong) NSString *restoreIdentifier;
+@property(nonatomic, strong) NSString *peripheralRestoreIdentifier;
 @property(nonatomic, assign) BOOL showPowerAlert;
+@property(nonatomic, assign) void (*restorationCallback)(void);
 
-- (instancetype)initWithRestoreIdentifier:(NSString *)restoreIdentifier
+- (instancetype)initWithCentralRestoreIdentifier:(NSString *)centralRestoreIdentifier
+   peripheralRestoreIdentifier:(NSString *)peripheralRestoreIdentifier
    showPowerAlert:(BOOL)showPowerAlert;
 
 - (void)startScanWithServices:(NSArray<CBUUID *> *)services allowDuplicates:(BOOL)allowDuplicates;
@@ -635,7 +637,8 @@ static void emit_peripheral_snapshot(int32_t kind,
 
 @implementation NametagBluetoothBridge
 
-- (instancetype)initWithRestoreIdentifier:(NSString *)restoreIdentifier
+- (instancetype)initWithCentralRestoreIdentifier:(NSString *)centralRestoreIdentifier
+   peripheralRestoreIdentifier:(NSString *)peripheralRestoreIdentifier
    showPowerAlert:(BOOL)showPowerAlert
 {
    self = [super init];
@@ -645,13 +648,13 @@ static void emit_peripheral_snapshot(int32_t kind,
    }
    _records = [[NSMutableDictionary alloc] init];
    _connecting = [[NSMutableSet alloc] init];
-   _restoreIdentifier = [restoreIdentifier copy] ?: @"";
+   _peripheralRestoreIdentifier = [peripheralRestoreIdentifier copy] ?: @"";
    _showPowerAlert = showPowerAlert;
    NSMutableDictionary *options = [[NSMutableDictionary alloc] init];
    options[CBCentralManagerOptionShowPowerAlertKey] = @(showPowerAlert);
-   if (_restoreIdentifier.length > 0)
+   if (centralRestoreIdentifier.length > 0)
    {
-      options[CBCentralManagerOptionRestoreIdentifierKey] = _restoreIdentifier;
+      options[CBCentralManagerOptionRestoreIdentifierKey] = centralRestoreIdentifier;
    }
    _central = [[CBCentralManager alloc] initWithDelegate:self queue:bluetooth_queue() options:options];
    publish_bluetooth_permission(_central);
@@ -955,10 +958,6 @@ static void emit_peripheral_snapshot(int32_t kind,
 {
    NSArray<CBPeripheral *> *peripherals =
        state[CBCentralManagerRestoredStatePeripheralsKey];
-   if (peripherals.count == 0)
-   {
-      return;
-   }
    for (CBPeripheral *peripheral in peripherals)
    {
       NametagPeripheralState *record = [self stateForPeripheral:peripheral
@@ -966,7 +965,14 @@ static void emit_peripheral_snapshot(int32_t kind,
       record.peripheral = peripheral;
       peripheral.delegate = self;
    }
-   emit_oxide_restored_event(peripherals);
+   if (peripherals.count > 0)
+   {
+      emit_oxide_restored_event(peripherals);
+   }
+   if (self.restorationCallback != NULL)
+   {
+      self.restorationCallback();
+   }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error
@@ -1053,10 +1059,10 @@ static void emit_peripheral_snapshot(int32_t kind,
    }
    NSMutableDictionary *options = [[NSMutableDictionary alloc] init];
    options[CBPeripheralManagerOptionShowPowerAlertKey] = @(self.showPowerAlert);
-   if (self.restoreIdentifier.length > 0)
+   if (self.peripheralRestoreIdentifier.length > 0)
    {
       options[CBPeripheralManagerOptionRestoreIdentifierKey] =
-          self.restoreIdentifier;
+          self.peripheralRestoreIdentifier;
    }
    self.peripheralManager = [[CBPeripheralManager alloc]
        initWithDelegate:self
@@ -1067,6 +1073,17 @@ static void emit_peripheral_snapshot(int32_t kind,
 - (void)peripheralManagerDidUpdateState:(CBPeripheralManager *)peripheral
 {
    (void)peripheral;
+}
+
+- (void)peripheralManager:(CBPeripheralManager *)peripheral
+   willRestoreState:(NSDictionary<NSString *, id> *)state
+{
+   (void)peripheral;
+   (void)state;
+   if (self.restorationCallback != NULL)
+   {
+      self.restorationCallback();
+   }
 }
 
 - (void)startAdvertisingWithName:(NSString *)name services:(NSArray<CBUUID *> *)services
@@ -1098,17 +1115,25 @@ static void emit_peripheral_snapshot(int32_t kind,
 
 @end
 
-static NametagBluetoothBridge *ensure_bridge(NSString *restoreIdentifier,
+static NametagBluetoothBridge *ensure_bridge_with_ids(NSString *centralRestoreIdentifier,
+                                             NSString *peripheralRestoreIdentifier,
                                              BOOL showPowerAlert)
 {
    static NametagBluetoothBridge *instance = nil;
    static dispatch_once_t onceToken;
    dispatch_once(&onceToken, ^{
       instance = [[NametagBluetoothBridge alloc]
-          initWithRestoreIdentifier:restoreIdentifier
+          initWithCentralRestoreIdentifier:centralRestoreIdentifier
+              peripheralRestoreIdentifier:peripheralRestoreIdentifier
                     showPowerAlert:showPowerAlert];
    });
    return instance;
+}
+
+static NametagBluetoothBridge *ensure_bridge(NSString *restoreIdentifier,
+                                             BOOL showPowerAlert)
+{
+   return ensure_bridge_with_ids(restoreIdentifier, restoreIdentifier, showPowerAlert);
 }
 
 static NametagBluetoothBridge *bridge(void)
@@ -1464,6 +1489,26 @@ void oxide_ble_init_with_restoration(const char *restore_id)
    }
    dispatch_sync(bluetooth_queue(), ^{
       (void)ensure_bridge(identifier, NO);
+   });
+}
+
+void oxide_ble_prepare_restoration(const char *central_id,
+                                   const char *peripheral_id,
+                                   bool restore_peripheral,
+                                   void (*did_restore)(void))
+{
+   NSString *centralIdentifier = central_id != NULL
+       ? [NSString stringWithUTF8String:central_id] : nil;
+   NSString *peripheralIdentifier = peripheral_id != NULL
+       ? [NSString stringWithUTF8String:peripheral_id] : nil;
+   dispatch_sync(bluetooth_queue(), ^{
+      NametagBluetoothBridge *shared = ensure_bridge_with_ids(
+          centralIdentifier, peripheralIdentifier, NO);
+      shared.restorationCallback = did_restore;
+      if (restore_peripheral)
+      {
+         [shared ensurePeripheralManager];
+      }
    });
 }
 
