@@ -11,7 +11,11 @@
 
 ## Entry points list
 - `oxide_secure_storage_save(key_ptr, key_len, data_ptr, data_len)`
-  Deletes any existing generic-password item for the account key, then stores the supplied bytes under the Oxide Keychain service.
+  Updates an existing generic-password item or adds it when absent. It never deletes a live item before attempting the replacement.
+- `oxide_secure_storage_save_if_absent(key_ptr, key_len, data_ptr, data_len)`
+  Performs one `SecItemAdd` with device-only protection: returns `0` when it created the item and `1` for an existing item, leaving that existing value intact.
+- `oxide_secure_storage_save_migratable_if_absent(key_ptr, key_len, data_ptr, data_len)`
+  Has the same atomic add-only result but uses migratable after-first-unlock protection. Callers use it deliberately for recovery-critical immutable material such as a SQLite encryption key.
 - `oxide_secure_storage_load(key_ptr, key_len, out_data_ptr, out_data_len)`
   Loads a generic-password item, copies non-empty data into a native-owned buffer, and reports missing items through the shared not-found return code.
 - `oxide_secure_storage_delete(key_ptr, key_len)`
@@ -20,8 +24,9 @@
   Releases native-owned load buffers after Rust copies them.
 
 ## Logic narrative
-- The bridge stores bytes as generic-password Keychain items using `com.oxide.secure-storage` as the shared service name and the Oxide key bytes as the account field.
-- Save uses hard replacement semantics by deleting the existing item before adding the new payload.
+- The default bridge stores bytes as generic-password Keychain items using `com.oxide.secure-storage` as the shared service name and the Oxide key bytes as the binary account field. The iOS `nametag-host-bridge` feature opts into Nametag's historical private bundle-identifier service (falling back to `oxide.secure_storage` when the bundle lacks an identifier) and encodes the UTF-8 key as an `NSString` account, preserving existing Nametag credentials without a fallback read that could resurrect a deleted item. Invalid UTF-8 is rejected before Keychain access in that mode.
+- On iOS, ordinary values and `save_if_absent` use `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, allowing background use after the first unlock while excluding backup and migration. `save_migratable_if_absent` selects `kSecAttrAccessibleAfterFirstUnlock` for intentionally recoverable critical keys.
+- Save uses update-or-add replacement semantics without a delete/re-add gap. If a concurrent add wins after the initial not-found update, it retries the update. A successful Keychain load with no result is rejected as an internal error rather than surfaced as a successful empty value.
 - Empty payloads are stored and loaded as successful zero-length values rather than missing items.
 - Loaded non-empty values are copied into `malloc` buffers because ownership crosses the C ABI into Rust.
 

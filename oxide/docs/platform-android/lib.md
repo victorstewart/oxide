@@ -1,54 +1,24 @@
 # oxide-platform-android — `src/lib.rs`
 
-## Intention and purpose
+This crate exposes Android's callback-backed `SecureStorage` adapter. At host
+startup, invoke `oxide_platform_android::export_secure_storage_jni!()` once in
+the final Android `cdylib` crate, load that native library, and call
+`com.oxide.platform.AndroidSecureStorage.install(context)`. Its JNI entrypoint
+retains the Kotlin store, installs `save`, `load`, `delete`, and `saveIfAbsent`
+through `SecureStorageCallbacks`, and records the no-backup directory. Rust
+application code then uses the ordinary `SecureStorage` API.
 
-This crate makes missing production Android host support a compile-time failure instead of silently
-selecting an unsupported HTTP client in a shipping build.
+`no_backup_files_dir()` supplies the application-private, non-backed-up root to
+product storage such as an encrypted SQLite database, whose Android Keystore
+key must not be restored from backup. The final native Android host must depend
+on `oxide-platform-android` so the macro's JNI types and install entry are
+available. Defining the symbol in the final cdylib prevents intermediate rlib
+linking or export stripping from hiding it.
 
-## Relation to the rest of the code
+When packaging the Kotlin source in an Android library or application, include
+`android/consumer-rules.pro`. Rust resolves the class and four callbacks by JVM
+name, and the rules preserve exactly those names through R8.
 
-- Workspace builds on non-Android targets compile the marker and its contract test.
-- Any Android target reaches `compile_error!` until a production asynchronous `HttpClient` adapter
-  replaces the gate.
-
-## Entry points
-
-- `oxide_platform_android::AndroidProductionHttpRequired`: non-Android audit marker.
-
-## Logic narrative
-
-Target selection occurs at compilation. Android cannot produce an artifact while the host adapter
-is absent, which prevents a runtime-only unsupported failure.
-
-## Preconditions and postconditions
-
-There are no runtime preconditions. A successful Android build postcondition is intentionally
-impossible until a real adapter is implemented.
-
-## Edge cases and failure modes
-
-The Android failure message names the missing asynchronous HTTP host requirement directly.
-
-## Concurrency and memory behavior
-
-The marker has no runtime state, allocation, or concurrency.
-
-## Performance notes
-
-The gate generates no runtime code.
-
-## Feature flags and cfgs
-
-`target_os = "android"` selects the compile failure. Other targets expose only the marker.
-
-## Testing and benchmarks
-
-`tests/lib_tests.rs` proves the workspace includes the non-Android side of the target gate.
-
-## Examples
-
-No runtime use is intended.
-
-## Changelog
-
-- 2026-07-11: Added the explicit production Android HTTP selection gate.
+`cargo test -p oxide-platform-android` verifies the Rust adapter. The Kotlin
+class requires compilation in an Android host Gradle module and device Keystore
+verification.

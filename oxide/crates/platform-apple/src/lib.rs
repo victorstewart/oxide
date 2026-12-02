@@ -127,6 +127,24 @@ extern "C" {
         data_len: usize,
     ) -> i32;
 
+    /// Stores data only when no item exists for `key`.
+    ///
+    /// Returns zero when the item was added and one when it already existed.
+    fn oxide_secure_storage_save_if_absent(
+        key_ptr: *const u8,
+        key_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32;
+
+    /// Stores migratable data only when no item exists for `key`.
+    fn oxide_secure_storage_save_migratable_if_absent(
+        key_ptr: *const u8,
+        key_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) -> i32;
+
     fn oxide_secure_storage_load(
         key_ptr: *const u8,
         key_len: usize,
@@ -3488,6 +3506,44 @@ impl AppleSecureStorage {
             code => {
                 Err(PlatformError::Unknown(alloc::format!("secure storage save failed: {code}")))
             }
+        }
+    }
+
+    /// Atomically stores data only if `key` is not already present.
+    ///
+    /// This is intended for immutable material such as a database encryption key:
+    /// `Ok(true)` means this call created the item, while `Ok(false)` means an
+    /// existing item was preserved.
+    pub fn save_if_absent_sync(&self, key: &str, data: &[u8]) -> Result<bool, PlatformError> {
+        self.save_if_absent_with(key, data, oxide_secure_storage_save_if_absent)
+    }
+
+    /// Atomically stores migratable data only if `key` is not already present.
+    ///
+    /// Unlike [`Self::save_if_absent_sync`], this permits encrypted backups and
+    /// device-to-device transfer. Use it deliberately for recovery-critical
+    /// immutable material such as a SQLite encryption key.
+    pub fn save_migratable_if_absent_sync(
+        &self,
+        key: &str,
+        data: &[u8],
+    ) -> Result<bool, PlatformError> {
+        self.save_if_absent_with(key, data, oxide_secure_storage_save_migratable_if_absent)
+    }
+
+    fn save_if_absent_with(
+        &self,
+        key: &str,
+        data: &[u8],
+        save: unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i32,
+    ) -> Result<bool, PlatformError> {
+        let result = unsafe { save(key.as_ptr(), key.len(), data.as_ptr(), data.len()) };
+        match result {
+            0 => Ok(true),
+            1 => Ok(false),
+            code => Err(PlatformError::Unknown(alloc::format!(
+                "secure storage save-if-absent failed: {code}"
+            ))),
         }
     }
 

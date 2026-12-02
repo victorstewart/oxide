@@ -3,10 +3,13 @@ name = "oxide-platform-android"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Android platform selection gate for Oxide"
+description = "Android platform adapters for Oxide"
 
 [dependencies]
 oxide-platform-api = { path = "../platform-api" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
 
 [lib]
 path = "src/lib.rs"

@@ -1,6 +1,6 @@
 use oxide_platform_api::secure_storage::{
     clear_secure_storage_callbacks, delete_secret, has_secure_storage_callbacks, load_secret,
-    register_secure_storage_callbacks, save_secret, CallbackSecureStorage, SecureStorage,
+    register_secure_storage_callbacks, save_secret, save_secret_if_absent, CallbackSecureStorage, SecureStorage,
     SecureStorageCallbacks,
 };
 use oxide_platform_api::PlatformError;
@@ -32,6 +32,7 @@ where
 fn callback_secure_storage_round_trips_registered_callbacks() {
     let state = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
     clear_secure_storage_callbacks();
+    assert!(save_secret_if_absent("token", b"first").is_err());
     register_secure_storage_callbacks(SecureStorageCallbacks::new(
         {
             let state = state.clone();
@@ -63,13 +64,28 @@ fn callback_secure_storage_round_trips_registered_callbacks() {
                 Ok(())
             }
         },
-    ));
+    ).with_save_if_absent(move |key, value| {
+        use std::collections::hash_map::Entry;
+
+        let mut state = state.lock().map_err(|_| PlatformError::Unknown("lock poisoned".to_owned()))?;
+        match state.entry(key.to_owned()) {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(entry) => {
+                entry.insert(value.to_vec());
+                Ok(true)
+            }
+        }
+    }));
 
     assert!(has_secure_storage_callbacks());
     save_secret("token", b"abc").expect("save through callbacks");
     assert_eq!(load_secret("token").expect("load through callbacks"), Some(b"abc".to_vec()));
     delete_secret("token").expect("delete through callbacks");
     assert_eq!(load_secret("token").expect("load after delete"), None);
+
+    assert!(save_secret_if_absent("token", b"first").expect("initial insert"));
+    assert!(!save_secret_if_absent("token", b"second").expect("existing secret"));
+    assert_eq!(load_secret("token").expect("load original secret"), Some(b"first".to_vec()));
 
     let storage = CallbackSecureStorage;
     poll_ready(storage.save("session", b"value")).expect("service save");

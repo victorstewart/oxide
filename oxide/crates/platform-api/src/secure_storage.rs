@@ -6,6 +6,7 @@ use core::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
 type SaveFn = dyn Fn(&str, &[u8]) -> Result<(), PlatformError> + Send + Sync;
+type SaveIfAbsentFn = dyn Fn(&str, &[u8]) -> Result<bool, PlatformError> + Send + Sync;
 type LoadFn = dyn Fn(&str) -> Result<Option<alloc::vec::Vec<u8>>, PlatformError> + Send + Sync;
 type DeleteFn = dyn Fn(&str) -> Result<(), PlatformError> + Send + Sync;
 
@@ -41,6 +42,7 @@ pub struct SecureStorageCallbacks {
     pub save: Arc<SaveFn>,
     pub load: Arc<LoadFn>,
     pub delete: Arc<DeleteFn>,
+    save_if_absent: Option<Arc<SaveIfAbsentFn>>,
 }
 
 impl SecureStorageCallbacks {
@@ -52,7 +54,22 @@ impl SecureStorageCallbacks {
             Fn(&str) -> Result<Option<alloc::vec::Vec<u8>>, PlatformError> + Send + Sync + 'static,
         Delete: Fn(&str) -> Result<(), PlatformError> + Send + Sync + 'static,
     {
-        Self { save: Arc::new(save), load: Arc::new(load), delete: Arc::new(delete) }
+        Self {
+            save: Arc::new(save),
+            load: Arc::new(load),
+            delete: Arc::new(delete),
+            save_if_absent: None,
+        }
+    }
+
+    /// Installs the host's atomic insert operation. Its result is false if the key already exists.
+    #[must_use]
+    pub fn with_save_if_absent<F>(mut self, save_if_absent: F) -> Self
+    where
+        F: Fn(&str, &[u8]) -> Result<bool, PlatformError> + Send + Sync + 'static,
+    {
+        self.save_if_absent = Some(Arc::new(save_if_absent));
+        self
     }
 }
 
@@ -93,6 +110,14 @@ fn current_callbacks() -> Result<SecureStorageCallbacks, PlatformError> {
 
 pub fn save_secret(key: &str, data: &[u8]) -> Result<(), PlatformError> {
     (current_callbacks()?.save)(key, data)
+}
+
+/// Saves a secret only if the key is absent, without overwriting a concurrent writer.
+pub fn save_secret_if_absent(key: &str, data: &[u8]) -> Result<bool, PlatformError> {
+    let callback = current_callbacks()?
+        .save_if_absent
+        .ok_or(PlatformError::Unsupported("atomic secure storage insertion unavailable"))?;
+    callback(key, data)
 }
 
 pub fn load_secret(key: &str) -> Result<Option<alloc::vec::Vec<u8>>, PlatformError> {

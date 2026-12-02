@@ -29,6 +29,7 @@ fn main() {
 
     if nametag_host_bridge {
         build.define("OXIDE_PLATFORM_IOS_DISABLE_NAMETAG_BRIDGE", Some("1"));
+        build.define("OXIDE_PLATFORM_APPLE_USE_BUNDLE_SERVICE", Some("1"));
     }
     if target_os == "ios" && std::env::var_os("CARGO_FEATURE_NATIVE_CAMERA_BRIDGE").is_some() {
         add_objc_source(&mut build, "src/ios/camera.m");

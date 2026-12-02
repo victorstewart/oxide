@@ -612,6 +612,49 @@ pub extern "C" fn oxide_secure_storage_save(
 }
 
 #[no_mangle]
+pub extern "C" fn oxide_secure_storage_save_if_absent(
+    key_ptr: *const u8,
+    key_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    save_if_absent_for_test(key_ptr, key_len, data_ptr, data_len)
+}
+
+#[no_mangle]
+pub extern "C" fn oxide_secure_storage_save_migratable_if_absent(
+    key_ptr: *const u8,
+    key_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    save_if_absent_for_test(key_ptr, key_len, data_ptr, data_len)
+}
+
+fn save_if_absent_for_test(
+    key_ptr: *const u8,
+    key_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    if key_ptr.is_null() || key_len == 0 || (data_ptr.is_null() && data_len > 0) {
+        return -1;
+    }
+    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len).to_vec() };
+    let data = if data_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len).to_vec() }
+    };
+    let mut store = store().lock().expect("secure-storage test store");
+    if store.contains_key(&key) {
+        return 1;
+    }
+    store.insert(key, data);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn oxide_secure_storage_load(
     key_ptr: *const u8,
     key_len: usize,
@@ -1113,6 +1156,42 @@ fn apple_secure_storage_round_trips_c_abi() {
     storage.delete_sync("token").expect("delete token");
     assert_eq!(storage.load_sync("token").expect("load deleted"), None);
     storage.delete_sync("token").expect("delete missing is idempotent");
+}
+
+#[test]
+fn apple_secure_storage_adds_immutable_value_only_once() {
+    store().lock().expect("secure-storage test store").clear();
+    let storage = AppleSecureStorage::new();
+
+    assert!(storage
+        .save_if_absent_sync("sqlite-key", b"first")
+        .expect("insert device-only value"));
+    assert!(!storage
+        .save_migratable_if_absent_sync("sqlite-key", b"replacement")
+        .expect("preserve existing value"));
+    assert_eq!(
+        storage.load_sync("sqlite-key").expect("load immutable value"),
+        Some(b"first".to_vec())
+    );
+}
+
+#[test]
+fn apple_secure_storage_bundle_service_preserves_nametag_string_account_keyspace() {
+    let source = include_str!("../src/apple/secure_storage.m");
+    let account_factory = source
+        .split("static id oxide_secure_storage_account")
+        .nth(1)
+        .expect("account factory");
+    let bundle_mode = account_factory
+        .split("#if defined(OXIDE_PLATFORM_APPLE_USE_BUNDLE_SERVICE)")
+        .nth(1)
+        .expect("bundle-service account branch");
+
+    assert!(bundle_mode.contains("[[NSString alloc] initWithBytes:key_ptr"));
+    assert!(bundle_mode.contains("encoding:NSUTF8StringEncoding"));
+    assert!(bundle_mode.contains("if (account == nil)"));
+    assert!(source.contains("if (status == errSecDuplicateItem)\n      {\n         // A concurrent writer"));
+    assert!(source.contains("if (result == NULL)"));
 }
 
 #[test]
