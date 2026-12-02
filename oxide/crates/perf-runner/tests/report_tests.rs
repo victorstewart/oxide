@@ -1965,6 +1965,33 @@ fn filtered_run_suite_supports_bitmap_text_options_case() {
 }
 
 #[test]
+fn filtered_run_suite_supports_custom_font_warm_draw_authoring_case() {
+    let mut json_out = std::env::temp_dir();
+    json_out.push(format!("oxide-perf-runner-custom-font-{}.json", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_oxide-perf-runner"))
+        .env("OXIDE_PERF_RUNNER_FILTER", "cpu.authoring.bitmap_text.custom_font_warm_draw")
+        .arg("--run-suite")
+        .arg("--smoke")
+        .arg("--json-out")
+        .arg(&json_out)
+        .output()
+        .expect("run filtered custom font smoke suite");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "filtered suite failed: {stderr}");
+    assert!(stdout.contains("cases=1"), "stdout: {stdout}");
+    assert!(stdout.contains("case=cpu.authoring.bitmap_text.custom_font_warm_draw"));
+    assert!(!stderr.contains("coverage is incomplete"), "stderr: {stderr}");
+
+    let report = std::fs::read_to_string(&json_out).expect("read custom font report");
+    let row = report_case_slice(&report, "cpu.authoring.bitmap_text.custom_font_warm_draw");
+    assert!(report_f64(row, "custom_font_atlas_revision") > 0.0);
+    assert!(report_f64(row, "custom_font_warm_draws") > 0.0);
+    assert_eq!(report_f64(row, "custom_font_warm_reuse_ratio"), 1.0);
+    assert_eq!(report_f64(row, "custom_font_glyph_runs_per_op"), 1.0);
+    let _ = std::fs::remove_file(json_out);
+}
 #[ignore = "explicit touched-case perf contract"]
 fn filtered_run_suite_supports_metal_paged_text_atlas_locality_case() {
     let mut json_out = std::env::temp_dir();

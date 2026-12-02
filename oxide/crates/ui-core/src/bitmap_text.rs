@@ -31,6 +31,7 @@ pub enum FontFace {
     Regular,
     Bold,
     Italic,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,8 +86,26 @@ impl BundledFontFaces {
             FontFace::Regular => self.regular.as_ref(),
             FontFace::Bold => self.bold.as_ref().or(self.regular.as_ref()),
             FontFace::Italic => self.italic.as_ref().or(self.regular.as_ref()),
+            FontFace::Custom => None,
         }
     }
+}
+
+struct AtlasFontFaces {
+   bundled: &'static BundledFontFaces,
+   custom: Option<Box<Font>>,
+}
+
+impl AtlasFontFaces
+{
+   fn font_for_face(&self, face: FontFace) -> Option<&Font>
+   {
+      match face
+      {
+         FontFace::Custom => self.custom.as_deref(),
+         _ => self.bundled.font_for_face(face),
+      }
+   }
 }
 
 static BUNDLED_FONT_FACES: Lazy<BundledFontFaces> = Lazy::new(BundledFontFaces::new);
@@ -191,7 +210,7 @@ pub struct BitmapTextAtlas {
     row_y: u32,
     row_h: u32,
     glyphs: HashMap<RasterKey, BitmapTextAtlasEntry>,
-    smooth: &'static BundledFontFaces,
+    smooth: AtlasFontFaces,
     layout: Layout,
     scratch_vertices: Vec<Vertex>,
     scratch_indices: Vec<u16>,
@@ -236,6 +255,12 @@ impl TextStyle {
     pub fn regular(self) -> Self {
         self.with_face(FontFace::Regular)
     }
+
+   #[must_use]
+   pub fn custom(self) -> Self
+   {
+      self.with_face(FontFace::Custom)
+   }
 }
 
 impl Default for BitmapTextAtlas {
@@ -247,26 +272,44 @@ impl Default for BitmapTextAtlas {
 impl BitmapTextAtlas {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            data: vec![0; BITMAP_TEXT_ATLAS_WIDTH as usize * BITMAP_TEXT_ATLAS_HEIGHT as usize],
-            dirty: Some(BitmapTextAtlasDirtyRect {
-                x: 0,
-                y: 0,
-                w: BITMAP_TEXT_ATLAS_WIDTH,
-                h: BITMAP_TEXT_ATLAS_HEIGHT,
-            }),
-            handle: None,
-            revision: 0,
-            next_x: 1,
-            row_y: 1,
-            row_h: 0,
-            glyphs: HashMap::new(),
-            smooth: Lazy::force(&BUNDLED_FONT_FACES),
-            layout: Layout::new(CoordinateSystem::PositiveYDown),
-            scratch_vertices: Vec::with_capacity(256),
-            scratch_indices: Vec::with_capacity(384),
-        }
+        Self::new_with_custom_font(None)
     }
+
+   #[must_use]
+   pub fn new_with_custom_font_bytes(custom_font_bytes: &[u8]) -> Self
+   {
+      Self::try_new_with_custom_font_bytes(custom_font_bytes)
+         .expect("valid custom bitmap text font")
+   }
+
+   pub fn try_new_with_custom_font_bytes(custom_font_bytes: &[u8]) -> Result<Self, &'static str>
+   {
+      let custom = Font::from_bytes(custom_font_bytes, FontSettings::default())?;
+      Ok(Self::new_with_custom_font(Some(Box::new(custom))))
+   }
+
+   fn new_with_custom_font(custom: Option<Box<Font>>) -> Self
+   {
+      Self {
+         data: vec![0; BITMAP_TEXT_ATLAS_WIDTH as usize * BITMAP_TEXT_ATLAS_HEIGHT as usize],
+         dirty: Some(BitmapTextAtlasDirtyRect {
+            x: 0,
+            y: 0,
+            w: BITMAP_TEXT_ATLAS_WIDTH,
+            h: BITMAP_TEXT_ATLAS_HEIGHT,
+         }),
+         handle: None,
+         revision: 0,
+         next_x: 1,
+         row_y: 1,
+         row_h: 0,
+         glyphs: HashMap::new(),
+         smooth: AtlasFontFaces { bundled: Lazy::force(&BUNDLED_FONT_FACES), custom },
+         layout: Layout::new(CoordinateSystem::PositiveYDown),
+         scratch_vertices: Vec::with_capacity(256),
+         scratch_indices: Vec::with_capacity(384),
+      }
+   }
 
     #[must_use]
     pub fn image(&self) -> (&[u8], u32, u32) {

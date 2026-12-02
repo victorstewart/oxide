@@ -2212,7 +2212,9 @@ struct PendingIdMaskReadback
 /// WebGPU device creation is asynchronous in browsers. If WebGPU is unavailable, construction
 /// returns `RenderError::Unsupported` instead of falling back to a CPU/Canvas2D visual path. All
 /// renderers in one JavaScript page realm retain distinct wgpu instances, adapters, devices,
-/// surfaces, and renderer-owned resources.
+/// surfaces, and renderer-owned resources. The page coordinator serializes initialization through
+/// each renderer's first submitted-work fence so Chromium external objects are never initialized
+/// concurrently.
 pub struct BrowserRenderer {
    inner: WebGpuRenderer,
 }
@@ -2276,14 +2278,14 @@ impl BrowserRenderer {
        self.inner.submitted_work_done().await;
     }
 
-    /// Creates an owned queue-completion future synchronously so a host with interior
-    /// mutable application state can release its borrow before awaiting the fence.
-    pub fn submitted_work_done_future(
-        &self,
-    ) -> impl std::future::Future<Output = ()> + 'static
-    {
-       self.inner.submitted_work_done_future()
-    }
+   /// Creates an owned queue-completion future synchronously so a host with interior
+   /// mutable application state can release its borrow before awaiting the fence.
+   pub fn submitted_work_done_future(
+      &self,
+   ) -> impl std::future::Future<Output = ()> + 'static
+   {
+      self.inner.submitted_work_done_future()
+   }
 
     pub fn collect_timestamp_readbacks(&mut self) -> WebRendererStats {
         self.inner.collect_timestamp_readbacks()

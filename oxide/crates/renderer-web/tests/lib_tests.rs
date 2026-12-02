@@ -259,17 +259,18 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
       "pubasyncfnfrom_canvas_with_profile(canvas:HtmlCanvasElement,pipeline_profile:BrowserRendererPipelineProfile,)->Result<Self,api::RenderError>{letdevice_session=BrowserWebGpuDeviceSessionLease::acquire().await?;letinstance=browser_webgpu_instance()"
    ));
    assert!(compact_rust.contains(
-      "pubasyncfnfrom_canvas(canvas:HtmlCanvasElement)->Result<Self,api::RenderError>{Self::from_canvas_with_profile(canvas,BrowserRendererPipelineProfile::full()).await}"
-   ));
-   assert!(compact_rust.contains("_adapter:adapter,_instance:instance,"));
-   assert!(compact_rust.contains("_device_session:device_session,"));
-   assert!(rust.contains("label: Some(\"oxide-webgpu-renderer-device-v2\")"));
-   assert!(compact_rust.contains(
       "thread_local!{staticBROWSER_WEBGPU_INSTANCE:RefCell<Option<wgpu::Instance>>"
+   ));
+   assert!(compact_rust.contains(
+      "pubasyncfnfrom_canvas(canvas:HtmlCanvasElement)->Result<Self,api::RenderError>{Self::from_canvas_with_profile(canvas,BrowserRendererPipelineProfile::full()).await}"
    ));
    assert!(compact_rust.contains(
       "structBrowserWebGpuDeviceSessionLease{lease:JsValue,initialization_completed:Rc<Cell<bool>>,}"
    ));
+   assert!(compact_rust.contains(
+      "memory_snapshot:WebGpuMemorySnapshot::default(),_adapter:adapter,_instance:instance,_device_session:device_session,})"
+   ));
+   assert!(rust.contains("label: Some(\"oxide-webgpu-renderer-device-v2\")"));
    assert!(!rust.contains("impl Drop for BrowserRenderer"));
    assert!(compact_rust.contains(
       "pubasyncfnsubmitted_work_done(&self){self.inner.submitted_work_done().await;}"
@@ -292,17 +293,24 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
    assert!(javascript.contains(
       "Symbol.for(\"oxide.renderer-web.webgpu-device-session.shutdown.v1\")"
    ));
+   assert!(javascript.contains("initializationTail: Promise.resolve()"));
+   assert!(javascript.contains("const ready = state.initializationTail"));
+   assert!(javascript.contains("state.initializationTail = ready.then(() => finished)"));
+   assert!(javascript.contains("waitForOxideWebGpuDeviceInitialization"));
+   assert!(javascript.contains("completeOxideWebGpuDeviceInitialization"));
+   assert!(javascript.contains("finishInitialization(state, lease)"));
    assert!(!javascript.contains("requestAdapter"));
    assert!(!javascript.contains("requestDevice"));
    assert!(!javascript.contains("device.destroy()"));
    assert!(javascript.contains("const MODULE_TOKEN = Object.freeze({})"));
+   assert!(!javascript.contains("Object.getPrototypeOf"));
    assert!(javascript.contains("state.incompatibleModuleFailureCount += 1"));
    assert!(javascript.contains(
       "Oxide WebGPU page session belongs to another compiled WASM module"
    ));
    assert!(javascript.contains("state.rendererLeaseCount += 1"));
    assert!(javascript.contains("state.initializationTail = ready.then(() => finished)"));
-   assert!(javascript.contains("pendingRendererInitializationCount"));
+   assert!(javascript.contains("state.pendingRendererInitializationCount += 1"));
    assert!(!compact_rust.contains("device_session.complete_initialization();"));
    assert!(javascript.contains("MODULE_STATE.rendererLeaseCount = Math.max(0"));
    assert!(javascript.contains("globalThis.addEventListener(\"pagehide\""));
@@ -310,7 +318,12 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
    assert!(javascript.contains("return Object.freeze({"));
    assert!(!javascript.contains("console."));
 
-   assert!(!javascript.contains("destroyGeneration"));
+   let release = javascript
+      .split("export function releaseOxideWebGpuDeviceSession")
+      .nth(1)
+      .expect("device-session release");
+   assert!(release.contains("rendererLeaseCount"));
+   assert!(!release.contains("destroyGeneration"));
 }
 
 #[test]
