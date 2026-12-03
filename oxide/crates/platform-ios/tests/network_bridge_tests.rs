@@ -46,6 +46,7 @@ fn network_bridge_public_abi_is_oxide_owned_and_complete()
       "oxide_ios_quic_send(",
       "oxide_ios_quic_recv(",
       "oxide_ios_quic_poll_recv(",
+      "oxide_ios_quic_set_receive_waker(",
       "oxide_ios_quic_close(",
       "oxide_ios_reachability_start(",
       "oxide_ios_reachability_poll(",
@@ -445,7 +446,14 @@ fn network_bridge_closes_terminally_on_invalid_frame_length() {
     assert!(invalid_body.contains("[self.incomingBytes setLength:0];"));
     assert!(invalid_body.contains("[self close];"));
     assert!(close_body.contains("self.closed = YES;"));
-    assert!(close_body.contains("dispatch_semaphore_signal(_receiveSignal);"));
+    assert!(close_body.contains("[self signalReceiveOnQueue];"));
+    let signal_body = source_between(
+        source,
+        "- (void)signalReceiveOnQueue\n{",
+        "- (void)startReceiveLoop\n{",
+    );
+    assert!(signal_body.contains("dispatch_semaphore_signal(_receiveSignal);"));
+    assert!(signal_body.contains("_receiveWaker(_receiveWakerContext);"));
 }
 
 #[test]

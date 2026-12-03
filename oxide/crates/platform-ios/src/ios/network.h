@@ -61,6 +61,7 @@ struct OxideReachabilityStatus
 };
 
 typedef void *OxideQuicHandle;
+typedef void (*OxideQuicReceiveWaker)(void *context);
 typedef void *OxideReachabilityHandle;
 typedef void (*OxideReachabilityCallback)(uint32_t status,
                                           uint32_t interface_kind,
@@ -99,6 +100,15 @@ int32_t oxide_ios_quic_poll_recv(OxideQuicHandle handle,
                                  uint8_t *buffer,
                                  size_t buffer_len,
                                  size_t *out_len);
+
+// Wake on a queued frame or terminal close. Installation also wakes for an
+// already readable or closed connection. The callback runs on the QUIC queue
+// and must return promptly without calling back into the connection.
+// Passing NULL synchronously removes the callback.
+// Keep context alive until removal or until oxide_ios_quic_close returns.
+void oxide_ios_quic_set_receive_waker(OxideQuicHandle handle,
+                                      OxideQuicReceiveWaker wake,
+                                      void *context);
 
 OxideReachabilityHandle oxide_ios_reachability_start(void);
 bool oxide_ios_reachability_poll(

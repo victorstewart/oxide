@@ -380,6 +380,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    nw_connection_t _connection;
    nw_parameters_t _quicParameters;
    nw_parameters_t _tlsParameters;
+   OxideQuicReceiveWaker _receiveWaker;
+   void *_receiveWakerContext;
 }
 
 @property(nonatomic, strong, readonly) dispatch_queue_t queue;
@@ -432,6 +434,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
             length:(size_t)len
            timeout:(uint64_t)timeoutMs;
 - (NSData *)popReceived:(uint64_t)timeoutMs;
+- (void)setReceiveWaker:(OxideQuicReceiveWaker)wake context:(void *)context;
+- (void)signalReceiveOnQueue;
 - (void)closeOnQueue;
 - (BOOL)copyClosedState;
 
@@ -973,6 +977,27 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    return after;
 }
 
+- (void)setReceiveWaker:(OxideQuicReceiveWaker)wake context:(void *)context
+{
+   quic_sync(^{
+     self->_receiveWaker = wake;
+     self->_receiveWakerContext = wake != NULL ? context : NULL;
+     if (wake != NULL && (self.receiveBuffer.count > 0 || self.closed))
+     {
+        wake(context);
+     }
+   });
+}
+
+- (void)signalReceiveOnQueue
+{
+   dispatch_semaphore_signal(_receiveSignal);
+   if (_receiveWaker != NULL)
+   {
+      _receiveWaker(_receiveWakerContext);
+   }
+}
+
 - (void)startReceiveLoop
 {
    if (self.closed || _connection == NULL)
@@ -1094,7 +1119,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       [self.incomingBytes replaceBytesInRange:NSMakeRange(0, frameLength)
                                     withBytes:NULL
                                        length:0];
-      dispatch_semaphore_signal(self.receiveSignal);
+      [self signalReceiveOnQueue];
    }
 }
 
@@ -1135,7 +1160,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       _connection = NULL;
    }
    dispatch_semaphore_signal(_readySignal);
-   dispatch_semaphore_signal(_receiveSignal);
+   [self signalReceiveOnQueue];
 }
 
 - (BOOL)copyClosedState
@@ -1494,6 +1519,17 @@ int32_t oxide_ios_quic_poll_recv(OxideQuicHandle handle,
    memcpy(buffer, payload.bytes, payload.length);
    *out_len = payload.length;
    return OXIDE_IOS_QUIC_POLL_FRAME;
+}
+
+void oxide_ios_quic_set_receive_waker(OxideQuicHandle handle,
+                                      OxideQuicReceiveWaker wake,
+                                      void *context)
+{
+   if (handle != NULL)
+   {
+      OxideQuicConnection *connection = (__bridge OxideQuicConnection *)handle;
+      [connection setReceiveWaker:wake context:context];
+   }
 }
 
 OxideReachabilityHandle oxide_ios_reachability_start(void)
