@@ -786,7 +786,7 @@ fn wasm_webgpu_draw_encoding_reuses_scratch_storage() {
     assert!(encode_glyph_vertices.contains("self.clear_scratch_draw();"));
     assert!(encode_glyph_vertices.contains("self.push_scratch_draw(fallback_kind);"));
     assert!(!encode_glyph_vertices.contains("Vec::new()"));
-    assert!(source.contains("const RRECT_INSTANCE_BYTES: usize = 36;"));
+    assert!(source.contains("const RRECT_INSTANCE_BYTES: usize = 48;"));
     assert!(source.contains("step_mode: wgpu::VertexStepMode::Instance"));
     assert!(source.contains("\"vs_rrect\","));
     assert!(source.contains("\"fs_rrect\","));

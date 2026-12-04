@@ -51,7 +51,7 @@ extern "C" {
 
 const VERTEX_STRIDE: wgpu::BufferAddress = PACKED_VERTEX_BYTES as wgpu::BufferAddress;
 const VERTEX_STRIDE_BYTES: usize = PACKED_VERTEX_BYTES;
-const RRECT_INSTANCE_BYTES: usize = 36;
+const RRECT_INSTANCE_BYTES: usize = 48;
 const IMAGE_INSTANCE_BYTES: usize = 36;
 const NINE_SLICE_INSTANCE_BYTES: usize = 44;
 const NINE_SLICE_INDEX_COUNT: u32 = 54;
@@ -709,7 +709,7 @@ struct RRectInstance
 {
    rect: [f32; 4],
    radii: [f32; 4],
-   rgba: u32,
+   rgba: [f32; 4],
 }
 
 const _: [(); RRECT_INSTANCE_BYTES] = [(); core::mem::size_of::<RRectInstance>()];
@@ -727,7 +727,7 @@ impl RRectInstance
       Some(Self {
          rect: [rect.x, rect.y, rect.w, rect.h],
          radii,
-         rgba: color.pack_rgba8(),
+         rgba: [color.r, color.g, color.b, color.a],
       })
    }
 }
@@ -1278,7 +1278,7 @@ fn prepared_layer_frame(renderer: &WebGpuRenderer, layer: api::RenderLayerInstan
    Some(PreparedLayerFrame {
       key: PreparedLayerKey {
          id: layer.id,
-         chunk: PreparedChunkKey::new(chunk, renderer.prepared_device_generation, renderer.config.format, false),
+         chunk: PreparedChunkKey::new(chunk, renderer.prepared_device_generation, renderer.color_format, false),
          content_generation: revisions.geometry,
          nested_generation: revisions.structural,
          dynamic_generation: revisions.dynamic_properties,
@@ -2707,6 +2707,7 @@ pub struct WebGpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    color_format: wgpu::TextureFormat,
     pipeline_profile: BrowserRendererPipelineProfile,
     pipeline_profile_violation: Option<&'static str>,
     programs: GpuPrograms,
@@ -2971,7 +2972,7 @@ impl WebGpuRenderer {
 
     #[cfg(feature = "diagnostic-instrumentation")]
     fn sample_memory_stats(&mut self) {
-        let color_bytes = color_texture_bytes_per_pixel(self.config.format);
+        let color_bytes = color_texture_bytes_per_pixel(self.color_format);
         let target_bytes =
             saturating_texture_bytes(u64::from(self.width), u64::from(self.height), color_bytes);
         let transient_target_count = u64::from(self.scene_target.is_some())
@@ -3215,9 +3216,17 @@ impl WebGpuRenderer {
         config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         config.desired_maximum_frame_latency = 1;
         config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        // Canvas storage uses the browser's preferred format. Its sRGB view
+        // accepts the renderer's linear RGB, blends in linear light, and encodes
+        // the displayed color on attachment write, just like Metal's SDR target.
+        let color_format = config.format.add_srgb_suffix();
+        if color_format != config.format
+        {
+           config.view_formats.push(color_format);
+        }
         surface.configure(&device, &config);
         let surface_msaa_supported = adapter
-            .get_texture_format_features(config.format)
+            .get_texture_format_features(color_format)
             .flags
             .contains(
                 wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
@@ -3226,7 +3235,7 @@ impl WebGpuRenderer {
 
         let programs = create_programs(
             &device,
-            config.format,
+            color_format,
             packed_id_mask_fields,
             pipeline_profile,
             surface_msaa_supported,
@@ -3256,7 +3265,7 @@ impl WebGpuRenderer {
         let layer_cache_budget_bytes = saturating_texture_bytes(
             u64::from(width),
             u64::from(height),
-            color_texture_bytes_per_pixel(config.format),
+            color_texture_bytes_per_pixel(color_format),
         )
         .saturating_mul(8)
         .clamp(LAYER_CACHE_MIN_BUDGET_BYTES, LAYER_CACHE_MAX_BUDGET_BYTES);
@@ -3281,6 +3290,7 @@ impl WebGpuRenderer {
             device,
             queue,
             config,
+            color_format,
             pipeline_profile,
             pipeline_profile_violation: None,
             programs,
@@ -6063,7 +6073,7 @@ impl WebGpuRenderer {
             let bytes = saturating_texture_bytes(
                 u64::from(width),
                 u64::from(height),
-                color_texture_bytes_per_pixel(self.config.format),
+                color_texture_bytes_per_pixel(self.color_format),
             );
             let mut pooled = self.take_pooled_layer(width, height);
             if pooled.is_none() && self.recycle_compatible_unprotected_layer(width, height) {
@@ -6079,7 +6089,7 @@ impl WebGpuRenderer {
                     &self.device,
                     &self.programs,
                     "oxide-webgpu-layer",
-                    self.config.format,
+                    self.color_format,
                     width,
                     height,
                 );
@@ -6565,7 +6575,7 @@ impl WebGpuRenderer {
             &self.device,
             &self.programs,
             "oxide-webgpu-scene",
-            self.config.format,
+            self.color_format,
             self.width,
             self.height,
         ));
@@ -6598,7 +6608,7 @@ impl WebGpuRenderer {
             &self.device,
             &self.programs,
             "oxide-webgpu-scratch",
-            self.config.format,
+            self.color_format,
             self.width,
             self.height,
         ));
@@ -7505,7 +7515,7 @@ impl WebGpuRenderer
          total.saturating_add(saturating_texture_bytes(
             u64::from(entry.frame.width),
             u64::from(entry.frame.height),
-            color_texture_bytes_per_pixel(self.config.format),
+            color_texture_bytes_per_pixel(self.color_format),
          ))
       });
       if required_layer_bytes > self.layer_cache_budget_bytes
@@ -7668,7 +7678,7 @@ impl WebGpuRenderer
          let key = PreparedChunkKey::new(
             &instance.chunk,
             self.prepared_device_generation,
-            self.config.format,
+            self.color_format,
             bundles_enabled,
          );
          let plan_index = self.prepared_frame_plan.len();
@@ -8238,7 +8248,7 @@ impl WebGpuRenderer
       {
          return None;
       }
-      let formats = [Some(self.config.format)];
+      let formats = [Some(self.color_format)];
       let mut encoder = self.device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
          label: Some("oxide-webgpu-prepared-bundle"),
          color_formats: &formats,
@@ -8374,7 +8384,7 @@ impl WebGpuRenderer
       plan: &[PreparedFrameInstance],
    ) -> Option<PreparedSnapshotBundle>
    {
-      let formats = [Some(self.config.format)];
+      let formats = [Some(self.color_format)];
       let mut encoder = self.device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
          label: Some("oxide-webgpu-prepared-snapshot-bundle"),
          color_formats: &formats,
@@ -8774,8 +8784,10 @@ impl api::Renderer for WebGpuRenderer {
                 return Err(api::RenderError::DeviceLost);
             }
         };
-        let surface_view =
-            surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let surface_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.color_format),
+            ..Default::default()
+        });
         #[cfg(feature = "diagnostic-instrumentation")]
         self.record_submit_allocation_stage(SubmitAllocationStage::Surface, alloc_before);
         #[cfg(feature = "diagnostic-instrumentation")]
@@ -9189,7 +9201,7 @@ impl WebGpuRenderer {
           id: target.map_or(0, |id| u64::from(id) + 1),
           format: 0,
           sample_count: 1,
-          bytes_per_pixel: color_texture_bytes_per_pixel(self.config.format) as u8,
+          bytes_per_pixel: color_texture_bytes_per_pixel(self.color_format) as u8,
           storage: api::EffectGraphStorage::Transient,
        };
        let limit = end.min(self.frame.draws.len());
@@ -9416,7 +9428,7 @@ impl WebGpuRenderer {
             mip_level_count: 1,
             sample_count: 4,
             dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
+            format: self.color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -10018,7 +10030,7 @@ impl WebGpuRenderer {
                         self.stats.texture_copy_pixels.saturating_add(copy_pixels);
                     self.stats.texture_copy_bytes = self.stats.texture_copy_bytes.saturating_add(
                         copy_pixels.saturating_mul(
-                            color_texture_bytes_per_pixel(self.config.format),
+                            color_texture_bytes_per_pixel(self.color_format),
                         ),
                     );
                 }
@@ -12352,7 +12364,7 @@ fn rrect_instance_layout() -> wgpu::VertexBufferLayout<'static> {
             shader_location: 1,
         },
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Unorm8x4,
+            format: wgpu::VertexFormat::Float32x4,
             offset: 32,
             shader_location: 2,
         },
@@ -14272,8 +14284,8 @@ struct RRectIn {
 
 struct RRectOut {
    @builtin(position) pos: vec4<f32>,
-   @location(0) local_px: vec2<f32>,
-   @location(1) @interpolate(flat) rect_size: vec2<f32>,
+   @location(0) pos_dp: vec2<f32>,
+   @location(1) @interpolate(flat) rect: vec4<f32>,
    @location(2) @interpolate(flat) radii: vec4<f32>,
    @location(3) @interpolate(flat) color: vec4<f32>,
 };
@@ -14308,7 +14320,8 @@ fn vs_spinner_instance(
    let rect_size = vec2<f32>(dot_radius * 2.0);
    let dot_center = input.center + directions[atom_index] * max(input.atom * 1.5, 1.0);
    let local_px = unit * rect_size;
-   let dp = dot_center - vec2<f32>(dot_radius) + local_px;
+   let origin = dot_center - vec2<f32>(dot_radius);
+   let dp = origin + local_px;
    let transformed = vec2<f32>(
       viewport.matrix.x * dp.x + viewport.matrix.z * dp.y + viewport.translation_opacity.x,
       viewport.matrix.y * dp.x + viewport.matrix.w * dp.y + viewport.translation_opacity.y,
@@ -14320,8 +14333,8 @@ fn vs_spinner_instance(
       * (0.25 + progress * 0.75) * 255.0) / 255.0;
    var out: RRectOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
-   out.local_px = local_px;
-   out.rect_size = rect_size;
+   out.pos_dp = dp;
+   out.rect = vec4<f32>(origin, rect_size);
    out.radii = vec4<f32>(dot_radius);
    out.color = vec4<f32>(input.color.rgb, dot_alpha * viewport.translation_opacity.z);
    return out;
@@ -14409,8 +14422,8 @@ fn vs_rrect(@builtin(vertex_index) vertex_index: u32, input: RRectIn) -> RRectOu
    let local = (transformed - viewport.size_origin.zw) / size;
    var out: RRectOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
-   out.local_px = local_px;
-   out.rect_size = input.rect.zw;
+   out.pos_dp = dp;
+   out.rect = input.rect;
    out.radii = input.radii;
    out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
    return out;
@@ -14418,13 +14431,15 @@ fn vs_rrect(@builtin(vertex_index) vertex_index: u32, input: RRectIn) -> RRectOu
 
 @fragment
 fn fs_rrect(input: RRectOut) -> @location(0) vec4<f32> {
-   let center = input.rect_size * 0.5;
-   let right = input.local_px.x >= center.x;
-   let bottom = input.local_px.y >= center.y;
+   // Match Metal: interpolate the point, then subtract the flat rectangle origin.
+   let local_px = input.pos_dp - input.rect.xy;
+   let center = input.rect.zw * 0.5;
+   let right = local_px.x >= center.x;
+   let bottom = local_px.y >= center.y;
    let top_radius = select(input.radii.x, input.radii.y, right);
    let bottom_radius = select(input.radii.w, input.radii.z, right);
    let radius = clamp(select(top_radius, bottom_radius, bottom), 0.0, min(center.x, center.y));
-   let q = abs(input.local_px - center) - (center - vec2<f32>(radius));
+   let q = abs(local_px - center) - (center - vec2<f32>(radius));
    let distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
    let aa = max(fwidth(distance), 0.0001);
    let coverage = 1.0 - smoothstep(-aa, aa, distance);

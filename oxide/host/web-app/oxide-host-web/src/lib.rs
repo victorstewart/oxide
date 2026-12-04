@@ -6535,8 +6535,20 @@ mod wasm_host {
                 position: [-0.08, 0.62, 0.24],
                 color: [0.10, 0.26, 0.82, 1.0],
             },
+            scene3d::VertexColor3d {
+                position: [-0.94, 0.90, 0.24],
+                color: [0.25, 0.50, 0.75, 1.0],
+            },
+            scene3d::VertexColor3d {
+                position: [-0.62, 0.90, 0.24],
+                color: [0.25, 0.50, 0.75, 1.0],
+            },
+            scene3d::VertexColor3d {
+                position: [-0.78, 0.66, 0.24],
+                color: [0.25, 0.50, 0.75, 1.0],
+            },
         ];
-        let indices = [0_u32, 1, 2];
+        let indices = [0_u32, 1, 2, 3, 4, 5];
         renderer
             .mesh3d_create_colored(&scene3d::MeshColor3dData {
                 vertices: &back_vertices,
@@ -6559,8 +6571,20 @@ mod wasm_host {
                 position: [-0.06, 0.46, 0.08],
                 color: [0.98, 0.24, 0.16, 1.0],
             },
+            scene3d::VertexColor3d {
+                position: [0.62, 0.90, 0.08],
+                color: [0.25, 0.50, 0.75, 0.50],
+            },
+            scene3d::VertexColor3d {
+                position: [0.94, 0.90, 0.08],
+                color: [0.25, 0.50, 0.75, 0.50],
+            },
+            scene3d::VertexColor3d {
+                position: [0.78, 0.66, 0.08],
+                color: [0.25, 0.50, 0.75, 0.50],
+            },
         ];
-        let indices = [0_u32, 1, 2];
+        let indices = [0_u32, 1, 2, 3, 4, 5];
         renderer
             .mesh3d_create_colored(&scene3d::MeshColor3dData {
                 vertices: &front_vertices,

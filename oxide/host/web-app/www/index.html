@@ -814,7 +814,8 @@
                console.log("oxide-webgpu-id-mask-snapshot", window.oxideWebGpuIdMaskSnapshot);
             }
          }
-         window.oxideApp.sync_canvas_metrics_for_benchmark();
+         // Resizing a canvas after the final snapshot clears its presented frame.
+         if (!captureOnly) window.oxideApp.sync_canvas_metrics_for_benchmark();
          const report = {
             browser_startup: finalizeBrowserStartup(),
             platform: window.oxidePlatformSmoke,

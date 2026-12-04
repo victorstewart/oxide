@@ -1300,7 +1300,7 @@ function assertGlyphRendered(image)
       let r = image.rgba[i];
       let g = image.rgba[i + 1];
       let b = image.rgba[i + 2];
-      if (r < 24 && g < 28 && b < 36) {
+      if (r < 70 && g < 80 && b < 92) {
          dark += 1;
       }
       if (r > 180 && g > 180 && b > 180) {
@@ -1324,10 +1324,10 @@ function assertAppRendered(image)
       let r = image.rgba[i];
       let g = image.rgba[i + 1];
       let b = image.rgba[i + 2];
-      if (b > 180 && r < 120 && g > 80) {
+      if (b > 170 && r < 190 && g > 120) {
          blue += 1;
       }
-      if (r < 16 && g < 16 && b < 16) {
+      if (r < 60 && g < 68 && b < 82) {
          dark += 1;
       }
       if (r > 235 && g > 235 && b > 235) {
@@ -1358,17 +1358,17 @@ function assertIdMaskRendered(image)
       if (g > r + 16 && g > b + 16) {
          green += 1;
       }
-      if (b > r + 20 && b > g + 20) {
+      if (b > r + 8 && b > g + 8) {
          blue += 1;
       }
       if (r > 180 || g > 180 || b > 180) {
          bright += 1;
       }
-      if (r < 24 && g < 24 && b < 24) {
+      if (r < 60 && g < 68 && b < 82) {
          dark += 1;
       }
    }
-   if (colorful < 100000 || green < 25000 || blue < 50000 || bright < 5000 || bright > 80000 || dark > 80000) {
+   if (colorful < 90000 || green < 25000 || blue < 25000 || bright < 5000 || dark > 80000) {
       throw new Error(`capture does not look like the WebGPU ID-mask compositor: colorful=${colorful} green=${green} blue=${blue} bright=${bright} dark=${dark}`);
    }
 }
@@ -1394,12 +1394,33 @@ function assertScene3dRendered(image)
       if (r > b + 36 && g > b + 8) {
          orange += 1;
       }
-      if (r < 24 && g < 24 && b < 32) {
+      if (r < 60 && g < 68 && b < 82) {
          dark += 1;
       }
    }
-   if (colorful < 25000 || blue < 9000 || orange < 5000 || dark < 100000) {
+   if (colorful < 15000 || blue < 9000 || orange < 5000 || dark < 50000) {
       throw new Error(`capture does not look like the WebGPU Scene3D frame: colorful=${colorful} blue=${blue} orange=${orange} dark=${dark}`);
+   }
+   assertScene3dSrgbSwatches(image);
+}
+
+function assertScene3dSrgbSwatches(image)
+{
+   let sample = (x, y) => {
+      let offset = (y * image.width + x) * 4;
+      return Array.from(image.rgba.subarray(offset, offset + 4));
+   };
+   let opaque = sample(Math.floor(image.width * 0.11), Math.floor(image.height * 0.11));
+   let translucent = sample(Math.floor(image.width * 0.89), Math.floor(image.height * 0.11));
+   // Linear [0.25, 0.50, 0.75] maps to the opaque sRGB value. The second
+   // triangle has alpha 0.50 over the Scene3D linear clear color.
+   let expectedOpaque = [137, 188, 225, 255];
+   let expectedTranslucent = [104, 141, 170, 255];
+   if (!opaque.every((value, index) => value === expectedOpaque[index])) {
+      throw new Error(`Scene3D opaque linear swatch did not encode to sRGB: expected=${expectedOpaque} actual=${opaque}`);
+   }
+   if (!translucent.every((value, index) => value === expectedTranslucent[index])) {
+      throw new Error(`Scene3D translucent linear swatch did not blend and encode to sRGB: expected=${expectedTranslucent} actual=${translucent}`);
    }
 }
 
