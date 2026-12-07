@@ -169,6 +169,13 @@ pub fn direct_preview_uses_dontcare_load_action() -> bool {
     env_flag("OXIDE_PERF_CAMERA_PREVIEW_DONT_CARE_LOAD").unwrap_or(false)
 }
 
+/// Process-lifetime copy of `direct_preview_uses_dontcare_load_action` for per-frame encoding.
+#[inline(always)]
+fn direct_preview_uses_dontcare_load_action_cached() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    cached_env_flag(&ENABLED, "OXIDE_PERF_CAMERA_PREVIEW_DONT_CARE_LOAD")
+}
+
 #[inline(always)]
 fn experimental_preview_submission_cap() -> Option<usize> {
     static CAP: OnceLock<Option<usize>> = OnceLock::new();
@@ -586,10 +593,13 @@ fn take_external_mtl_device() -> Option<Device> {
 
 #[inline(always)]
 fn encode_debug_stride() -> usize {
-    std::env::var("OXIDE_DEBUG_ENCODE_EVERY")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+    static STRIDE: OnceLock<usize> = OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        std::env::var("OXIDE_DEBUG_ENCODE_EVERY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
 }
 
 #[inline(always)]
@@ -1517,7 +1527,7 @@ impl CameraPreviewRenderer {
         let rpd = RenderPassDescriptor::new();
         let setup_t0 = collect_stage_stats.then(Instant::now);
         let should_clear = direct_preview_should_clear_load_action(
-            direct_preview_uses_dontcare_load_action(),
+            direct_preview_uses_dontcare_load_action_cached(),
             true,
         );
         with_perf_signpost("camera.renderer.direct.setup", || -> Result<(), api::RenderError> {
@@ -5219,7 +5229,7 @@ impl MetalRenderer {
                     .as_ref()
                     .and_then(|timing| timing.begin_submission(&self.device));
                 let should_clear = direct_preview_should_clear_load_action(
-                    direct_preview_uses_dontcare_load_action(),
+                    direct_preview_uses_dontcare_load_action_cached(),
                     current_frame.is_some(),
                 );
                 let setup_t0 = collect_stage_stats.then(Instant::now);
