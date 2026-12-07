@@ -1883,13 +1883,11 @@ impl OwnedShape {
         device_scale: f32,
     ) -> api::GlyphRun {
         if self.rtl && !clusters_are_descending(self.glyphs.iter().map(|glyph| glyph.cluster)) {
-            let mut glyphs = self.glyphs.clone();
-            glyphs.reverse();
-            return bake_glyphs_into::<false>(
+            return bake_glyph_iter_into::<false, _>(
                 font,
                 self.font_id,
                 self.px,
-                &glyphs,
+                self.glyphs.iter().rev().copied(),
                 raster,
                 atlas,
                 draw_vertices,
@@ -1932,13 +1930,11 @@ impl OwnedShape {
         device_scale: f32,
     ) {
         if self.rtl && !clusters_are_descending(self.glyphs.iter().map(|glyph| glyph.cluster)) {
-            let mut glyphs = self.glyphs.clone();
-            glyphs.reverse();
-            bake_paged_glyphs_into::<false>(
+            bake_paged_glyph_iter_into::<false, _>(
                 font,
                 self.font_id,
                 self.px,
-                &glyphs,
+                self.glyphs.iter().rev().copied(),
                 raster,
                 atlas,
                 draw_vertices,
@@ -1985,13 +1981,11 @@ impl OwnedShape {
         device_scale: f32,
     ) -> api::GlyphRun {
         if self.rtl && !clusters_are_descending(self.glyphs.iter().map(|glyph| glyph.cluster)) {
-            let mut glyphs = self.glyphs.clone();
-            glyphs.reverse();
-            return bake_glyphs_into::<true>(
+            return bake_glyph_iter_into::<true, _>(
                 font,
                 self.font_id,
                 self.px,
-                &glyphs,
+                self.glyphs.iter().rev().copied(),
                 raster,
                 atlas,
                 draw_vertices,
@@ -2037,13 +2031,11 @@ impl OwnedShape {
         device_scale: f32,
     ) {
         if self.rtl && !clusters_are_descending(self.glyphs.iter().map(|glyph| glyph.cluster)) {
-            let mut glyphs = self.glyphs.clone();
-            glyphs.reverse();
-            bake_paged_glyphs_into::<true>(
+            bake_paged_glyph_iter_into::<true, _>(
                 font,
                 self.font_id,
                 self.px,
-                &glyphs,
+                self.glyphs.iter().rev().copied(),
                 raster,
                 atlas,
                 draw_vertices,
@@ -2596,11 +2588,32 @@ fn coalesce_paged_runs(runs: &mut Vec<api::GlyphRun>, start: usize, indices: &mu
     }
 }
 
+#[inline]
 fn bake_paged_glyphs_into<const COUNT_STATS: bool>(
     font: &Font,
     font_id: usize,
     px: f32,
     glyphs: &[ShapedGlyph],
+    raster: &mut RasterCtx,
+    atlas: &mut PagedAtlas,
+    draw_vertices: &mut Vec<api::Vertex>,
+    draw_indices: &mut Vec<u16>,
+    runs: &mut Vec<api::GlyphRun>,
+    color: api::Color,
+    origin_x: f32,
+    origin_y: f32,
+    device_scale: f32,
+) {
+    bake_paged_glyph_iter_into::<COUNT_STATS, _>(font, font_id, px, glyphs.iter().copied(), raster, atlas, draw_vertices, draw_indices, runs, color, origin_x, origin_y, device_scale)
+}
+
+/// Bakes glyphs in the iterator's order, which lets right-to-left shapes bake in visual order
+/// without copying their logical glyph storage.
+fn bake_paged_glyph_iter_into<const COUNT_STATS: bool, I: ExactSizeIterator<Item = ShapedGlyph>>(
+    font: &Font,
+    font_id: usize,
+    px: f32,
+    glyphs: I,
     raster: &mut RasterCtx,
     atlas: &mut PagedAtlas,
     draw_vertices: &mut Vec<api::Vertex>,
@@ -2631,7 +2644,7 @@ fn bake_paged_glyphs_into<const COUNT_STATS: bool>(
     let rgba = pack_rgba(color);
     let RasterCtx { scale: scale_context, image: img } = raster;
 
-    for glyph in glyphs.iter().copied() {
+    for glyph in glyphs {
         let key = GlyphKey {
             font: font_id,
             gid: glyph.glyph_id,
@@ -2832,11 +2845,32 @@ fn bake_paged_glyphs_into<const COUNT_STATS: bool>(
     }
 }
 
+#[inline]
 fn bake_glyphs_into<const COUNT_STATS: bool>(
     font: &Font,
     font_id: usize,
     px: f32,
     glyphs: &[ShapedGlyph],
+    raster: &mut RasterCtx,
+    atlas: &mut Atlas,
+    draw_vertices: &mut Vec<api::Vertex>,
+    draw_indices: &mut Vec<u16>,
+    color: api::Color,
+    atlas_handle: api::ImageHandle,
+    origin_x: f32,
+    origin_y: f32,
+    device_scale: f32,
+) -> api::GlyphRun {
+    bake_glyph_iter_into::<COUNT_STATS, _>(font, font_id, px, glyphs.iter().copied(), raster, atlas, draw_vertices, draw_indices, color, atlas_handle, origin_x, origin_y, device_scale)
+}
+
+/// Bakes glyphs in the iterator's order, which lets right-to-left shapes bake in visual order
+/// without copying their logical glyph storage.
+fn bake_glyph_iter_into<const COUNT_STATS: bool, I: ExactSizeIterator<Item = ShapedGlyph>>(
+    font: &Font,
+    font_id: usize,
+    px: f32,
+    glyphs: I,
     raster: &mut RasterCtx,
     atlas: &mut Atlas,
     draw_vertices: &mut Vec<api::Vertex>,
@@ -2876,7 +2910,7 @@ fn bake_glyphs_into<const COUNT_STATS: bool>(
     let mut rasterizations = 0_u64;
     let RasterCtx { scale: scale_context, image: img } = raster;
 
-    for (glyph_index, glyph) in glyphs.iter().copied().enumerate() {
+    for (glyph_index, glyph) in glyphs.enumerate() {
         let key = GlyphKey {
             font: font_id,
             gid: glyph.glyph_id,

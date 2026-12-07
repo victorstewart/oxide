@@ -47,6 +47,7 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
    }
    push_if_allowed(cases, "cpu.architecture.text.warm_labels_1000", || text_warm_labels_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.new_labels_200", || text_new_labels_case(smoke));
+   push_if_allowed(cases, "cpu.architecture.text.warm_rtl_labels_200", || text_warm_rtl_labels_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.script_fallback_matrix", || text_script_matrix_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.scale_sdf_matrix", || text_scale_sdf_matrix_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.wrapped_paragraph_fallback", || {
@@ -2073,6 +2074,46 @@ fn dynamic_property_surface_case(id: &str, family: &str, smoke: bool) -> PerfCas
    case.metrics.insert(String::from("vertex_bytes_copied_avg"), vertex_bytes_copied as f64 / operations);
    case.metrics.insert(String::from("index_bytes_copied_avg"), index_bytes_copied as f64 / operations);
    case.metrics.insert(String::from("property_records_avg"), property_records as f64 / operations);
+   case
+}
+
+fn text_warm_rtl_labels_case(smoke: bool) -> PerfCaseResult
+{
+   let mut text = perf_text_ctx();
+   let font_id = load_rtl_perf_font(&mut text);
+   let mut uploader = CpuUploader::default();
+   let mut builder = ui::DrawListBuilder::new();
+   let labels = (0..200).map(|index| format!("שלום עולם {index:03} תווית")).collect::<Vec<_>>();
+   let mut encode_frame = move || {
+      builder.clear();
+      text.begin_frame_at_scale(2.0);
+      for (index, label) in labels.iter().enumerate()
+      {
+         ui::elements::encode_label_text(
+            label,
+            api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+            ui::elements::Align::Right,
+            false,
+            font_id,
+            18.0,
+            api::RectF::new(0.0, (index % 100) as f32 * 20.0, 400.0, 22.0),
+            2.0,
+            &mut text,
+            &mut uploader,
+            &mut builder,
+         );
+      }
+      let stats = text.finish_frame(&mut uploader, &mut builder);
+      builder.drawlist().vertices.len() as u64 + stats.atlas_upload_calls
+   };
+   let _ = encode_frame();
+   let mut case = measured_architecture_case(
+      "cpu.architecture.text.warm_rtl_labels_200",
+      smoke,
+      "Two hundred already-shaped, atlas-resident right-to-left Hebrew labels encoded into one warm frame.",
+      encode_frame,
+   );
+   case.metrics.insert(String::from("rtl_font_loaded"), if font_id == 0 {0.0} else {1.0});
    case
 }
 
