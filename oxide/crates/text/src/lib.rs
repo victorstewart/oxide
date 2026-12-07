@@ -2668,6 +2668,8 @@ fn bake_paged_glyph_iter_into<const COUNT_STATS: bool, I: ExactSizeIterator<Item
     let mut glyph_cache_misses = 0_u64;
     let mut rasterizations = 0_u64;
     let glyph_cache_queries = glyphs.len() as u64;
+    draw_vertices.reserve(glyphs.len().saturating_mul(4));
+    draw_indices.reserve(glyphs.len().saturating_mul(6));
     let rgba = pack_rgba(color);
     let RasterCtx { scale: scale_context, image: img } = raster;
 
@@ -2839,12 +2841,22 @@ fn bake_paged_glyph_iter_into<const COUNT_STATS: bool, I: ExactSizeIterator<Item
         let v0 = entry.v as f32 / atlas_h;
         let u1 = (entry.u as f32 + entry.w as f32) / atlas_w;
         let v1 = (entry.v as f32 + entry.h as f32) / atlas_h;
-        push_v(draw_vertices, gx, gy, u0, v0, rgba);
-        push_v(draw_vertices, gx + gw, gy, u1, v0, rgba);
-        push_v(draw_vertices, gx, gy + gh, u0, v1, rgba);
-        push_v(draw_vertices, gx + gw, gy + gh, u1, v1, rgba);
-        push_i(draw_indices, run_vertex_base, run_vertex_base + 1, run_vertex_base + 2);
-        push_i(draw_indices, run_vertex_base + 2, run_vertex_base + 1, run_vertex_base + 3);
+        // One capacity check per glyph quad instead of one per vertex and index.
+        draw_vertices.extend_from_slice(&[
+            api::Vertex { x: gx, y: gy, u: u0, v: v0, rgba },
+            api::Vertex { x: gx + gw, y: gy, u: u1, v: v0, rgba },
+            api::Vertex { x: gx, y: gy + gh, u: u0, v: v1, rgba },
+            api::Vertex { x: gx + gw, y: gy + gh, u: u1, v: v1, rgba },
+        ]);
+        let base = run_vertex_base as u16;
+        draw_indices.extend_from_slice(&[
+            base,
+            (run_vertex_base + 1) as u16,
+            (run_vertex_base + 2) as u16,
+            (run_vertex_base + 2) as u16,
+            (run_vertex_base + 1) as u16,
+            (run_vertex_base + 3) as u16,
+        ]);
 
         pen_x += glyph.x_advance;
         pen_y -= glyph.y_advance;

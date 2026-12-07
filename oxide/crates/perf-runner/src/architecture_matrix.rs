@@ -48,6 +48,7 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
    push_if_allowed(cases, "cpu.architecture.text.warm_labels_1000", || text_warm_labels_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.new_labels_200", || text_new_labels_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.warm_rtl_labels_200", || text_warm_rtl_labels_case(smoke));
+   push_if_allowed(cases, "cpu.architecture.text.scroll_text_rows_2000", || text_scroll_rows_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.script_fallback_matrix", || text_script_matrix_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.scale_sdf_matrix", || text_scale_sdf_matrix_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.wrapped_paragraph_fallback", || {
@@ -2089,6 +2090,141 @@ fn dynamic_property_surface_case(id: &str, family: &str, smoke: bool) -> PerfCas
    case.metrics.insert(String::from("vertex_bytes_copied_avg"), vertex_bytes_copied as f64 / operations);
    case.metrics.insert(String::from("index_bytes_copied_avg"), index_bytes_copied as f64 / operations);
    case.metrics.insert(String::from("property_records_avg"), property_records as f64 / operations);
+   case
+}
+
+struct ScrollTextRowMeasure;
+
+impl ui::collection::Measure for ScrollTextRowMeasure
+{
+   fn measure(&mut self, _index: usize, _constraint: f32) -> f32
+   {
+      56.0
+   }
+
+   fn fixed_extent(&self, _constraint: f32) -> Option<f32>
+   {
+      Some(56.0)
+   }
+}
+
+struct ScrollTextRowRender
+{
+   text: ui::elements::TextCtx,
+   uploader: CpuUploader,
+   label: String,
+}
+
+impl ui::collection::CellRenderer for ScrollTextRowRender
+{
+   fn render(
+      &mut self,
+      _cell_id: u32,
+      index: usize,
+      rect: api::RectF,
+      _focused: bool,
+      _hovered: bool,
+      builder: &mut ui::DrawListBuilder,
+   )
+   {
+      builder.rrect(
+         api::RectF::new(rect.x + 8.0, rect.y + 4.0, rect.w - 16.0, rect.h - 8.0),
+         [10.0; 4],
+         api::Color::rgba(0.95, 0.96, 0.98, 1.0),
+      );
+      use core::fmt::Write as _;
+      self.label.clear();
+      let _ = write!(self.label, "Conversation {index}");
+      ui::elements::encode_label_text(
+         &self.label,
+         api::Color::rgba(0.08, 0.09, 0.11, 1.0),
+         ui::elements::Align::Left,
+         false,
+         0,
+         15.0,
+         api::RectF::new(rect.x + 20.0, rect.y + 8.0, rect.w - 40.0, 20.0),
+         3.0,
+         &mut self.text,
+         &mut self.uploader,
+         builder,
+      );
+      self.label.clear();
+      let _ = write!(self.label, "Last message preview for thread {} at {}:{:02}", index * 7 % 997, index % 24, index % 60);
+      ui::elements::encode_label_text(
+         &self.label,
+         api::Color::rgba(0.35, 0.38, 0.44, 1.0),
+         ui::elements::Align::Left,
+         false,
+         0,
+         13.0,
+         api::RectF::new(rect.x + 20.0, rect.y + 30.0, rect.w - 40.0, 18.0),
+         3.0,
+         &mut self.text,
+         &mut self.uploader,
+         builder,
+      );
+   }
+}
+
+/// One warm scroll frame over a virtualized list of text rows: the collection lays out the
+/// visible window at a fractional offset and every visible cell re-encodes its two labels.
+fn text_scroll_rows_case(smoke: bool) -> PerfCaseResult
+{
+   const ITEMS: usize = 2_000;
+   const STEP_PX: f32 = 7.25;
+   let viewport = api::RectF::new(0.0, 0.0, 390.0, 844.0);
+   let mut collection = ui::collection::CollectionView::new(ui::collection::CollectionMode::VerticalGrid {
+      col_width: 390.0,
+      spacing: 0.0,
+   });
+   collection.set_count(ITEMS);
+   let mut measure = ScrollTextRowMeasure;
+   let mut render = ScrollTextRowRender {
+      text: perf_text_ctx(),
+      uploader: CpuUploader::default(),
+      label: String::new(),
+   };
+   let mut builder = ui::DrawListBuilder::new();
+   let max_scroll = ITEMS as f32 * 56.0 - viewport.h;
+   // Warm the label caches over the range the measured frames sweep.
+   let mut scroll = 0.0_f32;
+   let sweep = if smoke {64} else {512};
+   for _ in 0..sweep
+   {
+      builder.clear();
+      render.text.begin_frame_at_scale(3.0);
+      collection.set_scroll(scroll);
+      collection.layout_and_render(viewport, &mut measure, &mut render, &mut builder);
+      let _ = render.text.finish_frame(&mut render.uploader, &mut builder);
+      scroll += STEP_PX;
+   }
+   let mut frame = 0_usize;
+   let mut glyph_runs = 0_u64;
+   let mut frames = 0_u64;
+   let mut case = measured_architecture_case(
+      "cpu.architecture.text.scroll_text_rows_2000",
+      smoke,
+      "Warm per-frame scroll over a 2,000-row virtualized list whose visible cells each draw a background and two labels at a fractional offset.",
+      || {
+         let scroll = ((frame % sweep) as f32 * STEP_PX).min(max_scroll);
+         frame = frame.wrapping_add(1);
+         builder.clear();
+         render.text.begin_frame_at_scale(3.0);
+         collection.set_scroll(scroll);
+         let metrics = collection.layout_and_render(viewport, &mut measure, &mut render, &mut builder);
+         let _ = render.text.finish_frame(&mut render.uploader, &mut builder);
+         let list = builder.drawlist();
+         glyph_runs = glyph_runs.saturating_add(
+            list.items.iter().filter(|item| matches!(item, api::DrawCmd::GlyphRun { .. })).count() as u64,
+         );
+         frames = frames.saturating_add(1);
+         (list.items.len() as u64)
+            .saturating_add(list.vertices.len() as u64)
+            .saturating_add(metrics.content_h as u64)
+      },
+   );
+   case.metrics.insert(String::from("rows"), ITEMS as f64);
+   case.metrics.insert(String::from("glyph_runs_per_frame"), glyph_runs as f64 / frames.max(1) as f64);
    case
 }
 
