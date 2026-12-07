@@ -72,6 +72,11 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
    {
       cases.push(metal_text_warm_page_glyph_burst_case(id, smoke)?);
    }
+   let id = "gpu.architecture.batching.card_rows_200";
+   if perf_case_allowed(id)
+   {
+      cases.push(metal_card_rows_batching_case(id, smoke)?);
+   }
    let id = "gpu.architecture.text.paged_atlas_locality";
    if perf_case_allowed(id)
    {
@@ -2768,6 +2773,110 @@ fn metal_text_warm_page_glyph_burst_case(id: &str, smoke: bool) -> Result<PerfCa
       samples: frame_samples.len(),
       ops_per_sample: 1,
       notes: vec![String::from("Twenty-four new full-alphabet labels at distinct sizes added to an already-published A8 page in one frame, then encoded and submitted.")],
+      metrics,
+   })
+}
+
+fn metal_card_rows_batching_case(id: &str, smoke: bool) -> Result<PerfCaseResult>
+{
+   const COLUMNS: usize = 4;
+   const ROWS: usize = 50;
+   const CELL_W: f32 = 300.0;
+   const CELL_H: f32 = 16.0;
+   let mut renderer = Box::new(metal::MetalRenderer::new_default().context("creating card-row Metal renderer")?);
+   renderer.resize(1_200, 800, 1.0).context("resizing card-row Metal renderer")?;
+   let renderer_ptr: *mut metal::MetalRenderer = &mut *renderer;
+   let mut text = perf_text_ctx();
+   let mut uploader = ArchitectureTextMetalUploader {
+      renderer: renderer_ptr,
+      creates: 0,
+      updates: 0,
+      upload_pixels: 0,
+      upload_bytes: 0,
+   };
+   // A list of cards in painter order: card background, its label, then a trailing badge.
+   let mut builder = ui::DrawListBuilder::new();
+   text.begin_frame_at_scale(1.0);
+   for index in 0..COLUMNS * ROWS
+   {
+      let x = (index % COLUMNS) as f32 * CELL_W;
+      let y = (index / COLUMNS) as f32 * CELL_H;
+      builder.rrect(
+         api::RectF::new(x + 2.0, y + 1.0, CELL_W - 4.0, CELL_H - 2.0),
+         [4.0; 4],
+         api::Color::rgba(0.94, 0.95, 0.97, 1.0),
+      );
+      ui::elements::encode_label_text(
+         &format!("Card {index}"),
+         api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+         ui::elements::Align::Left,
+         false,
+         0,
+         11.0,
+         api::RectF::new(x + 8.0, y + 2.0, 120.0, CELL_H - 4.0),
+         1.0,
+         &mut text,
+         &mut uploader,
+         &mut builder,
+      );
+      builder.rrect(
+         api::RectF::new(x + CELL_W - 40.0, y + 4.0, 30.0, CELL_H - 8.0),
+         [4.0; 4],
+         api::Color::rgba(0.2, 0.55, 0.95, 1.0),
+      );
+   }
+   let _ = text.finish_frame(&mut uploader, &mut builder);
+   let (warmups, frames) = if smoke {(2_usize, 8_usize)} else {(16, 240)};
+   let mut frame_samples = Vec::with_capacity(frames);
+   let mut encode_samples = Vec::with_capacity(frames);
+   let mut gpu_samples = Vec::with_capacity(frames);
+   let mut draws = 0_u64;
+   for frame in 0..warmups + frames
+   {
+      let started_at = Instant::now();
+      let token = renderer.begin_frame(&api::FrameTarget, None);
+      renderer.encode_pass(builder.drawlist());
+      renderer.submit(token).with_context(|| format!("submitting {id} frame"))?;
+      let frame_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+      let stats = last_metal_stats_after_submit(&renderer, token.0);
+      if frame < warmups
+      {
+         continue;
+      }
+      frame_samples.push(frame_ms);
+      encode_samples.push(stats.encode_ms);
+      gpu_samples.push(stats.gpu_ms);
+      draws += stats.draws as u64;
+   }
+   let summary = summarize(&frame_samples);
+   let mut metrics = BTreeMap::new();
+   insert_distribution_metrics(&mut metrics, "frame_ms", &frame_samples);
+   insert_distribution_metrics(&mut metrics, "encode_ms", &encode_samples);
+   insert_distribution_metrics(&mut metrics, "gpu_ms", &gpu_samples);
+   insert_frame_pacing_metrics(&mut metrics, &frame_samples);
+   metrics.insert(String::from("cards"), (COLUMNS * ROWS) as f64);
+   metrics.insert(String::from("draw_items"), builder.drawlist().items.len() as f64);
+   metrics.insert(String::from("draws_avg"), draws as f64 / frames.max(1) as f64);
+   Ok(PerfCaseResult {
+      id: String::from(id),
+      family: String::from("architecture"),
+      layer: String::from("engine"),
+      scenario: String::from("rendering-architecture"),
+      variant: String::from("oxide"),
+      cache_state: String::from("warm"),
+      refresh_mode: String::from("offscreen"),
+      unit: String::from("ms/frame"),
+      gated: true,
+      threshold_pct: 0.20,
+      median: summary.median,
+      p95: summary.p95,
+      p99: summary.p99,
+      min: summary.min,
+      max: summary.max,
+      mean: summary.mean,
+      samples: frame_samples.len(),
+      ops_per_sample: 1,
+      notes: vec![String::from("Two hundred cards, each a background rounded rect, a text label and a badge rounded rect, encoded and submitted from one warm draw list.")],
       metrics,
    })
 }

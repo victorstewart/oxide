@@ -1212,6 +1212,10 @@ pub struct MetalRenderer {
     layer_sublist: api::DrawList,
     layer_scratch_frame: Option<PerFrame>,
     clip_stack_pool: alloc::vec::Vec<alloc::vec::Vec<api::RectI>>,
+    /// Later rounded-rect indices drawn early in an earlier rounded-rect batch, sorted per range.
+    rrect_hoist_indices: alloc::vec::Vec<usize>,
+    /// Bounds of the draws a rounded-rect hoist scan has stepped over.
+    rrect_hoist_passed: alloc::vec::Vec<[f32; 4]>,
     target_w: u32,
     target_h: u32,
     target_scale: f32,
@@ -2488,6 +2492,8 @@ impl MetalRenderer {
             layer_sublist: api::DrawList::default(),
             layer_scratch_frame: None,
             clip_stack_pool: alloc::vec::Vec::new(),
+            rrect_hoist_indices: alloc::vec::Vec::new(),
+            rrect_hoist_passed: alloc::vec::Vec::new(),
             target_w: 0,
             target_h: 0,
             target_scale: 1.0,
@@ -9588,8 +9594,20 @@ fn encode_draws_range(
         (r.target_h as f32) / r.target_scale.max(1.0),
     ];
 
+    let hoist_base = r.rrect_hoist_indices.len();
+    let mut hoist_cursor = hoist_base;
+
     let mut i: usize = item_start;
     while i < item_end {
+        while hoist_cursor < r.rrect_hoist_indices.len() && r.rrect_hoist_indices[hoist_cursor] < i {
+            hoist_cursor += 1;
+        }
+        if hoist_cursor < r.rrect_hoist_indices.len() && r.rrect_hoist_indices[hoist_cursor] == i {
+            // Already drawn by an earlier rounded-rect batch.
+            hoist_cursor += 1;
+            i += 1;
+            continue;
+        }
         if debug_stride > 0 && (i == 0 || (i % debug_stride) == 0) {
             ios_log(&format!(
                 "oxide.renderer-metal: encode frame={} prepass={} idx={} total={} kind={}",
@@ -9910,11 +9928,20 @@ fn encode_draws_range(
                 while j < item_end && matches!(list.items[j], api::DrawCmd::RRect { .. }) {
                     j += 1;
                 }
-                let count = j - i;
+                let hoist_start = r.rrect_hoist_indices.len();
+                collect_hoistable_rrects(
+                    list,
+                    j,
+                    item_end,
+                    &mut r.rrect_hoist_indices,
+                    &mut r.rrect_hoist_passed,
+                );
+                let count = j - i + (r.rrect_hoist_indices.len() - hoist_start);
                 let instance_offset =
                     reserve_analytic_instance_slice::<RRectGpuParams>(pf, r, count);
                 let base = r.ub.contents_ptr(slot);
-                for (index, item) in list.items[i..j].iter().enumerate() {
+                let hoisted = r.rrect_hoist_indices[hoist_start..].iter().map(|k| &list.items[*k]);
+                for (index, item) in list.items[i..j].iter().chain(hoisted).enumerate() {
                     let api::DrawCmd::RRect { rect, radii, color } = item else { unreachable!() };
                     unsafe {
                         write_ring_value(
@@ -10384,11 +10411,18 @@ fn encode_draws_range(
                 let group_sdf = first.sdf;
                 r.glyph_instances.clear();
                 let mut j = i;
-                while let Some(api::DrawCmd::GlyphRun { run }) = list.items.get(j) {
-                    if j >= item_end
-                        || run.atlas != group_atlas
-                        || run.sdf != group_sdf
-                    {
+                let mut skip = hoist_cursor;
+                while j < item_end {
+                    // Rounded rects hoisted into an earlier batch no longer separate these runs.
+                    if skip < r.rrect_hoist_indices.len() && r.rrect_hoist_indices[skip] == j {
+                        skip += 1;
+                        j += 1;
+                        continue;
+                    }
+                    let api::DrawCmd::GlyphRun { run } = &list.items[j] else {
+                        break;
+                    };
+                    if run.atlas != group_atlas || run.sdf != group_sdf {
                         break;
                     }
                     if append_glyph_instances(
@@ -10641,7 +10675,130 @@ fn encode_draws_range(
         // Note: continue branches have updated i accordingly
         if i < item_end { /* fallthrough increment happens in each arm */ }
     }
+    r.rrect_hoist_indices.truncate(hoist_base);
     r.clip_stack_pool.push(stack);
+}
+
+/// Most draw items one rounded-rect batch scans ahead for hoistable rounded rects.
+const RRECT_HOIST_WINDOW: usize = 256;
+
+/// Appends the later rounded rects from `start` that can join the rounded-rect batch that ends
+/// just before `start` without changing any pixel. A hoisted rect must sit under the batch's clip
+/// and must not overlap any draw it moves under, so every pixel sees the same draws in the same
+/// order. The scan stops at the first rounded rect it cannot hoist and at any item whose coverage
+/// it does not bound, which keeps hoisted indices sorted across batches.
+fn collect_hoistable_rrects(
+    list: DrawListView<'_>,
+    start: usize,
+    end: usize,
+    hoisted: &mut alloc::vec::Vec<usize>,
+    passed: &mut alloc::vec::Vec<[f32; 4]>,
+) {
+    passed.clear();
+    let mut passed_union: Option<[f32; 4]> = None;
+    let mut depth = 0_u32;
+    let limit = end.min(start.saturating_add(RRECT_HOIST_WINDOW));
+    let mut k = start;
+    while k < limit {
+        let bounds = match &list.items[k] {
+            api::DrawCmd::ClipPush { .. } => {
+                depth += 1;
+                k += 1;
+                continue;
+            }
+            api::DrawCmd::ClipPop => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                k += 1;
+                continue;
+            }
+            api::DrawCmd::RRect { rect, .. } => {
+                if depth != 0 {
+                    break;
+                }
+                let Some(bounds) = rect_draw_extent(*rect) else {
+                    break;
+                };
+                let blocked = passed_union.is_some_and(|union| draw_extents_overlap(union, bounds))
+                    && passed.iter().any(|other| draw_extents_overlap(*other, bounds));
+                if blocked {
+                    break;
+                }
+                hoisted.push(k);
+                k += 1;
+                continue;
+            }
+            api::DrawCmd::GlyphRun { run } => match glyph_run_draw_extent(list.vertices, *run) {
+                Some(Some(bounds)) => bounds,
+                Some(None) => {
+                    k += 1;
+                    continue;
+                }
+                None => break,
+            },
+            api::DrawCmd::Image { dst, .. } => match rect_draw_extent(*dst) {
+                Some(bounds) => bounds,
+                None => break,
+            },
+            api::DrawCmd::NineSlice { rect, .. } => match rect_draw_extent(*rect) {
+                Some(bounds) => bounds,
+                None => break,
+            },
+            _ => break,
+        };
+        passed.push(bounds);
+        passed_union = Some(match passed_union {
+            Some(union) => [
+                union[0].min(bounds[0]),
+                union[1].min(bounds[1]),
+                union[2].max(bounds[2]),
+                union[3].max(bounds[3]),
+            ],
+            None => bounds,
+        });
+        k += 1;
+    }
+}
+
+/// Closed `[min_x, min_y, max_x, max_y]` cover of a quad drawn exactly over `rect`.
+#[inline]
+fn rect_draw_extent(rect: api::RectF) -> Option<[f32; 4]> {
+    let x1 = rect.x + rect.w;
+    let y1 = rect.y + rect.h;
+    if !(rect.x.is_finite() && rect.y.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    Some([rect.x.min(x1), rect.y.min(y1), rect.x.max(x1), rect.y.max(y1)])
+}
+
+/// Cover of every glyph quad in `run`: `Some(None)` for an empty run, `None` when unbounded.
+fn glyph_run_draw_extent(vertices: &[api::Vertex], run: api::GlyphRun) -> Option<Option<[f32; 4]>> {
+    let run_vertices =
+        vertices.get(run.vb.offset as usize..run.vb.offset as usize + run.vb.len as usize)?;
+    let mut extent: Option<[f32; 4]> = None;
+    for vertex in run_vertices {
+        if !(vertex.x.is_finite() && vertex.y.is_finite()) {
+            return None;
+        }
+        extent = Some(match extent {
+            Some(bounds) => [
+                bounds[0].min(vertex.x),
+                bounds[1].min(vertex.y),
+                bounds[2].max(vertex.x),
+                bounds[3].max(vertex.y),
+            ],
+            None => [vertex.x, vertex.y, vertex.x, vertex.y],
+        });
+    }
+    Some(extent)
+}
+
+/// Closed overlap, so quads that only share an edge still keep their order.
+#[inline]
+fn draw_extents_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
 #[repr(C, align(16))]
