@@ -132,7 +132,18 @@ pub struct Font {
     variations: Box<[RbVariation]>,
     rb_face: Option<CachedRbFace>,
     line_metrics: Option<FontLineMetrics>,
+    shape_plans: std::sync::Mutex<Vec<CachedShapePlan>>,
 }
+
+/// A compiled rustybuzz plan for this font's immutable face and one segment's properties.
+struct CachedShapePlan
+{
+   direction: rustybuzz::Direction,
+   script: Option<rustybuzz::Script>,
+   plan: std::sync::Arc<rustybuzz::ShapePlan>,
+}
+
+const SHAPE_PLAN_CACHE_LIMIT: usize = 16;
 
 /// Font-wide distances from the baseline, in logical pixels at the requested size.
 #[derive(Clone, Copy, Debug)]
@@ -187,7 +198,14 @@ impl Font {
            }
            Ok::<_, ()>(face)
         }).ok();
-        let mut font = Self { data, parsed, variations, rb_face, line_metrics: None };
+        let mut font = Self {
+           data,
+           parsed,
+           variations,
+           rb_face,
+           line_metrics: None,
+           shape_plans: std::sync::Mutex::new(Vec::new()),
+        };
         if let Some(metrics) = font.with_rustybuzz_ref(|face| {
            let units = face.units_per_em() as f32;
            FontLineMetrics {
@@ -234,6 +252,43 @@ impl Font {
     fn with_rustybuzz_ref<T>(&self, use_face: impl FnOnce(&RbFace<'_>) -> T) -> Option<T>
     {
        self.rb_face.as_ref().map(|cached| cached.with_dependent(|_, face| use_face(face)))
+    }
+
+    /// Shapes with a plan compiled once per segment direction and script. The face and its
+    /// variations are immutable for the font's lifetime, so a cached plan matches exactly what
+    /// `rustybuzz::shape` would compile for the same buffer.
+    fn shape_buffer(&self, rb_face: &RbFace<'_>, mut buffer: UnicodeBuffer) -> RbGlyphs
+    {
+       buffer.guess_segment_properties();
+       if buffer.language().is_some()
+       {
+          return rustybuzz::shape(rb_face, &[], buffer);
+       }
+       let direction = buffer.direction();
+       let script = Some(buffer.script()).filter(|script| *script != rustybuzz::script::UNKNOWN);
+       let cached = self.shape_plans.lock().ok().and_then(|plans| {
+          plans.iter()
+             .find(|cached| cached.direction == direction && cached.script == script)
+             .map(|cached| std::sync::Arc::clone(&cached.plan))
+       });
+       let plan = match cached
+       {
+          Some(plan) => plan,
+          None =>
+          {
+             let plan = std::sync::Arc::new(rustybuzz::ShapePlan::new(rb_face, direction, script, None, &[]));
+             if let Ok(mut plans) = self.shape_plans.lock()
+             {
+                if plans.len() >= SHAPE_PLAN_CACHE_LIMIT
+                {
+                   plans.remove(0);
+                }
+                plans.push(CachedShapePlan { direction, script, plan: std::sync::Arc::clone(&plan) });
+             }
+             plan
+          }
+       };
+       rustybuzz::shape_with_plan(rb_face, &plan, buffer)
     }
 
     fn swash_variations(&self) -> impl Iterator<Item = SwashSetting<f32>> + '_
@@ -1144,7 +1199,7 @@ impl TextShaper {
       buf.push_str(text);
       let (position_scale, glyphs) = font.with_rustybuzz_ref(|rb_face| {
          let position_scale = shaped_position_scale(px, rb_face.units_per_em());
-         let glyphs = rustybuzz::shape(rb_face, &[], buf);
+         let glyphs = font.shape_buffer(rb_face, buf);
          (position_scale, glyphs)
       }).ok_or_else(|| anyhow::anyhow!("face"))?;
       Ok(ShapeOutput {
@@ -1273,7 +1328,7 @@ impl TextShaper {
       buffer.push_str(text);
       let (position_scale, glyphs) = font.with_rustybuzz_ref(|rb_face| {
          let position_scale = shaped_position_scale(px, rb_face.units_per_em());
-         let glyphs = rustybuzz::shape(rb_face, &[], buffer);
+         let glyphs = font.shape_buffer(rb_face, buffer);
          (position_scale, glyphs)
       })?;
       let rtl = text_base_direction_is_rtl(text);
@@ -2971,6 +3026,46 @@ mod raster_tests
       let _ = shaper.fallback_font_for_cluster(&fonts, latin, &[cjk], "漢");
       assert_eq!(shaper.fallback_scalar_cache.len(), 1);
       assert!(shaper.fallback_cluster_cache.is_empty());
+   }
+
+   #[test]
+   fn cached_shape_plans_match_fresh_rustybuzz_plans_across_scripts()
+   {
+      let fonts = [
+         Font::from_bytes(LATIN_FONT.to_vec()),
+         Font::from_bytes(CJK_FONT.to_vec()),
+         Font::from_bytes_with_variations(include_bytes!("../tests/fixtures/NotoSans-VF.ttf").to_vec(), &[FontVariation {tag: *b"wght", value: 700.0}]),
+      ];
+      let texts = ["Hello, wörld fi ffl", "漢字かな交じり", "مرحبا بالعالم", "שלום עולם", "नमस्ते", "12:30 — ok", "Latin 漢字 عربى", ""];
+      for font in &fonts
+      {
+         // Shape every text twice so the second pass replays cached plans in a different order.
+         for text in texts.iter().chain(texts.iter().rev())
+         {
+            font.with_rustybuzz_ref(|face| {
+               let mut fresh = UnicodeBuffer::new();
+               fresh.push_str(text);
+               let expected = rustybuzz::shape(face, &[], fresh);
+               let mut cached = UnicodeBuffer::new();
+               cached.push_str(text);
+               let actual = font.shape_buffer(face, cached);
+               assert_eq!(actual.len(), expected.len(), "{text}");
+               for (actual, expected) in actual.glyph_infos().iter().zip(expected.glyph_infos())
+               {
+                  assert_eq!((actual.glyph_id, actual.cluster), (expected.glyph_id, expected.cluster), "{text}");
+               }
+               for (actual, expected) in actual.glyph_positions().iter().zip(expected.glyph_positions())
+               {
+                  assert_eq!(
+                     (actual.x_advance, actual.y_advance, actual.x_offset, actual.y_offset),
+                     (expected.x_advance, expected.y_advance, expected.x_offset, expected.y_offset),
+                     "{text}",
+                  );
+               }
+            }).expect("fixture face");
+         }
+         assert!(font.shape_plans.lock().unwrap().len() <= SHAPE_PLAN_CACHE_LIMIT);
+      }
    }
 
    #[test]
