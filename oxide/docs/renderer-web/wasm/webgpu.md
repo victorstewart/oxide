@@ -8,6 +8,8 @@ Lower Oxide draw lists into persistent wgpu/WebGPU buffers, pipelines, passes, a
 
 Consumes renderer-api values and lowers generic 2D geometry through `packed_geometry`; embedded WGSL interpolates the normalized packed vertex color.
 
+Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of the browser's preferred 8-bit surface format. Scene3D, overlays, retained color layers, and MSAA resolve targets use the same color format so blending takes place in linear light. The attachment encodes RGB on write. Alpha stays linear.
+
 The default product build contains ordinary renderer counters but no diagnostic allocator snapshots, CPU submit timing, memory scans, timestamp feature requests, query set, resolve buffer, or 48-slot readback ring. `diagnostic-instrumentation` restores that measurement path without changing rendering semantics.
 
 ## Entry points list
@@ -90,7 +92,7 @@ C33 retains complete ID-mask raster and RGBA16F jump-flood fields under an adapt
 
 C35 halves jump-field storage from 32 to 16 logical bytes per pixel relative to four `Rgba16Float` textures, while retaining the two R8 mask bytes. A forced-miss frame still executes one raster, one seed, nine 512-square jump passes, and one compositor; only the field attachment count and bytes transferred by seed/jump change. Pipelines and bind groups are created before interaction, so the selected representation adds no steady-frame resource construction.
 
-C37 replaces each normal WebGPU RRect's 37 vertices and 108 indices with one 36-byte instance and six shader-generated vertices: two triangles rather than 36. Its isolated browser matrix covers 1, 64, and 1,024 instances plus finite pathological radii at DPR 1, 2, and 3, reporting CPU lowering, direct GPU timestamp distributions, uploads, geometry bytes, draws, instance counts, and triangle counts. The dedicated capture scene declares a one-physical-pixel analytic-AA boundary tolerance; pixels farther inside or outside must remain exact.
+Each WebGPU RRect uses one 48-byte instance with float32 geometry and linear RGBA. Keeping color and opacity at shader precision avoids rounding before coverage and blending. Six shader-generated vertices draw two triangles. Its isolated browser matrix covers 1, 64, and 1,024 instances plus finite pathological radii at DPR 1, 2, and 3, reporting CPU lowering, direct GPU timestamp distributions, uploads, geometry bytes, draws, instance counts, and triangle counts. The dedicated capture scene declares a one-physical-pixel analytic-AA boundary tolerance; pixels farther inside or outside must remain exact.
 
 C38 replaces each ordinary WebGPU image's four 20-byte vertices and six u16 indices with one 36-byte destination/UV/alpha instance over a persistent indexed unit quad. Its isolated browser matrix covers 100 and 1,000 same-texture images plus order-preserving mixed-texture runs with source crops, clips, fractional destinations, and opacity. The contract reports CPU lowering, direct GPU timestamps, uploads, geometry bytes, draw/bind counts, instance counts, and triangles. Dedicated image captures require exact parent/candidate pixels at DPR 1, 2, and 3; the prepared capture additionally proves property transforms and opacity.
 
