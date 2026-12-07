@@ -14,7 +14,6 @@ use crate::{
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
-use std::collections::HashMap;
 
 use oxide_renderer_api as gfx;
 use oxide_timing as timing;
@@ -734,11 +733,15 @@ pub struct UiSurface {
     retained_node_stats: RetainedNodeStats,
     last_layout_stats: LayoutStats,
     frame_demand: SurfaceFrameDemand,
-    paint_states: HashMap<SurfacePaintKey, SurfacePaintState>,
+    /// Paint states aligned index-for-index with `paint_order`.
+    paint_states: Vec<SurfacePaintState>,
     paint_order: Vec<SurfacePaintKey>,
-    next_paint_states: HashMap<SurfacePaintKey, SurfacePaintState>,
+    next_paint_states: Vec<SurfacePaintState>,
     next_paint_order: Vec<SurfacePaintKey>,
-    paint_occurrences: HashMap<gfx::RenderChunkId, u32>,
+    paint_occurrences: oxide_text::FastHashMap<gfx::RenderChunkId, u32>,
+    /// Scratch key indexes, built only past the point where paint order diverges.
+    previous_paint_index: oxide_text::FastHashMap<SurfacePaintKey, usize>,
+    next_paint_index: oxide_text::FastHashMap<SurfacePaintKey, usize>,
     effect_dependencies: Vec<SurfaceEffectDependency>,
     damage_region: SurfaceDamageRegion,
     damage_stats: SurfaceDamageStats,
@@ -761,11 +764,13 @@ impl UiSurface {
             retained_node_stats: RetainedNodeStats::default(),
             last_layout_stats: LayoutStats::default(),
             frame_demand: SurfaceFrameDemand::default(),
-            paint_states: HashMap::new(),
+            paint_states: Vec::new(),
             paint_order: Vec::new(),
-            next_paint_states: HashMap::new(),
+            next_paint_states: Vec::new(),
             next_paint_order: Vec::new(),
-            paint_occurrences: HashMap::new(),
+            paint_occurrences: oxide_text::FastHashMap::default(),
+            previous_paint_index: oxide_text::FastHashMap::default(),
+            next_paint_index: oxide_text::FastHashMap::default(),
             effect_dependencies: Vec::new(),
             damage_region: SurfaceDamageRegion::default(),
             damage_stats: SurfaceDamageStats::default(),
@@ -816,6 +821,8 @@ impl UiSurface {
       self.next_paint_states.clear();
       self.next_paint_order.clear();
       self.paint_occurrences.clear();
+      self.previous_paint_index.clear();
+      self.next_paint_index.clear();
       self.effect_dependencies.clear();
       self.dirty.mark(DirtyClass::Paint);
       self.force_full_damage = true;
@@ -1177,26 +1184,41 @@ impl UiSurface {
       self.paint_occurrences.clear();
       self.effect_dependencies.clear();
       let mut unbounded_effect = false;
+      // While this frame's chunk ids repeat the previous paint order, each key (id plus prior
+      // occurrences of that id) equals the previous key at the same index, so states compare by
+      // index. Keyed lookups are built only for the part after the orders diverge.
+      let previous_order = &self.paint_order;
+      let next_order = &mut self.next_paint_order;
+      let next_states = &mut self.next_paint_states;
+      let occurrences = &mut self.paint_occurrences;
+      let effect_dependencies = &mut self.effect_dependencies;
+      let mut aligned = next_order.len();
+      let mut diverged = false;
       snapshot.visit_resolved_instances(|resolved| {
          let id = resolved.instance.chunk.id();
-         let first_key = SurfacePaintKey { id, occurrence: 0 };
-         let mut state = Some(surface_paint_state(resolved));
-         match self.next_paint_states.entry(first_key)
+         let index = next_order.len();
+         let key = match previous_order.get(index)
          {
-            std::collections::hash_map::Entry::Vacant(entry) =>
+            Some(previous) if !diverged && previous.id == id => *previous,
+            _ =>
             {
-               entry.insert(state.take().expect("new paint state must exist"));
-               self.next_paint_order.push(first_key);
-            }
-            std::collections::hash_map::Entry::Occupied(_) =>
-            {
-               let occurrence = self.paint_occurrences.entry(id).or_insert(1);
+               if !diverged
+               {
+                  diverged = true;
+                  aligned = index;
+                  for key in next_order.iter()
+                  {
+                     *occurrences.entry(key.id).or_insert(0) += 1;
+                  }
+               }
+               let occurrence = occurrences.entry(id).or_insert(0);
                let key = SurfacePaintKey { id, occurrence: *occurrence };
                *occurrence = occurrence.saturating_add(1);
-               self.next_paint_states.insert(key, state.take().expect("duplicate paint state must exist"));
-               self.next_paint_order.push(key);
+               key
             }
-         }
+         };
+         next_order.push(key);
+         next_states.push(surface_paint_state(resolved));
          for effect in resolved.instance.chunk.effect_dependencies()
          {
             let sample_bounds = effect.sample_bounds
@@ -1206,20 +1228,50 @@ impl UiSurface {
                .transformed(resolved.transform)
                .intersect(resolved.resolved_clip);
             unbounded_effect |= sample_bounds.is_unbounded() || output_bounds.is_unbounded();
-            self.effect_dependencies.push(SurfaceEffectDependency {
+            effect_dependencies.push(SurfaceEffectDependency {
                sample_bounds,
                output_bounds,
             });
          }
       });
-      let mut stats = SurfaceDamageStats::default();
-      for key in self.next_paint_order.iter().copied()
+      if !diverged
       {
-         let next = self.next_paint_states.get(&key).expect("ordered paint state must exist");
-         match self.paint_states.get(&key)
+         aligned = self.next_paint_order.len();
+      }
+      // A previous key at or past `aligned` differs from every earlier previous key, which are
+      // exactly the aligned next keys, so it can only match a next key at or past `aligned`.
+      self.previous_paint_index.clear();
+      self.next_paint_index.clear();
+      if aligned < self.next_paint_order.len()
+      {
+         for (index, key) in self.paint_order.iter().enumerate().skip(aligned)
          {
-            Some(previous) =>
+            self.previous_paint_index.insert(*key, index);
+         }
+      }
+      if aligned < self.paint_order.len()
+      {
+         for (index, key) in self.next_paint_order.iter().enumerate().skip(aligned)
+         {
+            self.next_paint_index.insert(*key, index);
+         }
+      }
+      let mut stats = SurfaceDamageStats::default();
+      for (index, next) in self.next_paint_states.iter().enumerate()
+      {
+         let previous_index = if index < aligned
+         {
+            Some(index)
+         }
+         else
+         {
+            self.previous_paint_index.get(&self.next_paint_order[index]).copied()
+         };
+         match previous_index
+         {
+            Some(previous_index) =>
             {
+               let previous = &self.paint_states[previous_index];
                let changes = surface_paint_changes(previous, next);
                changes.record(&mut stats);
                if changes.changed
@@ -1234,17 +1286,16 @@ impl UiSurface {
             }
          }
       }
-      for key in self.paint_order.iter().copied()
+      for (index, key) in self.paint_order.iter().enumerate().skip(aligned)
       {
-         if !self.next_paint_states.contains_key(&key)
+         if !self.next_paint_index.contains_key(key)
          {
-            let previous = self.paint_states.get(&key).expect("ordered paint state must exist");
             inserted_or_removed_paint_changes().record(&mut stats);
-            self.damage_region.add_spatial(previous.bounds);
+            self.damage_region.add_spatial(self.paint_states[index].bounds);
          }
       }
       let order_len = self.paint_order.len().max(self.next_paint_order.len());
-      for index in 0..order_len
+      for index in aligned..order_len
       {
          let previous = self.paint_order.get(index).copied();
          let next = self.next_paint_order.get(index).copied();
@@ -1253,13 +1304,13 @@ impl UiSurface {
             continue;
          }
          stats.order_changes = stats.order_changes.saturating_add(1);
-         if let Some(previous) = previous.and_then(|key| self.paint_states.get(&key))
+         if previous.is_some()
          {
-            self.damage_region.add_spatial(previous.bounds);
+            self.damage_region.add_spatial(self.paint_states[index].bounds);
          }
-         if let Some(next) = next.and_then(|key| self.next_paint_states.get(&key))
+         if next.is_some()
          {
-            self.damage_region.add_spatial(next.bounds);
+            self.damage_region.add_spatial(self.next_paint_states[index].bounds);
          }
       }
       let mut effect_expansions = 0_u32;

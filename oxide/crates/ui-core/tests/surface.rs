@@ -1903,3 +1903,66 @@ fn retained_damage_memory_warning_purges_cache_and_forces_exact_full_redraw()
    surface.take_damage_into(&mut damage);
    assert!(!surface.needs_frame());
 }
+
+#[test]
+fn retained_damage_keys_duplicate_chunk_instances_by_occurrence_after_divergence()
+{
+   let mut surface = UiSurface::new(NodeStyle {
+      size: Size2D { w: Dim::Px(100.0), h: Dim::Px(80.0) },
+      ..NodeStyle::default()
+   });
+   surface.layout(100.0, 80.0);
+   let repeated = c28_rect_chunk(
+      395,
+      1,
+      gfx::RectF::new(0.0, 0.0, 20.0, 20.0),
+      gfx::Color::rgba(0.8, 0.2, 0.1, 1.0),
+   );
+   let removed = c28_rect_chunk(
+      396,
+      1,
+      gfx::RectF::new(0.0, 40.0, 20.0, 20.0),
+      gfx::Color::rgba(0.1, 0.7, 0.3, 1.0),
+   );
+   let tail = c28_rect_chunk(
+      397,
+      1,
+      gfx::RectF::new(60.0, 40.0, 20.0, 20.0),
+      gfx::Color::rgba(0.2, 0.3, 0.9, 1.0),
+   );
+   let warm_content = [gfx::RenderChunkSequence::new(vec![
+      gfx::RenderChunkInstance::new(repeated.clone(), [0.0, 0.0]),
+      gfx::RenderChunkInstance::new(removed, [0.0, 0.0]),
+      gfx::RenderChunkInstance::new(repeated.clone(), [60.0, 0.0]),
+      gfx::RenderChunkInstance::new(tail.clone(), [0.0, 0.0]),
+   ])];
+   c28_render(&mut surface, &warm_content);
+
+   let removed_content = [gfx::RenderChunkSequence::new(vec![
+      gfx::RenderChunkInstance::new(repeated.clone(), [0.0, 0.0]),
+      gfx::RenderChunkInstance::new(repeated.clone(), [60.0, 0.0]),
+      gfx::RenderChunkInstance::new(tail.clone(), [0.0, 0.0]),
+   ])];
+   let removed_frame = c28_render(&mut surface, &removed_content);
+   let stats = surface.damage_stats();
+   assert_eq!(stats.order_changes, 3);
+   assert_eq!(stats.changed_paint_units, 1);
+   let removed_damage = removed_frame.snapshot.damage().rects.clone();
+   assert!(removed_damage.iter().any(|rect| rect.x <= 0 && rect.y <= 40 && rect.x + rect.w >= 20 && rect.y + rect.h >= 60));
+   assert!(removed_damage.iter().any(|rect| rect.x <= 60 && rect.y <= 0 && rect.x + rect.w >= 80 && rect.y + rect.h >= 20));
+
+   let idle = c28_render(&mut surface, &removed_content);
+   assert!(idle.snapshot.damage().rects.is_empty());
+   assert_eq!(surface.damage_stats().order_changes, 0);
+   assert_eq!(surface.damage_stats().changed_paint_units, 0);
+
+   let moved_content = [gfx::RenderChunkSequence::new(vec![
+      gfx::RenderChunkInstance::new(repeated.clone(), [0.0, 0.0]),
+      gfx::RenderChunkInstance::new(repeated, [60.0, 10.0]),
+      gfx::RenderChunkInstance::new(tail, [0.0, 0.0]),
+   ])];
+   let moved = c28_render(&mut surface, &moved_content);
+   assert_eq!(surface.damage_stats().order_changes, 0);
+   assert_eq!(surface.damage_stats().changed_paint_units, 1);
+   assert_eq!(moved.snapshot.damage().rects, [gfx::RectI::new(59, 0, 22, 31)]);
+}
