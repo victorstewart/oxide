@@ -25,8 +25,9 @@ impl Default for IdMaskCityStyle {
     }
 }
 
+// `Pod` lets little-endian hosts upload vertices without per-field packing.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IdMaskRasterVertex {
     pub position_px: [f32; 2],
     pub position_world: [f32; 4],

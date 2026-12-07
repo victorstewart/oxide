@@ -13867,6 +13867,15 @@ fn write_id_mask_raster_vertex_bytes(
     out: &mut Vec<u8>,
 ) {
     out.clear();
+    const _: () = assert!(
+        core::mem::size_of::<id_mask_compositor::IdMaskRasterVertex>() == ID_MASK_VERTEX_STRIDE as usize
+    );
+    if cfg!(target_endian = "little") {
+        // The vertex is `repr(C)` f32/u32 fields without padding, so its
+        // little-endian memory is exactly the GPU vertex layout.
+        out.extend_from_slice(bytemuck::cast_slice(vertices));
+        return;
+    }
     out.reserve(vertices.len().saturating_mul(ID_MASK_VERTEX_STRIDE as usize));
     for vertex in vertices {
         push_f32(out, vertex.position_px[0]);
