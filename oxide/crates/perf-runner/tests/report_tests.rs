@@ -1608,8 +1608,8 @@ fn child_run_suite_tests_keep_everyday_tiering()
       }
    }
 
-   assert_eq!(total, 56);
-   assert_eq!(ignored, 54);
+   assert_eq!(total, 57);
+   assert_eq!(ignored, 55);
    assert_eq!(active, 2);
 }
 
@@ -1965,6 +1965,7 @@ fn filtered_run_suite_supports_bitmap_text_options_case() {
 }
 
 #[test]
+#[ignore = "explicit touched-case perf contract"]
 fn filtered_run_suite_supports_custom_font_warm_draw_authoring_case() {
     let mut json_out = std::env::temp_dir();
     json_out.push(format!("oxide-perf-runner-custom-font-{}.json", std::process::id()));
@@ -1992,6 +1993,8 @@ fn filtered_run_suite_supports_custom_font_warm_draw_authoring_case() {
     assert_eq!(report_f64(row, "custom_font_glyph_runs_per_op"), 1.0);
     let _ = std::fs::remove_file(json_out);
 }
+
+#[test]
 #[ignore = "explicit touched-case perf contract"]
 fn filtered_run_suite_supports_metal_paged_text_atlas_locality_case() {
     let mut json_out = std::env::temp_dir();
