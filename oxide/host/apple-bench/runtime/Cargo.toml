@@ -1,0 +1,18 @@
+[package]
+name = "oxide-bench-runtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+oxide-renderer-api = { path = "../../../crates/renderer-api" }
+oxide-renderer-metal = { path = "../../../crates/renderer-metal" }
+oxide-ui-core = { path = "../../../crates/ui-core" }
+oxide-text = { path = "../../../crates/text" }
+libc = "0.2"
+png = "0.17"

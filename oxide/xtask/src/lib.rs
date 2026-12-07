@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod xctrace_record;
-mod ios_core_comparison;
+mod apple_bench;
 
 use xctrace_record::{XctraceRecordProcess, XCTRACE_RECORD_WORKING_SET_LIMIT_BYTES};
 
@@ -812,12 +812,12 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         (Some("experiments"), Some("check")) => experiments_check(&args[2..]),
         (Some("ios"), Some("prepare")) => ios_prepare(),
         (Some("ios"), Some("oxide-device-perf")) => ios_oxide_device_perf(&args[2..]),
-        (Some("ios"), Some("compare-core")) => ios_core_comparison::run(&args[2..]),
+        (Some("bench"), Some("apple")) => apple_bench::run(&args[2..]),
         (Some("ios"), Some("time-profiler-summary")) => ios_time_profiler_summary(&args[2..]),
         (Some("test-all"), _) => test_all(),
         _ => {
             eprintln!(
-                "Usage:\n  cargo xtask experiments check --manifest PATH [--today YYYY-MM-DD]\n  cargo xtask ios prepare\n  cargo xtask ios compare-core [--case NAME] [--device NAME|UDID] [--output PATH] [--apps PATH] [--team TEAM_ID] [--visual-evidence JSON]\n  cargo xtask ios oxide-device-perf [--write-baseline] [--compare PATH] [--json-out PATH] [--markdown-out PATH] [--result-root PATH] [--device NAME|UDID] [--team TEAM_ID] [--case TEST_NAME]... [--reuse-derived-data PATH] [--smoke]\n  cargo xtask ios time-profiler-summary --trace PATH [--json-out PATH]\n  cargo xtask test-all"
+                "Usage:\n  cargo xtask experiments check --manifest PATH [--today YYYY-MM-DD]\n  cargo xtask ios prepare\n  cargo xtask bench apple [--platform ios|macos] [--device UDID | --simulator UDID] [--cases LIST] [--repeats N] [--quick] [--threads] [--arg APP_ARG]... [--output PATH]\n  cargo xtask ios oxide-device-perf [--write-baseline] [--compare PATH] [--json-out PATH] [--markdown-out PATH] [--result-root PATH] [--device NAME|UDID] [--team TEAM_ID] [--case TEST_NAME]... [--reuse-derived-data PATH] [--smoke]\n  cargo xtask ios time-profiler-summary --trace PATH [--json-out PATH]\n  cargo xtask test-all"
             );
             Ok(())
         }

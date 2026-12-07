@@ -973,19 +973,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxide-comparison-runtime"
+name = "oxide-bench-runtime"
 version = "0.1.0"
 dependencies = [
- "metal",
- "objc",
- "oxide-platform-api",
+ "libc",
  "oxide-renderer-api",
  "oxide-renderer-metal",
  "oxide-text",
  "oxide-ui-core",
  "png",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1080,17 +1076,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oxide-host-macos",
-]
-
-[[package]]
-name = "oxide-macos-comparison"
-version = "0.1.0"
-dependencies = [
- "cc",
- "libc",
- "oxide-comparison-runtime",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2628,6 +2613,7 @@ dependencies = [
  "base64",
  "oxide-perf-runner",
  "plist",
+ "png",
  "roxmltree",
  "serde",
  "serde_json",

@@ -14,8 +14,7 @@ after review.
 
 The reusable runners remain source:
 
-- the 16-case workload and Apple runners;
-- the macOS runner and capture support;
+- the Apple benchmark apps and runner (`host/apple-bench`, `cargo xtask bench apple`);
 - iOS/device, trace, and energy tooling; and
 - browser capture tooling.
 

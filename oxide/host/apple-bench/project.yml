@@ -1,0 +1,103 @@
+name: AppleBench
+options:
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    ARCHS: arm64
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      GCC_OPTIMIZATION_LEVEL: s
+targetTemplates:
+  Bench:
+    type: application
+    sources:
+      - path: Shared
+      - path: fixtures
+        buildPhase: resources
+      - path: ../../crates/text/tests/fixtures/NotoSans-VF.ttf
+        buildPhase: resources
+  OxideRuntime:
+    sources:
+      - path: Oxide
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: Oxide/OxideBench.h
+        OTHER_LDFLAGS:
+          - "$(BUILT_PRODUCTS_DIR)/liboxide_bench_runtime.a"
+          - "-framework"
+          - Metal
+          - "-framework"
+          - QuartzCore
+          - "-framework"
+          - CoreGraphics
+          - "-framework"
+          - Foundation
+    preBuildScripts:
+      - name: Build Oxide bench runtime
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(BUILT_PRODUCTS_DIR)/liboxide_bench_runtime.a"
+        script: '"${PROJECT_DIR}/scripts/build-runtime.sh"'
+  IOSApp:
+    platform: iOS
+    sources:
+      - path: App/iOS
+        excludes: [Info.plist]
+    settings:
+      base:
+        INFOPLIST_FILE: App/iOS/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+  MacApp:
+    platform: macOS
+    sources:
+      - path: App/macOS
+        excludes: [Info.plist]
+    settings:
+      base:
+        INFOPLIST_FILE: App/macOS/Info.plist
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
+schemes:
+  AppleBenchIOS:
+    build:
+      targets:
+        OxideBenchIOS: all
+        UIKitBenchIOS: all
+  AppleBenchMac:
+    build:
+      targets:
+        OxideBenchMac: all
+        AppKitBenchMac: all
+targets:
+  OxideBenchIOS:
+    templates: [Bench, IOSApp, OxideRuntime]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oxide.bench.oxide
+  UIKitBenchIOS:
+    templates: [Bench, IOSApp]
+    sources:
+      - path: UIKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oxide.bench.uikit
+  OxideBenchMac:
+    templates: [Bench, MacApp, OxideRuntime]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oxide.bench.oxide.mac
+  AppKitBenchMac:
+    templates: [Bench, MacApp]
+    sources:
+      - path: AppKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oxide.bench.appkit
