@@ -1,5 +1,5 @@
 use metal::{
-   ArgumentEncoderRef, Buffer, Device, DeviceRef, Library, MTLClearColor, MTLIndexType,
+   ArgumentEncoderRef, Buffer, Device, DeviceRef, MTLClearColor, MTLIndexType,
    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderStages, MTLResourceOptions,
    MTLResourceUsage, MTLStoreAction, MTLTexture, RenderCommandEncoderRef,
    RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, TextureRef,
@@ -14,7 +14,7 @@ use super::{
    intersect_scissor_dp, pack_image_params, pack_nine_slice_params, pack_rrect_params,
    pipeline_error, pipeline_function, pipeline_state, solid_primitive_for_index_count,
    solid_primitive_for_vertex_count, transparent_drawable_clear_enabled, MetalInitError,
-   MetalRenderer, NineSliceGpuParams,
+   MetalRenderer, NineSliceGpuParams, ShaderLibrary,
 };
 
 pub const DEFAULT_PREPARED_CACHE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
@@ -39,7 +39,7 @@ pub(super) struct PreparedPipelines
 
 impl PreparedPipelines
 {
-   pub fn new(device: &Device, library: &Library, format: MTLPixelFormat, sample_count: u32) -> Result<Self, MetalInitError>
+   pub fn new(device: &Device, library: &ShaderLibrary, format: MTLPixelFormat, sample_count: u32) -> Result<Self, MetalInitError>
    {
       Ok(Self {
          solid: prepared_pipeline(device, library, format, sample_count, "prepared.solid", "v_prepared_solid", "f_solid", true)?,
@@ -59,7 +59,7 @@ impl PreparedPipelines
    }
 }
 
-fn prepared_pipeline(device: &Device, library: &Library, format: MTLPixelFormat, sample_count: u32, stage: &str, vertex: &str, fragment: &str, vertex_descriptor: bool) -> Result<RenderPipelineState, MetalInitError>
+fn prepared_pipeline(device: &Device, library: &ShaderLibrary, format: MTLPixelFormat, sample_count: u32, stage: &str, vertex: &str, fragment: &str, vertex_descriptor: bool) -> Result<RenderPipelineState, MetalInitError>
 {
    let vertex = pipeline_function(library, stage, vertex)?;
    let fragment = pipeline_function(library, stage, fragment)?;

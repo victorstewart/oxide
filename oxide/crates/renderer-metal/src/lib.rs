@@ -738,9 +738,29 @@ fn pipeline_error(stage: &str, message: impl Into<String>) -> MetalInitError {
     MetalInitError::Pipeline(format!("{}: {}", stage, message))
 }
 
+/// The build-time shader library specialized for one output domain: every
+/// function it returns sets `oxide_srgb_compositing` (function constant 0), so
+/// one metallib serves linear and sRGB-domain pipelines.
+pub(crate) struct ShaderLibrary {
+    library: Library,
+    constants: FunctionConstantValues,
+}
+
+impl ShaderLibrary {
+    fn new(library: Library, srgb_compositing: bool) -> Self {
+        let constants = FunctionConstantValues::new();
+        constants.set_constant_value_at_index(
+            &srgb_compositing as *const bool as *const core::ffi::c_void,
+            MTLDataType::Bool,
+            0,
+        );
+        Self { library, constants }
+    }
+}
+
 #[inline(always)]
-fn pipeline_function(lib: &Library, stage: &str, name: &str) -> Result<Function, MetalInitError> {
-    lib.get_function(name, None).map_err(|err| pipeline_error(stage, err))
+fn pipeline_function(lib: &ShaderLibrary, stage: &str, name: &str) -> Result<Function, MetalInitError> {
+    lib.library.get_function(name, Some(lib.constants.clone())).map_err(|err| pipeline_error(stage, err))
 }
 
 #[inline(always)]
@@ -768,7 +788,6 @@ fn build_init_stage<T>(
 }
 
 const DEFAULT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
-const SRGB_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/srgb.metallib"));
 
 /// SDR source-over blend space. CPU Color values and uploaded sRGB images keep
 /// their existing contracts in both modes; alpha is never gamma encoded.
@@ -1772,22 +1791,18 @@ impl MetalRenderer {
         ios_log("oxide.renderer-metal: init after device resolve");
         let queue = device.new_command_queue();
         ios_log("oxide.renderer-metal: init after new_command_queue");
-        let shader_bytes = if compositing == SdrCompositing::SrgbSourceOver {SRGB_METALLIB} else {DEFAULT_METALLIB};
-        if shader_bytes.is_empty() {
+        if DEFAULT_METALLIB.is_empty() {
             return Err(MetalInitError::Library(String::from(
                 "renderer-metal shader library is empty; build-time shader compilation is required",
             )));
         }
         ios_log("oxide.renderer-metal: init before shader library load");
-        let library = device
-            .new_library_with_data(shader_bytes)
+        let shaders = device
+            .new_library_with_data(DEFAULT_METALLIB)
             .map_err(|e| MetalInitError::Library(format!("{}", e)))?;
+        let library = ShaderLibrary::new(shaders.clone(), compositing == SdrCompositing::SrgbSourceOver);
         // Float bloom intermediates retain linear radiance in either output mode.
-        let linear_library = if compositing == SdrCompositing::SrgbSourceOver
-        {
-           device.new_library_with_data(DEFAULT_METALLIB).map_err(|error| MetalInitError::Library(error.to_string()))?
-        }
-        else {library.to_owned()};
+        let linear_library = ShaderLibrary::new(shaders, false);
         ios_log("oxide.renderer-metal: init after shader library load");
         let mut sample_count = apply_simulator_sample_count(simulator, config.sample_count);
         while sample_count > 1 && !device.supports_texture_sample_count(sample_count as u64) {
@@ -11485,7 +11500,7 @@ fn remap_indices_to_span(
 
 fn build_solid_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
 ) -> Result<RenderPipelineState, MetalInitError> {
@@ -11584,7 +11599,7 @@ fn configure_additive_blend(ca: &RenderPipelineColorAttachmentDescriptorRef) {
 
 fn build_blur_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     fragment: &str,
     create_stage: &'static str,
@@ -11602,7 +11617,7 @@ fn build_blur_pso(
 
 fn build_downsample_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "downsample.vertex", "v_fullscreen")?;
@@ -11618,7 +11633,7 @@ fn build_downsample_pso(
 
 fn build_upsample_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "upsample.vertex", "v_fullscreen")?;
@@ -11634,7 +11649,7 @@ fn build_upsample_pso(
 
 fn build_bloom_composite_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "bloom_composite.vertex", "v_fullscreen")?;
@@ -11650,7 +11665,7 @@ fn build_bloom_composite_pso(
 
 fn build_backdrop_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "backdrop.vertex", "v_backdrop")?;
@@ -11666,7 +11681,7 @@ fn build_backdrop_pso(
 
 fn build_visual_effect_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "visual_effect.vertex", "v_backdrop")?;
@@ -11682,7 +11697,7 @@ fn build_visual_effect_pso(
 
 fn build_image_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11702,7 +11717,7 @@ fn build_image_pso(
 
 fn build_image_single_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11726,7 +11741,7 @@ fn build_image_single_pso(
 
 fn build_image_mesh_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11748,7 +11763,7 @@ fn build_image_mesh_pso(
 
 fn build_rrect_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
 ) -> Result<RenderPipelineState, MetalInitError> {
@@ -11766,7 +11781,7 @@ fn build_rrect_pso(
 
 fn build_layer_rrect_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
 ) -> Result<RenderPipelineState, MetalInitError> {
@@ -11784,7 +11799,7 @@ fn build_layer_rrect_pso(
 
 fn build_nine_slice_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11804,7 +11819,7 @@ fn build_nine_slice_pso(
 
 fn build_layer_composite_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
 ) -> Result<RenderPipelineState, MetalInitError> {
@@ -11822,7 +11837,7 @@ fn build_layer_composite_pso(
 
 fn build_layer_composite_aligned_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
 ) -> Result<RenderPipelineState, MetalInitError> {
@@ -11841,7 +11856,7 @@ fn build_layer_composite_aligned_pso(
 
 fn build_spinner_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11861,7 +11876,7 @@ fn build_spinner_pso(
 
 fn build_text_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11881,7 +11896,7 @@ fn build_text_pso(
 
 fn build_text_sdf_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     layer: bool,
@@ -11901,7 +11916,7 @@ fn build_text_sdf_pso(
 
 fn build_camera_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     sample_count: u32,
     fragment_name: &str,
@@ -11921,7 +11936,7 @@ fn build_camera_pso(
 
 fn build_scene3d_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     depth_only: bool,
     blend: scene3d::BlendMode3d,
@@ -11985,7 +12000,7 @@ fn build_scene3d_pso(
 
 fn build_scene3d_color_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     blend: scene3d::BlendMode3d,
     color_write: bool,

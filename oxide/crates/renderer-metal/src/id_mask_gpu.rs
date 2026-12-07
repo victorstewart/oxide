@@ -253,7 +253,7 @@ struct FieldGpuParams {
 
 pub(super) fn build_compositor_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_compositor_variant_pso(
@@ -267,7 +267,7 @@ pub(super) fn build_compositor_pso(
 
 pub(super) fn build_compositor_wide_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_compositor_variant_pso(
@@ -281,7 +281,7 @@ pub(super) fn build_compositor_wide_pso(
 
 fn build_compositor_variant_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
     fragment_name: &str,
     label: &str,
@@ -300,7 +300,7 @@ fn build_compositor_variant_pso(
 
 pub(super) fn build_raster_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "id_mask_raster.vertex", "v_id_mask_raster")?;
     let f = pipeline_function(lib, "id_mask_raster.fragment", "f_id_mask_raster")?;
@@ -318,7 +318,7 @@ pub(super) fn build_raster_pso(
 
 pub(super) fn build_field_seed_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_field_pso(
         device,
@@ -332,7 +332,7 @@ pub(super) fn build_field_seed_pso(
 
 pub(super) fn build_field_jump_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_field_pso(
         device,
@@ -346,7 +346,7 @@ pub(super) fn build_field_jump_pso(
 
 pub(super) fn build_field_seed_wide_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_field_pso(
         device,
@@ -360,7 +360,7 @@ pub(super) fn build_field_seed_wide_pso(
 
 pub(super) fn build_field_jump_wide_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
 ) -> Result<RenderPipelineState, MetalInitError> {
     build_field_pso(
         device,
@@ -374,7 +374,7 @@ pub(super) fn build_field_jump_wide_pso(
 
 fn build_field_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fragment_name: &str,
     label: &str,
     format: MTLPixelFormat,

@@ -40,7 +40,7 @@ const _: [(); 68] = [(); core::mem::offset_of!(MarkerGpuInstance, _tail_pad)];
 
 pub(super) fn build_pso(
     device: &Device,
-    lib: &Library,
+    lib: &ShaderLibrary,
     fmt: MTLPixelFormat,
 ) -> Result<RenderPipelineState, MetalInitError> {
     let v = pipeline_function(lib, "neon_marker.vertex", "v_neon_marker")?;
