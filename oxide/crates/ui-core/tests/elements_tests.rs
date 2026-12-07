@@ -889,7 +889,7 @@ fn paged_text_recreates_gpu_pages_after_device_loss() {
 }
 
 #[test]
-fn paged_text_repatches_prior_immediate_runs_after_page_replacement() {
+fn paged_text_appends_a_large_glyph_burst_without_replacing_the_page() {
    let mut text = TextCtx::default();
    let font_id = text.fonts.add_font(oxide_text::Font::from_bytes(
       include_bytes!("../assets/Asap-Regular.ttf").to_vec(),
@@ -914,29 +914,35 @@ fn paged_text_repatches_prior_immediate_runs_after_page_replacement() {
       Some(DrawCmd::GlyphRun { run }) => run.atlas,
       _ => panic!("title glyph run"),
    };
+   let appends_after_title = uploader.appends;
 
-   encode_label_text(
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-      Color::rgba(0.1, 0.1, 0.1, 1.0),
-      Align::Left,
-      false,
-      font_id,
-      28.0,
-      RectF::new(0.0, 30.0, 800.0, 40.0),
-      1.0,
-      &mut text,
-      &mut uploader,
-      &mut builder,
+   for (row, font_px) in [20.0_f32, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0].into_iter().enumerate() {
+      encode_label_text(
+         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+         Color::rgba(0.1, 0.1, 0.1, 1.0),
+         Align::Left,
+         false,
+         font_id,
+         font_px,
+         RectF::new(0.0, 30.0 + row as f32 * 40.0, 1_000.0, 40.0),
+         1.0,
+         &mut text,
+         &mut uploader,
+         &mut builder,
+      );
+   }
+
+   // New glyphs land only in never-sampled texels, so the published page keeps its handle and
+   // grows through append uploads; earlier immediate runs stay valid without repatching.
+   assert!(uploader.releases.is_empty());
+   assert_eq!(uploader.creates, 1);
+   assert!(uploader.appends > appends_after_title);
+   assert_eq!(
+      text.retained_text_atlas_revisions().expect("published atlas page")[0].0,
+      first_handle
    );
-
-   assert_eq!(uploader.releases, vec![first_handle]);
-   let current_handle = text
-      .retained_text_atlas_revisions()
-      .expect("replacement atlas page")[0]
-      .0;
-   assert_ne!(current_handle, first_handle);
    assert!(builder.drawlist().items.iter().all(|item| {
-      !matches!(item, DrawCmd::GlyphRun { run } if run.atlas != current_handle)
+      !matches!(item, DrawCmd::GlyphRun { run } if run.atlas != first_handle)
    }));
 }
 

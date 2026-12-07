@@ -594,6 +594,14 @@ struct PagedAtlasPage {
     full_republish: bool,
 }
 
+fn dirty_rect_union(a: AtlasDirtyRect, b: AtlasDirtyRect) -> AtlasDirtyRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let end_x = a.x.saturating_add(a.w).max(b.x.saturating_add(b.w));
+    let end_y = a.y.saturating_add(a.h).max(b.y.saturating_add(b.h));
+    AtlasDirtyRect { x, y, w: end_x.saturating_sub(x), h: end_y.saturating_sub(y) }
+}
+
 impl PagedAtlasPage {
     fn new(id: u32, generation: u64, width: u32, height: u32) -> Self {
         Self {
@@ -645,7 +653,9 @@ impl PagedAtlasPage {
         }
         if let Some(last) = self.dirty_rects.last_mut() {
             let same_strip = last.y == rect.y;
-            let touching = rect.x <= last.x.saturating_add(last.w);
+            // Consecutive slots are separated by their one-texel allocation padding, which holds
+            // zero coverage in both the CPU page and the texture, so the strip may span it.
+            let touching = rect.x <= last.x.saturating_add(last.w).saturating_add(1);
             if same_strip && touching {
                 let end = last.x.saturating_add(last.w).max(rect.x.saturating_add(rect.w));
                 last.x = last.x.min(rect.x);
@@ -658,9 +668,26 @@ impl PagedAtlasPage {
             self.dirty_rects.push(rect);
             return;
         }
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.coalesce_dirty_strips(rect);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn coalesce_dirty_strips(&mut self, rect: AtlasDirtyRect) {
+        // Shelf allocation is monotonic between publishes: this interval's glyphs fill the tail
+        // of its first strip and then whole rows below it. Two bounding rects of those regions
+        // hold only texels allocated since the last publish or never allocated, so the page can
+        // keep append semantics instead of being republished under a new generation.
+        let top = self.dirty_rects.iter().map(|dirty| dirty.y).min().unwrap_or(rect.y).min(rect.y);
+        let mut first_strip: Option<AtlasDirtyRect> = None;
+        let mut rows_below: Option<AtlasDirtyRect> = None;
+        for dirty in self.dirty_rects.iter().copied().chain(core::iter::once(rect)) {
+            let target = if dirty.y == top { &mut first_strip } else { &mut rows_below };
+            *target = Some(target.map_or(dirty, |union| dirty_rect_union(union, dirty)));
+        }
         self.dirty_rects.clear();
-        self.full_republish = true;
+        self.dirty_rects.extend(first_strip);
+        self.dirty_rects.extend(rows_below);
     }
 
     fn dirty_union(&self) -> Option<AtlasDirtyRect> {
@@ -3139,6 +3166,65 @@ mod raster_tests
       let _ = shaper.fallback_font_for_cluster(&fonts, latin, &[cjk], "漢");
       assert_eq!(shaper.fallback_scalar_cache.len(), 1);
       assert!(shaper.fallback_cluster_cache.is_empty());
+   }
+
+   #[test]
+   fn overflowing_dirty_strips_keep_append_semantics_on_the_published_page()
+   {
+      let font = Font::from_bytes(include_bytes!("../tests/fixtures/NotoSans-VF.ttf").to_vec());
+      let mut shaper = TextShaper::default();
+      let mut raster = RasterCtx::default();
+      let mut paged = PagedAtlas::new(1024, 1024, 1);
+      let (mut vertices, mut indices, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+      let color = api::Color::rgba(0.0, 0.0, 0.0, 1.0);
+      let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+      let mut bake = |paged: &mut PagedAtlas, px: f32| {
+         let glyphs = shaper.shape(&font, 0, alphabet, px).unwrap().raw_glyphs();
+         bake_paged_glyphs_into::<false>(&font, 0, px, &glyphs, &mut raster, paged, &mut vertices, &mut indices, &mut runs, color, 0.0, 0.0, 2.0);
+      };
+      bake(&mut paged, 15.0);
+      let published_generation = paged.pages[0].generation;
+      let published = paged.pages[0].atlas.data.clone();
+      let published_glyphs = paged.pages[0].atlas.map.values()
+         .filter(|entry| entry.w != 0 && entry.h != 0)
+         .map(|entry| (u32::from(entry.u), u32::from(entry.v), u32::from(entry.w) + 1, u32::from(entry.h) + 1))
+         .collect::<Vec<_>>();
+      paged.clear_page_dirty(paged.pages[0].id);
+
+      let mut px = 16.0;
+      while px < 28.0
+      {
+         bake(&mut paged, px);
+         px += 0.5;
+      }
+      let page = &paged.pages[0];
+      let mut strips = page.atlas.map.values()
+         .filter(|entry| entry.w != 0 && entry.h != 0)
+         .map(|entry| entry.v)
+         .collect::<Vec<_>>();
+      strips.sort_unstable();
+      strips.dedup();
+      assert!(strips.len() > 17, "burst must span more strips than the page tracks: {}", strips.len());
+      assert!(!page.full_republish);
+      assert_eq!(page.generation, published_generation);
+      assert!(page.dirty_rects.len() <= page.dirty_rects.capacity());
+
+      let width = page.atlas.width as usize;
+      let mut texture = published.clone();
+      for rect in &page.dirty_rects
+      {
+         for (u, v, w, h) in &published_glyphs
+         {
+            let disjoint = rect.x >= u + w || u >= &(rect.x + rect.w) || rect.y >= v + h || v >= &(rect.y + rect.h);
+            assert!(disjoint, "dirty rect {rect:?} overwrites published glyph texels at {u},{v} {w}x{h}");
+         }
+         for row in rect.y as usize .. (rect.y + rect.h) as usize
+         {
+            let span = row * width + rect.x as usize .. row * width + (rect.x + rect.w) as usize;
+            texture[span.clone()].copy_from_slice(&page.atlas.data[span]);
+         }
+      }
+      assert!(texture == page.atlas.data, "append uploads must reproduce the page");
    }
 
    #[test]

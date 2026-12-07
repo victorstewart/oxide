@@ -67,6 +67,11 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
          .map_or(true, |value| value != "0");
       cases.push(metal_text_new_labels_case(id, smoke, frame_scoped)?);
    }
+   let id = "gpu.architecture.text.warm_page_glyph_burst";
+   if perf_case_allowed(id)
+   {
+      cases.push(metal_text_warm_page_glyph_burst_case(id, smoke)?);
+   }
    let id = "gpu.architecture.text.paged_atlas_locality";
    if perf_case_allowed(id)
    {
@@ -2658,6 +2663,111 @@ fn metal_text_new_labels_case(id: &str, smoke: bool, frame_scoped: bool) -> Resu
       samples: frame_samples.len(),
       ops_per_sample: 1,
       notes: vec![String::from(note)],
+      metrics,
+   })
+}
+
+/// A frame that adds many new glyphs to an already-published atlas page: more shelf rows
+/// than the page tracks as separate dirty strips.
+fn metal_text_warm_page_glyph_burst_case(id: &str, smoke: bool) -> Result<PerfCaseResult>
+{
+   let mut renderer = Box::new(metal::MetalRenderer::new_default().context("creating glyph-burst Metal renderer")?);
+   renderer.resize(1_200, 800, 1.0).context("resizing glyph-burst Metal renderer")?;
+   let renderer_ptr: *mut metal::MetalRenderer = &mut *renderer;
+   let probe = perf_text_ctx();
+   let alphabet = (0x21_u32..0x7f)
+      .filter_map(char::from_u32)
+      .filter(|ch| probe.fonts.font_supports_cluster(0, &ch.to_string()))
+      .collect::<String>();
+   let burst = (0..24).map(|row| (alphabet.clone(), 13.0 + row as f32 * 0.5)).collect::<Vec<_>>();
+   let (warmups, frames) = if smoke {(1_usize, 3_usize)} else {(3, 16)};
+   let mut frame_samples = Vec::with_capacity(frames);
+   let mut prepare_samples = Vec::with_capacity(frames);
+   let mut gpu_samples = Vec::with_capacity(frames);
+   let mut creates = 0_u64;
+   let mut updates = 0_u64;
+   let mut upload_pixels = 0_u64;
+   let mut invalidated_runs = 0_u64;
+   for frame in 0..warmups + frames
+   {
+      let mut text = perf_text_ctx();
+      text.set_frame_stats_enabled(true);
+      let mut uploader = ArchitectureTextMetalUploader {
+         renderer: renderer_ptr,
+         creates: 0,
+         updates: 0,
+         upload_pixels: 0,
+         upload_bytes: 0,
+      };
+      let mut builder = ui::DrawListBuilder::new();
+      text.begin_frame_at_scale(2.0);
+      encode_matrix_label("Published page", 0, 2.0, 16.0, &mut text, &mut uploader, &mut builder);
+      let _ = text.finish_frame(&mut uploader, &mut builder);
+      let token = renderer.begin_frame(&api::FrameTarget, None);
+      renderer.encode_pass(builder.drawlist());
+      renderer.submit(token).with_context(|| format!("submitting {id} publish frame"))?;
+      uploader.creates = 0;
+      uploader.updates = 0;
+      uploader.upload_pixels = 0;
+
+      builder.clear();
+      let started_at = Instant::now();
+      text.begin_frame_at_scale(2.0);
+      for (index, (label, font_px)) in burst.iter().enumerate()
+      {
+         encode_matrix_label(label, index, 2.0, *font_px, &mut text, &mut uploader, &mut builder);
+      }
+      let stats = text.finish_frame(&mut uploader, &mut builder);
+      let prepare_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+      let token = renderer.begin_frame(&api::FrameTarget, None);
+      renderer.encode_pass(builder.drawlist());
+      renderer.submit(token).with_context(|| format!("submitting {id} burst frame"))?;
+      let metal_stats = last_metal_stats_after_submit(&renderer, token.0);
+      let frame_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+      if frame < warmups
+      {
+         continue;
+      }
+      frame_samples.push(frame_ms);
+      prepare_samples.push(prepare_ms);
+      gpu_samples.push(metal_stats.gpu_ms);
+      creates += uploader.creates;
+      updates += uploader.updates;
+      upload_pixels += uploader.upload_pixels;
+      invalidated_runs += stats.invalidated_runs;
+   }
+   let summary = summarize(&frame_samples);
+   let measured = frames.max(1) as f64;
+   let mut metrics = BTreeMap::new();
+   insert_distribution_metrics(&mut metrics, "frame_ms", &frame_samples);
+   insert_distribution_metrics(&mut metrics, "text_prepare_ms", &prepare_samples);
+   insert_distribution_metrics(&mut metrics, "gpu_ms", &gpu_samples);
+   insert_frame_pacing_metrics(&mut metrics, &frame_samples);
+   metrics.insert(String::from("burst_labels"), burst.len() as f64);
+   metrics.insert(String::from("atlas_create_calls_avg"), creates as f64 / measured);
+   metrics.insert(String::from("atlas_update_calls_avg"), updates as f64 / measured);
+   metrics.insert(String::from("atlas_upload_pixels_avg"), upload_pixels as f64 / measured);
+   metrics.insert(String::from("invalidated_runs_avg"), invalidated_runs as f64 / measured);
+   Ok(PerfCaseResult {
+      id: String::from(id),
+      family: String::from("architecture"),
+      layer: String::from("engine"),
+      scenario: String::from("rendering-architecture"),
+      variant: String::from("oxide"),
+      cache_state: String::from("cold"),
+      refresh_mode: String::from("offscreen"),
+      unit: String::from("ms/frame"),
+      gated: true,
+      threshold_pct: 0.20,
+      median: summary.median,
+      p95: summary.p95,
+      p99: summary.p99,
+      min: summary.min,
+      max: summary.max,
+      mean: summary.mean,
+      samples: frame_samples.len(),
+      ops_per_sample: 1,
+      notes: vec![String::from("Twenty-four new full-alphabet labels at distinct sizes added to an already-published A8 page in one frame, then encoded and submitted.")],
       metrics,
    })
 }
