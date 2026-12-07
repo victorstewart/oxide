@@ -679,9 +679,10 @@ pub fn single_line_text_selection_index_for_x(
         return 0;
     }
     let byte_boundaries = text_boundary::cluster_boundaries(text);
-    let mut x_boundaries = alloc::vec::Vec::with_capacity(cluster_len + 1);
-    for byte in byte_boundaries {
-        x_boundaries.push(text_x + text_width(&text[..byte], style));
+    let mut x_boundaries = alloc::vec::Vec::new();
+    crate::bitmap_text::text_prefix_widths(text, style, &byte_boundaries, &mut x_boundaries);
+    for x_boundary in &mut x_boundaries {
+        *x_boundary += text_x;
     }
     match anchor {
         TextSelectionDragAnchor::Start => {

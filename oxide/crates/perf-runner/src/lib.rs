@@ -476,6 +476,14 @@ const PERF_TEXT_INPUT_SPECS: &[NamedPerfSpec] = &[
         id: "cpu.text_input.cursor_pick.mixed_bidi_affinity",
         name: "Mixed Bidi Cursor Pick Affinity",
     },
+    NamedPerfSpec {
+        id: "cpu.text_input.selection_drag.index_for_x",
+        name: "Selection Drag Index For X",
+    },
+    NamedPerfSpec {
+        id: "cpu.text_input.bitmap_width.warm_hits",
+        name: "Bitmap Text Width Warm Hits",
+    },
 ];
 
 const PERF_IMAGE_PIPELINE_SPECS: &[NamedPerfSpec] = &[
@@ -3772,6 +3780,8 @@ fn push_text_input_cases(
             "cpu.text_input.cursor_pick.mixed_bidi_affinity" => {
                 text_input_cursor_pick_mixed_bidi_affinity_case(smoke)
             }
+            "cpu.text_input.selection_drag.index_for_x" => text_input_selection_drag_case(smoke),
+            "cpu.text_input.bitmap_width.warm_hits" => text_input_bitmap_width_hits_case(smoke),
             other => bail!("unknown text-input perf case `{}`", other),
         };
         cases.push(case);
@@ -7937,6 +7947,74 @@ fn insert_text_cursor_map_metrics(
     case.metrics.insert(format!("{prefix}_boundary_checksum"), stats.boundary_checksum as f64);
     case.metrics.insert(format!("{prefix}_affinity_splits"), stats.affinity_splits as f64);
     case.metrics.insert(format!("{prefix}_width_span"), stats.width_span);
+}
+
+fn text_input_selection_drag_case(smoke: bool) -> PerfCaseResult {
+    let loops = if smoke { 24 } else { 192 };
+    let text = "Selection drag across a long single-line bitmap text field with café and 漢字 clusters 0123456789";
+    let style = ui::bitmap_text::TextStyle {
+        px: 17.0,
+        color: api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+        face: ui::bitmap_text::FontFace::Regular,
+    };
+    let positions = [4.0_f32, 48.0, 133.0, 260.0, 397.0, 512.0, 640.0, 777.0];
+    let mut step = 0usize;
+    let mut case = measure_cpu_case(
+        "cpu.text_input.selection_drag.index_for_x",
+        "text-input",
+        smoke,
+        true,
+        0.16,
+        loops,
+        vec![String::from(
+            "Pointer-to-index hit testing for one drag-selection move over a 100-character single-line field.",
+        )],
+        || {
+            let x = positions[step % positions.len()];
+            step = step.wrapping_add(1);
+            let anchor = if step % 2 == 0 {
+                ui::TextSelectionDragAnchor::Start
+            } else {
+                ui::TextSelectionDragAnchor::End
+            };
+            ui::single_line_text_selection_index_for_x(0.0, black_box(text), style, black_box(x), anchor) as u64
+        },
+    );
+    case.metrics.insert(String::from("text_chars"), text.chars().count() as f64);
+    case
+}
+
+fn text_input_bitmap_width_hits_case(smoke: bool) -> PerfCaseResult {
+    let loops = if smoke { 24 } else { 192 };
+    let labels: Vec<String> = (0..32).map(|index| format!("Field label {index} value")).collect();
+    let style = ui::bitmap_text::TextStyle {
+        px: 15.0,
+        color: api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+        face: ui::bitmap_text::FontFace::Regular,
+    };
+    for label in &labels {
+        let _ = ui::bitmap_text::text_width(label, style);
+    }
+    let mut case = measure_cpu_case(
+        "cpu.text_input.bitmap_width.warm_hits",
+        "text-input",
+        smoke,
+        true,
+        0.16,
+        loops,
+        vec![String::from(
+            "Thirty-two warm smooth bitmap text width cache hits, as repeated field layout performs.",
+        )],
+        || {
+            let mut sum = 0.0_f32;
+            for label in &labels {
+                sum += ui::bitmap_text::text_width(black_box(label), style);
+            }
+            sum.to_bits() as u64
+        },
+    );
+    case.metrics.insert(String::from("labels"), labels.len() as f64);
+    case
 }
 
 fn text_input_cursor_pick_cluster_map_case(smoke: bool) -> PerfCaseResult {

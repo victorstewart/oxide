@@ -41,12 +41,34 @@ struct RasterKey {
     px_tenths: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TextWidthKey {
     face: FontFace,
     px_tenths: u16,
     pixel_snapped: bool,
-    text: String,
+}
+
+/// Smooth widths grouped by style so a hit borrows the text instead of allocating a key.
+#[derive(Default)]
+struct SmoothTextWidthCache {
+    styles: oxide_text::FastHashMap<TextWidthKey, oxide_text::FastHashMap<String, f32>>,
+    len: usize,
+}
+
+impl SmoothTextWidthCache {
+    fn get(&self, key: TextWidthKey, text: &str) -> Option<f32> {
+        self.styles.get(&key)?.get(text).copied()
+    }
+
+    fn insert(&mut self, key: TextWidthKey, text: &str, width: f32) {
+        if self.len >= SMOOTH_TEXT_WIDTH_CACHE_MAX {
+            self.styles.clear();
+            self.len = 0;
+        }
+        if self.styles.entry(key).or_default().insert(text.to_owned(), width).is_none() {
+            self.len += 1;
+        }
+    }
 }
 
 impl RasterKey {
@@ -60,12 +82,12 @@ impl RasterKey {
 }
 
 impl TextWidthKey {
-    fn new(text: &str, style: TextStyle, pixel_snapped: bool) -> Option<Self> {
+    fn new(style: TextStyle, pixel_snapped: bool) -> Option<Self> {
         if !style.px.is_finite() || style.px <= 0.0 {
             return None;
         }
         let px_tenths = (style.px * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
-        Some(Self { face: style.face, px_tenths, pixel_snapped, text: text.to_owned() })
+        Some(Self { face: style.face, px_tenths, pixel_snapped })
     }
 }
 
@@ -109,8 +131,8 @@ impl AtlasFontFaces
 }
 
 static BUNDLED_FONT_FACES: Lazy<BundledFontFaces> = Lazy::new(BundledFontFaces::new);
-static SMOOTH_TEXT_WIDTHS: Lazy<Mutex<HashMap<TextWidthKey, f32>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static SMOOTH_TEXT_WIDTHS: Lazy<Mutex<SmoothTextWidthCache>> =
+    Lazy::new(|| Mutex::new(SmoothTextWidthCache::default()));
 
 fn load_host_fonts() -> (Option<Font>, Option<Font>, Option<Font>) {
     let regular = load_bundled_font(BUNDLED_FONT_REGULAR_BYTES)
@@ -815,10 +837,10 @@ fn smooth_text_width(text: &str, style: TextStyle, pixel_snapped: bool) -> Optio
     if style.px < SMOOTH_MIN_PX {
         return None;
     }
-    let key = TextWidthKey::new(text, style, pixel_snapped)?;
+    let key = TextWidthKey::new(style, pixel_snapped)?;
     if let Ok(cache) = SMOOTH_TEXT_WIDTHS.lock() {
-        if let Some(width) = cache.get(&key) {
-            return Some(*width);
+        if let Some(width) = cache.get(key, text) {
+            return Some(width);
         }
     }
     let font = BUNDLED_FONT_FACES.font_for_face(style.face)?;
@@ -834,15 +856,85 @@ fn smooth_text_width(text: &str, style: TextStyle, pixel_snapped: bool) -> Optio
     }
     let width = width / SMOOTH_OVERSAMPLE;
     if let Ok(mut cache) = SMOOTH_TEXT_WIDTHS.lock() {
-        if cache.len() >= SMOOTH_TEXT_WIDTH_CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(key, width);
+        cache.insert(key, text, width);
     }
     Some(width)
+}
+
+/// `text_width(&text[..boundary], style)` for every ascending char `boundary`, in one pass.
+/// The running sums add the same advances in the same order, so results are bit-identical.
+pub(crate) fn text_prefix_widths(text: &str, style: TextStyle, boundaries: &[usize], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(boundaries.len());
+    let smooth_font = if style.px >= SMOOTH_MIN_PX && TextWidthKey::new(style, false).is_some() {
+        BUNDLED_FONT_FACES.font_for_face(style.face)
+    } else {
+        None
+    };
+    let scaled_px = style.px * SMOOTH_OVERSAMPLE;
+    let glyph = pixel_size(style) * 8.0;
+    let spacing = pixel_size(style) * 1.4;
+    let mut chars = text.char_indices().peekable();
+    let mut advance_sum = 0.0_f32;
+    let mut count = 0_usize;
+    for boundary in boundaries.iter().copied() {
+        while let Some((index, ch)) = chars.peek().copied() {
+            if index >= boundary {
+                break;
+            }
+            chars.next();
+            count += 1;
+            if let Some(font) = smooth_font {
+                if ch != '\n' {
+                    let metrics = font.metrics_indexed(font.lookup_glyph_index(ch), scaled_px);
+                    advance_sum += metrics.advance_width;
+                }
+            }
+        }
+        let width = if count == 0 {
+            0.0
+        } else if smooth_font.is_some() {
+            advance_sum / SMOOTH_OVERSAMPLE
+        } else {
+            let count = count as f32;
+            glyph * count + spacing * (count - 1.0).max(0.0)
+        };
+        out.push(width);
+    }
 }
 
 #[must_use]
 fn pixel_size(style: TextStyle) -> f32 {
     (style.px / 8.0).max(1.0)
+}
+
+#[cfg(test)]
+mod prefix_width_tests
+{
+   use super::*;
+
+   #[test]
+   fn one_pass_prefix_widths_match_per_prefix_text_width_bit_for_bit()
+   {
+      let texts = ["", "a", "Selection drag over a long single line field", "tab\tand\nnewline", "café naïve 漢字 👍🏽 é", "WAVE To  spaces  "];
+      let faces = [FontFace::Regular, FontFace::Bold, FontFace::Italic];
+      let mut widths = Vec::new();
+      for text in texts
+      {
+         let boundaries = crate::text_boundary::cluster_boundaries(text);
+         for face in faces
+         {
+            for px in [2.5_f32, 4.0, 13.0, 17.5, 44.0]
+            {
+               let style = TextStyle { px, color: Color::rgba(0.0, 0.0, 0.0, 1.0), face };
+               text_prefix_widths(text, style, &boundaries, &mut widths);
+               assert_eq!(widths.len(), boundaries.len());
+               for (boundary, width) in boundaries.iter().zip(&widths)
+               {
+                  assert_eq!(width.to_bits(), text_width(&text[.. *boundary], style).to_bits(), "{text:?} {face:?} {px} {boundary}");
+               }
+            }
+         }
+      }
+   }
 }
