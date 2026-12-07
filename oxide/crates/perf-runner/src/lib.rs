@@ -481,6 +481,10 @@ const PERF_TEXT_INPUT_SPECS: &[NamedPerfSpec] = &[
 const PERF_IMAGE_PIPELINE_SPECS: &[NamedPerfSpec] = &[
     NamedPerfSpec { id: "cpu.image_pipeline.png.decode", name: "PNG Decode" },
     NamedPerfSpec { id: "gpu.image_pipeline.png.upload", name: "PNG Upload" },
+    NamedPerfSpec {
+        id: "gpu.image_pipeline.png.upload_translucent",
+        name: "PNG Upload Translucent",
+    },
     NamedPerfSpec { id: "gpu.image_pipeline.png.first_visible", name: "PNG First Visible" },
     NamedPerfSpec {
         id: "gpu.image_pipeline.rgba.nearest_first_visible",
@@ -3787,7 +3791,10 @@ fn push_image_pipeline_cases(
         covered.insert(spec.name.to_string());
         let case = match spec.id {
             "cpu.image_pipeline.png.decode" => image_pipeline_png_decode_case(smoke)?,
-            "gpu.image_pipeline.png.upload" => image_pipeline_png_upload_case(smoke)?,
+            "gpu.image_pipeline.png.upload" => image_pipeline_png_upload_case(smoke, spec.id, false)?,
+            "gpu.image_pipeline.png.upload_translucent" => {
+                image_pipeline_png_upload_case(smoke, spec.id, true)?
+            }
             "gpu.image_pipeline.png.first_visible" => image_pipeline_first_visible_case(
                 smoke,
                 spec.id,
@@ -8224,11 +8231,17 @@ fn image_pipeline_png_decode_case(smoke: bool) -> Result<PerfCaseResult> {
     Ok(case)
 }
 
-fn image_pipeline_png_upload_case(smoke: bool) -> Result<PerfCaseResult> {
+fn image_pipeline_png_upload_case(smoke: bool, id: &str, translucent: bool) -> Result<PerfCaseResult> {
     let png_bytes =
         checker_png_bytes(128, 128).with_context(|| "encoding generated checker PNG payload")?;
-    let (w, h, rgba) =
+    let (w, h, mut rgba) =
         decode_png_rgba(&png_bytes).with_context(|| "decoding generated checker PNG payload")?;
+    if translucent {
+        // Every texel carries partial alpha, exercising straight-to-premultiplied conversion.
+        for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            pixel[3] = 1 + (index % 254) as u8;
+        }
+    }
     let mut renderer =
         Box::new(metal::MetalRenderer::new_default().context("creating Metal renderer")?);
     renderer.resize(512, 512, 2.0).context("resizing Metal renderer")?;
@@ -8264,13 +8277,13 @@ fn image_pipeline_png_upload_case(smoke: bool) -> Result<PerfCaseResult> {
 
     let summary = summarize(&samples);
     let (layer, scenario, variant, cache_state, refresh_mode) =
-        perf_case_contract_metadata("gpu.image_pipeline.png.upload", "image-pipeline");
+        perf_case_contract_metadata(id, "image-pipeline");
     let mut metrics = BTreeMap::new();
     metrics.insert(String::from("encoded_bytes"), png_bytes.len() as f64);
     metrics.insert(String::from("texture_bytes"), rgba.len() as f64);
 
     Ok(PerfCaseResult {
-        id: String::from("gpu.image_pipeline.png.upload"),
+        id: String::from(id),
         family: String::from("image-pipeline"),
         layer: String::from(layer),
         scenario: String::from(scenario),

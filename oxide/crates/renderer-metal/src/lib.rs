@@ -1027,10 +1027,35 @@ fn linear_to_srgb8(value: f32) -> u8
    (encoded * 255.0).round() as u8
 }
 
+/// Exact `[alpha][channel]` table for `linear_to_srgb8(srgb8_to_linear(channel) * alpha / 255)`,
+/// built once from the scalar conversion so table lookups stay bit-identical to it.
+fn premultiply_srgb8_table() -> &'static [[u8; 256]; 256]
+{
+   static TABLE: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
+   TABLE.get_or_init(|| {
+      let mut linear = [0.0_f32; 256];
+      for (channel, value) in linear.iter_mut().enumerate()
+      {
+         *value = srgb8_to_linear(channel as u8);
+      }
+      let mut table = Box::new([[0_u8; 256]; 256]);
+      for (alpha, row) in table.iter_mut().enumerate()
+      {
+         let alpha = alpha as f32 / 255.0;
+         for (channel, value) in row.iter_mut().enumerate()
+         {
+            *value = linear_to_srgb8(linear[channel] * alpha);
+         }
+      }
+      table
+   })
+}
+
 /// Converts straight-alpha sRGBA8 source pixels into premultiplied linear-light
 /// color encoded for an sRGB texture. This makes hardware linear filtering alpha-safe.
 fn premultiplied_srgba8(data: &[u8], w: u32, h: u32, bytes_per_row: usize) -> Vec<u8>
 {
+   let mut table = None;
    let mut output = vec![0; bytes_per_row.saturating_mul(h as usize)];
    for row in 0 .. h as usize
    {
@@ -1046,10 +1071,10 @@ fn premultiplied_srgba8(data: &[u8], w: u32, h: u32, bytes_per_row: usize) -> Ve
             255 => output[index .. index + 3].copy_from_slice(&data[index .. index + 3]),
             alpha =>
             {
-               let alpha = alpha as f32 / 255.0;
-               output[index] = linear_to_srgb8(srgb8_to_linear(data[index]) * alpha);
-               output[index + 1] = linear_to_srgb8(srgb8_to_linear(data[index + 1]) * alpha);
-               output[index + 2] = linear_to_srgb8(srgb8_to_linear(data[index + 2]) * alpha);
+               let row = &table.get_or_insert_with(premultiply_srgb8_table)[alpha as usize];
+               output[index] = row[data[index] as usize];
+               output[index + 1] = row[data[index + 1] as usize];
+               output[index + 2] = row[data[index + 2] as usize];
             }
          }
       }
