@@ -502,7 +502,9 @@ struct IdMaskVertexCacheKey {
 
 struct IdMaskVertexCache {
     key: IdMaskVertexCacheKey,
+    // Staged only until the next upload; the GPU buffer owns the vertices.
     bytes: Vec<u8>,
+    vertex_count: u32,
     buffer: Option<wgpu::Buffer>,
     buffer_capacity: u64,
     uploaded: bool,
@@ -8960,6 +8962,7 @@ impl WebGpuRenderer {
             let cache = &mut self.id_mask_vertex_caches[index];
             cache.key = key;
             write_id_mask_raster_vertex_bytes(vertices, &mut cache.bytes);
+            cache.vertex_count = vertices.len() as u32;
             cache.uploaded = false;
             self.stats.chunks_rebuilt = self.stats.chunks_rebuilt.saturating_add(1);
             return index;
@@ -8969,6 +8972,7 @@ impl WebGpuRenderer {
         self.id_mask_vertex_caches.push(IdMaskVertexCache {
             key,
             bytes,
+            vertex_count: vertices.len() as u32,
             buffer: None,
             buffer_capacity: 0,
             uploaded: false,
@@ -10414,7 +10418,7 @@ impl WebGpuRenderer {
                         continue;
                     };
                     let Some(vertex_buffer) = cache.buffer.as_ref() else { continue };
-                    let vertex_count = (cache.bytes.len() / ID_MASK_VERTEX_STRIDE as usize) as u32;
+                    let vertex_count = cache.vertex_count;
                     pass.set_vertex_buffer(0, vertex_buffer.slice(..));
                     pass.draw(0..vertex_count, 0..1);
                 }
@@ -13895,6 +13899,9 @@ fn ensure_id_mask_vertex_cache_uploaded(
     stats: &mut WebRendererStats,
     cache: &mut IdMaskVertexCache,
 ) -> Option<u64> {
+    if cache.uploaded {
+        return Some(0);
+    }
     let needed = cache.bytes.len().max(1) as u64;
     if cache.buffer.is_none() || cache.buffer_capacity < needed {
         let capacity = needed.next_power_of_two();
@@ -13905,17 +13912,15 @@ fn ensure_id_mask_vertex_cache_uploaded(
             mapped_at_creation: false,
         }));
         cache.buffer_capacity = capacity;
-        cache.uploaded = false;
         stats.buffer_grows = stats.buffer_grows.saturating_add(1);
         stats.id_mask_buffer_grows = stats.id_mask_buffer_grows.saturating_add(1);
-    }
-    if cache.uploaded {
-        return Some(0);
     }
     let buffer = cache.buffer.as_ref()?;
     queue.write_buffer(buffer, 0, &cache.bytes);
     cache.uploaded = true;
-    Some(cache.bytes.len() as u64)
+    let uploaded = cache.bytes.len() as u64;
+    cache.bytes = Vec::new();
+    Some(uploaded)
 }
 
 fn write_id_mask_raster_uniform_bytes(
