@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 use oxide_renderer_api as api;
@@ -378,7 +379,7 @@ pub struct Atlas {
     next_x: u32,
     row_y: u32,
     row_h: u32,
-    map: HashMap<GlyphKey, GlyphAtlasEntry>,
+    map: FastHashMap<GlyphKey, GlyphAtlasEntry>,
     clock: u64,
     dirty: Option<AtlasDirtyRect>,
     evictions: u64,
@@ -395,7 +396,7 @@ impl Atlas {
             next_x: 1,
             row_y: 1,
             row_h: 0,
-            map: HashMap::new(),
+            map: FastHashMap::default(),
             clock: 0,
             dirty: None,
             evictions: 0,
@@ -923,12 +924,77 @@ struct FallbackCacheContext
    fallback_ids: Vec<usize>,
 }
 
+/// Multiply-rotate hasher for the text system's small in-process cache keys (glyph keys,
+/// scalars, font ids and label strings). It is not resistant to adversarial collisions;
+/// every map that uses it is a bounded or rebuildable cache.
+#[derive(Clone, Copy, Default)]
+pub struct FastHasher
+{
+   hash: u64,
+}
+
+const FAST_HASH_SEED: u64 = 0xf135_7aea_2e62_a9c5;
+
+impl FastHasher
+{
+   #[inline(always)]
+   fn add(&mut self, word: u64)
+   {
+      self.hash = (self.hash.wrapping_add(word)).wrapping_mul(FAST_HASH_SEED);
+   }
+}
+
+impl Hasher for FastHasher
+{
+   #[inline]
+   fn write(&mut self, bytes: &[u8])
+   {
+      let mut chunks = bytes.chunks_exact(8);
+      for chunk in &mut chunks
+      {
+         self.add(u64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")));
+      }
+      let tail = chunks.remainder();
+      if !tail.is_empty()
+      {
+         let mut word = [0_u8; 8];
+         word[.. tail.len()].copy_from_slice(tail);
+         self.add(u64::from_le_bytes(word) ^ ((tail.len() as u64) << 59));
+      }
+   }
+
+   #[inline(always)]
+   fn write_u8(&mut self, value: u8) {self.add(u64::from(value));}
+
+   #[inline(always)]
+   fn write_u16(&mut self, value: u16) {self.add(u64::from(value));}
+
+   #[inline(always)]
+   fn write_u32(&mut self, value: u32) {self.add(u64::from(value));}
+
+   #[inline(always)]
+   fn write_u64(&mut self, value: u64) {self.add(value);}
+
+   #[inline(always)]
+   fn write_usize(&mut self, value: usize) {self.add(value as u64);}
+
+   #[inline(always)]
+   fn finish(&self) -> u64
+   {
+      // Hash tables take bucket bits from the low end; fold the well-mixed high bits down.
+      self.hash.rotate_left(26)
+   }
+}
+
+pub type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 pub struct TextShaper
 {
    unicode_buffer: Option<UnicodeBuffer>,
-   coverage_cache: HashMap<(usize, char), bool>,
-   fallback_scalar_cache: HashMap<char, usize>,
-   fallback_cluster_cache: HashMap<Box<str>, usize>,
+   coverage_cache: FastHashMap<(usize, char), bool>,
+   fallback_scalar_cache: FastHashMap<char, usize>,
+   fallback_cluster_cache: FastHashMap<Box<str>, usize>,
    fallback_context: Option<FallbackCacheContext>,
 }
 
@@ -936,9 +1002,9 @@ impl Default for TextShaper {
     fn default() -> Self {
         Self {
             unicode_buffer: Some(UnicodeBuffer::new()),
-            coverage_cache: HashMap::new(),
-            fallback_scalar_cache: HashMap::new(),
-            fallback_cluster_cache: HashMap::new(),
+            coverage_cache: FastHashMap::default(),
+            fallback_scalar_cache: FastHashMap::default(),
+            fallback_cluster_cache: FastHashMap::default(),
             fallback_context: None,
         }
     }

@@ -15,7 +15,6 @@ use oxide_platform_api::{
 use oxide_renderer_api as gfx;
 use oxide_text as text;
 use oxide_timing as timing;
-use std::collections::HashMap;
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
@@ -303,10 +302,10 @@ pub struct TextCtx {
     frame_device_scale_bits: Option<u32>,
     glyph_geometry_revision: u64,
     label_layouts:
-        HashMap<LabelLayoutStyleKey, HashMap<alloc::string::String, CachedLabelLayoutEntry>>,
+        text::FastHashMap<LabelLayoutStyleKey, text::FastHashMap<alloc::string::String, CachedLabelLayoutEntry>>,
     label_layout_len: usize,
     text_prefixes:
-        HashMap<LabelLayoutStyleKey, HashMap<alloc::string::String, CachedTextPrefixEntry>>,
+        text::FastHashMap<LabelLayoutStyleKey, text::FastHashMap<alloc::string::String, CachedTextPrefixEntry>>,
     text_prefix_len: usize,
     label_layout_clock: u64,
     fallback_fonts: Vec<usize>,
@@ -328,9 +327,9 @@ impl Default for TextCtx {
             device_scale_bits: None,
             frame_device_scale_bits: None,
             glyph_geometry_revision: 0,
-            label_layouts: HashMap::new(),
+            label_layouts: text::FastHashMap::default(),
             label_layout_len: 0,
-            text_prefixes: HashMap::new(),
+            text_prefixes: text::FastHashMap::default(),
             text_prefix_len: 0,
             label_layout_clock: 0,
             fallback_fonts: Vec::new(),
@@ -778,7 +777,7 @@ impl TextCtx {
         if self.label_layout_len >= LABEL_LAYOUT_CACHE_CAP {
             self.evict_cold_label_layouts();
         }
-        let entries = self.label_layouts.entry(key).or_insert_with(HashMap::new);
+        let entries = self.label_layouts.entry(key).or_insert_with(text::FastHashMap::default);
         let prior = entries.insert(
             alloc::string::String::from(text_value),
             CachedLabelLayoutEntry { layout: layout.clone(), last_used: self.label_layout_clock },
@@ -807,7 +806,7 @@ impl TextCtx {
         if self.text_prefix_len >= TEXT_PREFIX_CACHE_CAP {
             self.evict_cold_prefix_metrics();
         }
-        let entries = self.text_prefixes.entry(key).or_insert_with(HashMap::new);
+        let entries = self.text_prefixes.entry(key).or_insert_with(text::FastHashMap::default);
         let prior = entries.insert(
             alloc::string::String::from(text_value),
             CachedTextPrefixEntry { metrics: metrics.clone(), last_used: self.label_layout_clock },
@@ -884,7 +883,7 @@ impl TextCtx {
         if self.label_layout_len >= LABEL_LAYOUT_CACHE_CAP {
             self.evict_cold_label_layouts();
         }
-        let entries = self.label_layouts.entry(key).or_insert_with(HashMap::new);
+        let entries = self.label_layouts.entry(key).or_insert_with(text::FastHashMap::default);
         let width = shape.width();
         let layout = Arc::new(CachedLabelLayout {
             lines: alloc::vec![CachedLabelLine {
