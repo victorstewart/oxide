@@ -9596,6 +9596,7 @@ fn encode_draws_range(
 
     let hoist_base = r.rrect_hoist_indices.len();
     let mut hoist_cursor = hoist_base;
+    let mut binds = FlatEncoderBinds::default();
 
     let mut i: usize = item_start;
     while i < item_end {
@@ -9607,6 +9608,16 @@ fn encode_draws_range(
             hoist_cursor += 1;
             i += 1;
             continue;
+        }
+        if !matches!(
+            list.items[i],
+            api::DrawCmd::RRect { .. }
+                | api::DrawCmd::GlyphRun { .. }
+                | api::DrawCmd::ClipPush { .. }
+                | api::DrawCmd::ClipPop
+        ) {
+            // Other items bind their own state; nothing earlier stays trusted past them.
+            binds = FlatEncoderBinds::default();
         }
         if debug_stride > 0 && (i == 0 || (i % debug_stride) == 0) {
             ios_log(&format!(
@@ -9923,7 +9934,7 @@ fn encode_draws_range(
             }
             api::DrawCmd::RRect { .. } => {
                 let pipeline = if r.encoding_layer { &r.pso_layer_rrect } else { &r.pso_rrect };
-                enc.set_render_pipeline_state(pipeline);
+                binds.pipeline(enc, pipeline);
                 let mut j = i;
                 while j < item_end && matches!(list.items[j], api::DrawCmd::RRect { .. }) {
                     j += 1;
@@ -9953,11 +9964,7 @@ fn encode_draws_range(
                     }
                 }
                 enc.set_vertex_buffer(0, Some(r.ub.buffer(slot)), instance_offset as u64);
-                enc.set_vertex_bytes(
-                    1,
-                    core::mem::size_of_val(&vp_dp) as u64,
-                    vp_dp.as_ptr() as *const _,
-                );
+                binds.viewport(enc, &vp_dp);
                 enc.set_fragment_buffer(1, Some(r.ub.buffer(slot)), instance_offset as u64);
                 enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 6, count as u64);
                 r.acc_analytic_instance_buffer_binds =
@@ -10474,22 +10481,18 @@ fn encode_draws_range(
                             } else {
                                 &r.pso_text_sdf
                             };
-                            enc.set_render_pipeline_state(pipeline);
+                            binds.pipeline(enc, pipeline);
                         } else {
                             let pipeline =
                                 if r.encoding_layer { &r.pso_layer_text } else { &r.pso_text };
-                            enc.set_render_pipeline_state(pipeline);
+                            binds.pipeline(enc, pipeline);
                         }
                         if let Some(sam) = &r.sampler {
-                            enc.set_fragment_sampler_state(0, Some(sam));
+                            binds.fragment_sampler(enc, sam);
                         }
-                        enc.set_fragment_texture(0, Some(atlas));
+                        binds.fragment_texture(enc, atlas);
                         enc.set_vertex_buffer(0, Some(r.ub.buffer(slot)), instance_offset as u64);
-                        enc.set_vertex_bytes(
-                            1,
-                            core::mem::size_of_val(&vp_dp) as u64,
-                            vp_dp.as_ptr() as *const _,
-                        );
+                        binds.viewport(enc, &vp_dp);
                         enc.draw_primitives_instanced(
                             MTLPrimitiveType::TriangleStrip,
                             0,
@@ -10677,6 +10680,60 @@ fn encode_draws_range(
     }
     r.rrect_hoist_indices.truncate(hoist_base);
     r.clip_stack_pool.push(stack);
+}
+
+/// Encoder state the previous rounded-rect or glyph batch bound in the flat encoder, so the next
+/// such batch skips rebinding identical objects. Zero means unknown. Only those two batch kinds
+/// and clip changes keep it; every other item clears it before binding anything, because they set
+/// state outside this record.
+#[derive(Default)]
+struct FlatEncoderBinds {
+    pipeline: usize,
+    fragment_sampler: usize,
+    fragment_texture: usize,
+    viewport: bool,
+}
+
+impl FlatEncoderBinds {
+    #[inline]
+    fn pipeline(&mut self, enc: &RenderCommandEncoderRef, pipeline: &RenderPipelineStateRef) {
+        let key = pipeline.as_ptr() as usize;
+        if self.pipeline != key {
+            enc.set_render_pipeline_state(pipeline);
+            self.pipeline = key;
+        }
+    }
+
+    #[inline]
+    fn fragment_sampler(&mut self, enc: &RenderCommandEncoderRef, sampler: &SamplerStateRef) {
+        let key = sampler.as_ptr() as usize;
+        if self.fragment_sampler != key {
+            enc.set_fragment_sampler_state(0, Some(sampler));
+            self.fragment_sampler = key;
+        }
+    }
+
+    #[inline]
+    fn fragment_texture(&mut self, enc: &RenderCommandEncoderRef, texture: &TextureRef) {
+        let key = texture.as_ptr() as usize;
+        if self.fragment_texture != key {
+            enc.set_fragment_texture(0, Some(texture));
+            self.fragment_texture = key;
+        }
+    }
+
+    /// Vertex slot 1 holds the same viewport bytes for every item in one encode range.
+    #[inline]
+    fn viewport(&mut self, enc: &RenderCommandEncoderRef, viewport: &[f32; 2]) {
+        if !self.viewport {
+            enc.set_vertex_bytes(
+                1,
+                core::mem::size_of_val(viewport) as u64,
+                viewport.as_ptr() as *const _,
+            );
+            self.viewport = true;
+        }
+    }
 }
 
 /// Most draw items one rounded-rect batch scans ahead for hoistable rounded rects.

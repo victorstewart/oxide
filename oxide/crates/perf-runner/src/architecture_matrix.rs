@@ -75,7 +75,12 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
    let id = "gpu.architecture.batching.card_rows_200";
    if perf_case_allowed(id)
    {
-      cases.push(metal_card_rows_batching_case(id, smoke)?);
+      cases.push(metal_card_rows_batching_case(id, smoke, false)?);
+   }
+   let id = "gpu.architecture.batching.clipped_card_rows_200";
+   if perf_case_allowed(id)
+   {
+      cases.push(metal_card_rows_batching_case(id, smoke, true)?);
    }
    let id = "gpu.architecture.text.paged_atlas_locality";
    if perf_case_allowed(id)
@@ -2777,7 +2782,7 @@ fn metal_text_warm_page_glyph_burst_case(id: &str, smoke: bool) -> Result<PerfCa
    })
 }
 
-fn metal_card_rows_batching_case(id: &str, smoke: bool) -> Result<PerfCaseResult>
+fn metal_card_rows_batching_case(id: &str, smoke: bool, clipped_labels: bool) -> Result<PerfCaseResult>
 {
    const COLUMNS: usize = 4;
    const ROWS: usize = 50;
@@ -2806,6 +2811,10 @@ fn metal_card_rows_batching_case(id: &str, smoke: bool) -> Result<PerfCaseResult
          [4.0; 4],
          api::Color::rgba(0.94, 0.95, 0.97, 1.0),
       );
+      if clipped_labels
+      {
+         builder.clip_push(api::RectI::new(x as i32 + 8, y as i32 + 2, 120, CELL_H as i32 - 4));
+      }
       ui::elements::encode_label_text(
          &format!("Card {index}"),
          api::Color::rgba(0.1, 0.1, 0.12, 1.0),
@@ -2819,6 +2828,10 @@ fn metal_card_rows_batching_case(id: &str, smoke: bool) -> Result<PerfCaseResult
          &mut uploader,
          &mut builder,
       );
+      if clipped_labels
+      {
+         builder.clip_pop();
+      }
       builder.rrect(
          api::RectF::new(x + CELL_W - 40.0, y + 4.0, 30.0, CELL_H - 8.0),
          [4.0; 4],
@@ -2876,7 +2889,14 @@ fn metal_card_rows_batching_case(id: &str, smoke: bool) -> Result<PerfCaseResult
       mean: summary.mean,
       samples: frame_samples.len(),
       ops_per_sample: 1,
-      notes: vec![String::from("Two hundred cards, each a background rounded rect, a text label and a badge rounded rect, encoded and submitted from one warm draw list.")],
+      notes: vec![String::from(if clipped_labels
+      {
+         "Two hundred cards, each a background rounded rect, a label in its own clip and a badge rounded rect, encoded and submitted from one warm draw list."
+      }
+      else
+      {
+         "Two hundred cards, each a background rounded rect, a text label and a badge rounded rect, encoded and submitted from one warm draw list."
+      })],
       metrics,
    })
 }
