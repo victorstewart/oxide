@@ -49,6 +49,9 @@ pub(super) fn push_architecture_matrix_cases(cases: &mut Vec<PerfCaseResult>, sm
    push_if_allowed(cases, "cpu.architecture.text.new_labels_200", || text_new_labels_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.script_fallback_matrix", || text_script_matrix_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.scale_sdf_matrix", || text_scale_sdf_matrix_case(smoke));
+   push_if_allowed(cases, "cpu.architecture.text.wrapped_paragraph_fallback", || {
+      text_wrapped_paragraph_fallback_case(smoke)
+   });
    push_if_allowed(cases, "cpu.architecture.text.atlas_eviction", || text_atlas_eviction_case(smoke));
    push_if_allowed(cases, "cpu.architecture.text.paged_atlas_locality.single_scale", || {
       text_paged_atlas_locality_case(smoke)
@@ -3043,6 +3046,73 @@ fn text_scale_sdf_matrix_case(smoke: bool) -> PerfCaseResult
    case.metrics.insert(String::from("scale_variants"), 2.0);
    case.metrics.insert(String::from("sdf_size_variants"), 2.0);
    case.metrics.insert(String::from("max_font_px"), 96.0);
+   case
+}
+
+const WRAPPED_FALLBACK_PARAGRAPH: &str = "Oxide lays out this forty word paragraph with a fallback font so 漢字 and \
+   日本語 clusters share lines with Latin words while the wrapper measures every candidate line \
+   against the box width and keeps breaks stable as the layout cache misses on each pass through \
+   the measured loop today";
+
+fn text_wrapped_paragraph_fallback_case(smoke: bool) -> PerfCaseResult
+{
+   let mut text = perf_text_ctx();
+   let mut uploader = CpuUploader::default();
+   let mut builder = ui::DrawListBuilder::new();
+   text.set_frame_stats_enabled(true);
+   let widths = [180.0_f32, 240.0, 320.0];
+   let mut case = measured_architecture_case(
+      "cpu.architecture.text.wrapped_paragraph_fallback",
+      smoke,
+      "Cache-miss word wrap of a mixed Latin/CJK paragraph with a fallback font at three box widths.",
+      move || {
+         let mut checksum = 0_u64;
+         for width in widths
+         {
+            // Changing fallback fonts clears the label layout cache, forcing a full layout.
+            text.set_fallback_fonts(&[]);
+            text.set_fallback_fonts(&[1]);
+            builder.clear();
+            ui::elements::encode_label_text(
+               WRAPPED_FALLBACK_PARAGRAPH,
+               api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+               ui::elements::Align::Left,
+               true,
+               0,
+               15.0,
+               api::RectF::new(0.0, 0.0, width, 600.0),
+               3.0,
+               &mut text,
+               &mut uploader,
+               &mut builder,
+            );
+            checksum = checksum.wrapping_add(builder.drawlist().vertices.len() as u64);
+         }
+         checksum
+      },
+   );
+   let mut text = perf_text_ctx();
+   let mut uploader = CpuUploader::default();
+   let mut builder = ui::DrawListBuilder::new();
+   text.set_fallback_fonts(&[1]);
+   text.set_frame_stats_enabled(true);
+   text.begin_frame_at_scale(3.0);
+   ui::elements::encode_label_text_profiled(
+      WRAPPED_FALLBACK_PARAGRAPH,
+      api::Color::rgba(0.1, 0.1, 0.12, 1.0),
+      ui::elements::Align::Left,
+      true,
+      0,
+      15.0,
+      api::RectF::new(0.0, 0.0, 240.0, 600.0),
+      3.0,
+      &mut text,
+      &mut uploader,
+      &mut builder,
+   );
+   let stats = text.finish_frame(&mut uploader, &mut builder);
+   case.metrics.insert(String::from("shaping_calls_240"), stats.shaping_calls as f64);
+   case.metrics.insert(String::from("box_widths"), widths.len() as f64);
    case
 }
 

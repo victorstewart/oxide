@@ -1037,6 +1037,19 @@ impl FallbackShape {
         self.width
     }
 
+    /// Logical-prefix widths at byte `boundaries` of the shaped text, summed across fallback runs.
+    pub fn prefix_widths_for_boundaries(&self, boundaries: &[usize]) -> Vec<f32> {
+        prefix_widths_from_clusters(
+            boundaries,
+            self.runs.iter().flat_map(|run| {
+                run.shape
+                    .glyphs
+                    .iter()
+                    .map(move |glyph| (run.byte_range.start + glyph.cluster as usize, glyph.x_advance))
+            }),
+        )
+    }
+
     pub fn bake_into_with(
         &self,
         fonts: &FontDb,

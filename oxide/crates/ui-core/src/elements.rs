@@ -311,6 +311,8 @@ pub struct TextCtx {
     fallback_fonts: Vec<usize>,
     frame_active: bool,
     frame: Box<TextFrameState>,
+    #[cfg(test)]
+    test_force_reshaping_word_wrap: bool,
 }
 
 impl Default for TextCtx {
@@ -340,6 +342,8 @@ impl Default for TextCtx {
                 retired_pages: Vec::with_capacity(text::DEFAULT_GLYPH_ATLAS_PAGE_COUNT),
                 profiler: None,
             }),
+            #[cfg(test)]
+            test_force_reshaping_word_wrap: false,
         }
     }
 }
@@ -1030,8 +1034,8 @@ impl TextCtx {
                 )?],
             });
         }
-        if wrap_mode == LabelWrapMode::Word && self.fallback_fonts.is_empty() && text_value.is_ascii() {
-            if let Some(layout) = self.build_primary_ascii_wrapped_label_layout(
+        if wrap_mode == LabelWrapMode::Word && !self.force_reshaping_word_wrap() {
+            if let Some(layout) = self.build_prefix_width_wrapped_label_layout(
                 text_value,
                 font_id,
                 font_px,
@@ -1125,7 +1129,23 @@ impl TextCtx {
       Some((alloc::string::String::from(&text_value[start..]), prior?))
    }
 
-    fn build_primary_ascii_wrapped_label_layout(
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn force_reshaping_word_wrap(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn force_reshaping_word_wrap(&self) -> bool {
+        self.test_force_reshaping_word_wrap
+    }
+
+    /// Word wrap from one whole-text shape: break decisions use logical prefix widths at
+    /// space boundaries, and only the final lines are shaped again. Primary-font ASCII text keeps
+    /// its established one-sided near-threshold confirmation. Fallback and non-ASCII text confirm
+    /// every candidate within `WRAP_WIDTH_CONFIRM_EPS` of the width on either side by shaping it,
+    /// matching the per-word reshaping path's decisions there.
+    fn build_prefix_width_wrapped_label_layout(
         &mut self,
         text_value: &str,
         font_id: usize,
@@ -1136,10 +1156,8 @@ impl TextCtx {
         if text_value.is_empty() {
             return Some(CachedLabelLayout { lines: Vec::new() });
         }
-        let font = self.fonts.font(font_id)?;
-        let whole_shape =
-            self.shaper.shape(font, font_id, text_value, font_px).ok()?.to_owned_shape();
-        self.record_shape_calls(count_shapes, 1);
+        let ascii_primary = self.fallback_fonts.is_empty() && text_value.is_ascii();
+        let whole_line = self.build_label_line(text_value, font_id, font_px, count_shapes)?;
         let words = ascii_wrap_word_ranges(text_value);
         if words.is_empty() {
             return Some(CachedLabelLayout { lines: Vec::new() });
@@ -1155,7 +1173,10 @@ impl TextCtx {
                 boundaries.push(end);
             }
         }
-        let widths = whole_shape.prefix_widths_for_boundaries(&boundaries);
+        let widths = match &whole_line.shape {
+            CachedLabelShape::Single(run) => run.shape.prefix_widths_for_boundaries(&boundaries),
+            CachedLabelShape::Fallback(fallback) => fallback.prefix_widths_for_boundaries(&boundaries),
+        };
         let width_at = |byte: usize| -> f32 {
             match boundaries.binary_search(&byte) {
                 Ok(index) => widths.get(index).copied().unwrap_or(0.0),
@@ -1170,10 +1191,14 @@ impl TextCtx {
             let start = line_start.unwrap_or(0);
             let candidate_width = (width_at(word_end) - width_at(start)).max(0.0);
             let mut should_wrap = line_end > start && candidate_width > max_w;
-            if !should_wrap
+            let near_threshold = if ascii_primary {
+                !should_wrap && candidate_width + WRAP_WIDTH_CONFIRM_EPS >= max_w
+            } else {
+                (candidate_width - max_w).abs() <= WRAP_WIDTH_CONFIRM_EPS
+            };
+            if near_threshold
                 && line_end > start
                 && max_w.is_finite()
-                && candidate_width + WRAP_WIDTH_CONFIRM_EPS >= max_w
             {
                 if let Some(line) =
                     self.build_label_line(
@@ -1208,7 +1233,7 @@ impl TextCtx {
         if let Some(start) = line_start {
             if start < line_end {
                 if lines.is_empty() && start == 0 && line_end == text_value.len() {
-                    lines.push(cached_label_line_from_owned_shape(font_id, whole_shape));
+                    lines.push(whole_line);
                 } else if let Some(line) =
                     self.build_label_line(
                         &text_value[start..line_end],
@@ -2022,6 +2047,61 @@ mod label_paragraph_cache_tests
          let again = text.cached_label_layout::<false>(value, id, 14.0, false, f32::INFINITY).unwrap();
          assert!(std::sync::Arc::ptr_eq(&layout, &again));
          assert_eq!(again.lines.len(), 5);
+      }
+   }
+
+   fn wrapped_line_signature(text: &mut TextCtx, value: &str, primary: usize, max_w: f32) -> Vec<(u32, usize)>
+   {
+      text.label_layouts.clear();
+      text.label_layout_len = 0;
+      let layout = text.cached_label_layout::<false>(value, primary, 15.0, true, max_w).unwrap();
+      layout.lines.iter().map(|line| {
+         let runs = match &line.shape
+         {
+            CachedLabelShape::Single(_) => 1,
+            CachedLabelShape::Fallback(fallback) => fallback.runs.len(),
+         };
+         (line.width.to_bits(), runs)
+      }).collect()
+   }
+
+   #[test]
+   fn prefix_width_word_wrap_matches_per_word_reshaping()
+   {
+      let texts = [
+         "Oxide renders every label with one whole-text shape and confirms close breaks",
+         "Fallback 漢字 words mix with Latin text and 日本語 phrases across several lines",
+         "Café naïve façade résumé coöperate déjà vu — accented words wrap like ASCII",
+         "  leading  and   repeated spaces   stay   attached to   the following word  ",
+         "AVAVAV WAVE To Ty Yo kerning pairs sit at word edges VA AV",
+         "مرحبا بالعالم and שלום עולם beside Latin words",
+      ];
+      for with_fallback in [false, true]
+      {
+         let mut fast = TextCtx::default();
+         let mut slow = TextCtx::default();
+         slow.test_force_reshaping_word_wrap = true;
+         let mut primary = 0;
+         for text in [&mut fast, &mut slow]
+         {
+            primary = text.fonts.add_font(oxide_text::Font::from_bytes(include_bytes!("../assets/Asap-Regular.ttf").to_vec()));
+            let cjk = text.fonts.add_font(oxide_text::Font::from_bytes(include_bytes!("../../text/tests/fixtures/test_text_cjk.ttf").to_vec()));
+            if with_fallback {text.set_fallback_fonts(&[cjk]);}
+         }
+         for value in texts
+         {
+            if !with_fallback && value.is_ascii() {continue;}
+            let mut max_w = 18.0_f32;
+            while max_w < 700.0
+            {
+               assert_eq!(
+                  wrapped_line_signature(&mut fast, value, primary, max_w),
+                  wrapped_line_signature(&mut slow, value, primary, max_w),
+                  "fallback={with_fallback} max_w={max_w} text={value:?}",
+               );
+               max_w += 1.75;
+            }
+         }
       }
    }
 
