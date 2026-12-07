@@ -18,6 +18,8 @@
   Owns draw commands plus optional span-addressed vertex and index buffers.
 - `DrawList::text_atlas_revision_compatible(atlas, revision) -> bool`
   Checks whether every cached glyph run was baked against the one supplied atlas revision.
+- `scene3d::{Mat4, perspective}`
+  Shared Scene3D matrix type and projection used by the Metal and WebGPU backends.
 - `DrawList::text_atlas_revisions_compatible(atlases) -> bool`
   Checks whether every cached glyph run has an explicit matching atlas handle and revision.
 - `GlyphRun`
@@ -97,12 +99,14 @@
 - The same test file freezes packed byte order, clamping, non-finite handling, RGBA byte/stride forwarding, the linear compatibility default, explicit refusal of unsupported nearest sampling, and the source-compatible release hook.
 - Retained replay integration is covered by `crates/ui-core/tests/draw_builder_tests.rs`.
 - `crates/renderer-api/tests/render_chunk_tests.rs` covers retained chunk identity, sequence sharing, dynamic property generations, clip references, conservative spatial metadata, ordered damage queries, and checked flat fallback.
+- `crates/renderer-api/tests/scene3d_tests.rs` freezes the rounded perspective focal length.
 
 ## Examples
 
 `Color::rgba(1.0, 0.0, 0.0, 1.0).pack_rgba8()` produces `0xFF00_00FF`.
 
 ## Changelog
+- 2026-12-07: moved the Scene3D `Mat4` and `perspective` into `scene3d` so Metal and WebGPU share one projection.
 - 2026-08-07: added explicit append-only publication and release hooks for runtime A8 resources while preserving update/no-op compatibility defaults.
 - 2026-08-06: added explicit owner-driven RGBA release with a source-compatible no-op default for unsupported uploaders.
 - 2026-08-06: added immutable runtime-image sampling with no silent nearest-to-linear fallback.

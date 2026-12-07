@@ -14,6 +14,7 @@ use core::fmt;
 
 mod effect_graph;
 mod retained;
+pub mod scene3d;
 
 pub use effect_graph::{
    EffectGraphCapture, EffectGraphCaptureKind, EffectGraphEffect, EffectGraphEvent,

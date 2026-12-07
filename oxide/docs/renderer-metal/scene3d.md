@@ -6,8 +6,8 @@
 
 ## Public data model
 
-- `Mat4`
-  - Column-major 4x4 matrix layout matching the Metal shader contract.
+- `Mat4`, `perspective`
+  - Re-exported from `oxide-renderer-api::scene3d`: the column-major 4x4 matrix matching the Metal shader contract and the projection shared with WebGPU.
 - `Vertex3d`
   - Position-only vertex used for the current 3D path.
 - `Mesh3dData`
@@ -35,6 +35,7 @@ This is the right shape for the standalone globe app: an ellipsoid depth shell, 
 
 ## Changelog
 
+- 2026-12-07: `Mat4` and `perspective` now come from `oxide-renderer-api::scene3d`.
 - 2026-07-15: documented single-source graph bloom, aliased layer intermediates, and viewport-constrained processing.
 - 2026-04-23: Added the initial retained mesh API used by the standalone globe study and the authoring perf contract.
 - 2026-04-25: Documented scene3d material, additive blend, and bounded bloom payloads.

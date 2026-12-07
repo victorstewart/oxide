@@ -1,7 +1,6 @@
 use oxide_renderer_api as api;
 
-/// Column-major 4x4 matrix matching the existing Oxide scene3d renderer contract.
-pub type Mat4 = [[f32; 4]; 4];
+pub use api::scene3d::{perspective, Mat4};
 
 #[must_use]
 pub fn identity_mat4() -> Mat4 {
@@ -33,18 +32,6 @@ pub fn mat4_mul_vec4(m: Mat4, v: [f32; 4]) -> [f32; 4] {
         m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
         m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
         m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
-    ]
-}
-
-#[must_use]
-pub fn perspective(fovy_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let f = 1.0 / (fovy_rad * 0.5).tan();
-    let nf = 1.0 / (near - far);
-    [
-        [f / aspect, 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
-        [0.0, 0.0, (far + near) * nf, -1.0],
-        [0.0, 0.0, (2.0 * far * near) * nf, 0.0],
     ]
 }
 

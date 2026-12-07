@@ -1,7 +1,6 @@
 use oxide_renderer_api as api;
 
-/// Column-major 4x4 matrix matching the Metal shader contract.
-pub type Mat4 = [[f32; 4]; 4];
+pub use api::scene3d::{perspective, Mat4};
 
 #[must_use]
 pub fn identity_mat4() -> Mat4 {
@@ -48,18 +47,6 @@ pub fn ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) 
             -(far + near) / (far - near),
             1.0,
         ],
-    ]
-}
-
-#[must_use]
-pub fn perspective(fovy_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let f = 1.0 / (fovy_rad * 0.5).tan();
-    let nf = 1.0 / (near - far);
-    [
-        [f / aspect, 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
-        [0.0, 0.0, (far + near) * nf, -1.0],
-        [0.0, 0.0, (2.0 * far * near) * nf, 0.0],
     ]
 }
 
