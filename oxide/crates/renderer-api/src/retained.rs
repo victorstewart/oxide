@@ -1037,6 +1037,9 @@ struct RenderSnapshotData
    damage: Damage,
    instance_count: u64,
    uniform_property_revision: Option<u64>,
+   /// Every instance has exactly a transform and an opacity slot, so a shared
+   /// revision across all properties is the uniform property revision.
+   uniform_revision_eligible: bool,
    metadata_byte_size: u64,
 }
 
@@ -1122,18 +1125,10 @@ impl RenderSnapshot
       {
          return Err(RenderSnapshotError::GeometryTooLarge);
       }
-      let uniform_property_revision = if all_instances_have_transform_opacity
+      let uniform_revision_eligible = all_instances_have_transform_opacity
          && instance_count > 0
-         && instance_count.checked_mul(2) == Some(properties.len() as u64)
-      {
-         properties.first()
-            .map(|property| property.revision)
-            .filter(|revision| properties.iter().all(|property| property.revision == *revision))
-      }
-      else
-      {
-         None
-      };
+         && instance_count.checked_mul(2) == Some(properties.len() as u64);
+      let uniform_property_revision = if uniform_revision_eligible {shared_revision(&properties)} else {None};
       let resolved_spatial = if properties.is_empty() && instance_count >= SNAPSHOT_SPATIAL_INDEX_MIN_INSTANCES
       {
          Some(Arc::new(build_resolved_spatial(&sequences, &properties, instance_count)))
@@ -1160,9 +1155,41 @@ impl RenderSnapshot
             damage,
             instance_count,
             uniform_property_revision,
+            uniform_revision_eligible,
             metadata_byte_size,
          }),
       })
+   }
+
+   /// Replaces the property values for the next frame. When `properties` keeps
+   /// this snapshot's slot ids, in sorted order, and each slot's value kind, and
+   /// no clone shares the snapshot, the values are written in place without
+   /// allocating. Otherwise the snapshot is rebuilt as `from_sequences` builds
+   /// it, so a clone that a renderer retained keeps its own values. On error
+   /// the snapshot is unchanged.
+   pub fn replace_properties(&mut self, properties: &[RenderPropertySlot]) -> Result<(), RenderSnapshotError>
+   {
+      if let Some(inner) = Arc::get_mut(&mut self.inner)
+      {
+         let eligible = inner.uniform_revision_eligible;
+         if let Some(stored) = Arc::get_mut(&mut inner.properties)
+         {
+            let same_slots = stored.len() == properties.len()
+               && stored.iter().zip(properties).all(|(old, new)| {
+                  old.id == new.id && mem::discriminant(&old.value) == mem::discriminant(&new.value)
+               });
+            if same_slots
+            {
+               validate_properties(properties)?;
+               stored.copy_from_slice(properties);
+               inner.uniform_property_revision = if eligible {shared_revision(stored)} else {None};
+               return Ok(());
+            }
+         }
+      }
+      let rebuilt = Self::from_sequence_storage(Arc::clone(&self.inner.sequences), properties.to_vec(), self.inner.damage.clone())?;
+      *self = rebuilt;
+      Ok(())
    }
 
    #[inline]
@@ -1301,6 +1328,7 @@ impl RenderSnapshot
             damage,
             instance_count: self.inner.instance_count,
             uniform_property_revision: self.inner.uniform_property_revision,
+            uniform_revision_eligible: self.inner.uniform_revision_eligible,
             metadata_byte_size: self.inner.metadata_byte_size,
          }),
       }
@@ -1915,6 +1943,14 @@ fn spatial_intersects_query(bounds: RenderSpatialBounds, query: RectF) -> bool
       RenderSpatialBounds::Unbounded => query.w > 0.0 && query.h > 0.0,
       RenderSpatialBounds::Finite(bounds) => rects_intersect(bounds, query),
    }
+}
+
+/// The revision every property shares, if any.
+fn shared_revision(properties: &[RenderPropertySlot]) -> Option<u64>
+{
+   properties.first()
+      .map(|property| property.revision)
+      .filter(|revision| properties.iter().all(|property| property.revision == *revision))
 }
 
 fn validate_properties(properties: &[RenderPropertySlot]) -> Result<(), RenderSnapshotError>

@@ -77,6 +77,47 @@ fn snapshot_precomputes_a_uniform_transform_opacity_revision_epoch()
 }
 
 #[test]
+fn snapshot_replaces_properties_in_place_unless_a_clone_shares_them()
+{
+   let transform = RenderPropertySlotId::dynamic(9, 1).unwrap();
+   let opacity = RenderPropertySlotId::dynamic(10, 1).unwrap();
+   let mut instance = RenderChunkInstance::new(shape_chunk(70), [0.0, 0.0]);
+   instance.property_slots = vec![transform, opacity].into();
+   let slots = |revision, x, alpha| vec![
+      RenderPropertySlot {id: transform, revision, value: RenderPropertyValue::Transform([1.0, 0.0, 0.0, 1.0, x, 0.0])},
+      RenderPropertySlot {id: opacity, revision, value: RenderPropertyValue::Opacity(alpha)},
+   ];
+   let mut snapshot = RenderSnapshot::new(vec![instance], slots(1, 0.0, 1.0), Damage {rects: Vec::new()}).unwrap();
+   let storage = snapshot.properties().as_ptr();
+
+   snapshot.replace_properties(&slots(2, 5.0, 0.5)).unwrap();
+   assert_eq!(snapshot.properties().as_ptr(), storage);
+   assert_eq!(snapshot.properties(), slots(2, 5.0, 0.5).as_slice());
+   assert_eq!(snapshot.uniform_property_revision(), Some(2));
+
+   let mut mixed = slots(3, 6.0, 0.25);
+   mixed[1].revision = 4;
+   snapshot.replace_properties(&mixed).unwrap();
+   assert_eq!(snapshot.uniform_property_revision(), None);
+
+   assert_eq!(snapshot.replace_properties(&slots(5, 7.0, 2.0)), Err(RenderSnapshotError::InvalidOpacity(opacity)));
+   assert_eq!(snapshot.properties(), mixed.as_slice());
+
+   let retained = snapshot.clone();
+   snapshot.replace_properties(&slots(6, 8.0, 0.75)).unwrap();
+   assert!(!snapshot.ptr_eq(&retained));
+   assert_eq!(retained.properties(), mixed.as_slice());
+   assert_eq!(snapshot.properties(), slots(6, 8.0, 0.75).as_slice());
+   assert_eq!(snapshot.uniform_property_revision(), Some(6));
+
+   let mut changed_kind = slots(7, 0.0, 1.0);
+   changed_kind[1].value = RenderPropertyValue::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+   snapshot.replace_properties(&changed_kind).unwrap();
+   assert_eq!(snapshot.properties(), changed_kind.as_slice());
+   assert_eq!(snapshot.uniform_property_revision(), Some(7));
+}
+
+#[test]
 fn dynamic_clip_uses_its_transform_slot_in_flat_translation_fallback()
 {
    let slot = RenderPropertySlotId::dynamic(3, 1).unwrap();
