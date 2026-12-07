@@ -24,7 +24,6 @@ const BITMAP_TEXT_ATLAS_HEIGHT: u32 = 1024;
 const BUNDLED_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/Asap-Regular.ttf");
 const BUNDLED_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/Asap-Bold.ttf");
 const BUNDLED_FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/Asap-Italic.ttf");
-const BUNDLED_FONT_FALLBACK_BYTES: &[u8] = include_bytes!("../assets/Asap-VF.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFace {
@@ -136,18 +135,15 @@ static SMOOTH_TEXT_WIDTHS: Lazy<Mutex<SmoothTextWidthCache>> =
 
 fn load_host_fonts() -> (Option<Font>, Option<Font>, Option<Font>) {
     let regular = load_bundled_font(BUNDLED_FONT_REGULAR_BYTES)
-        .or_else(|| load_bundled_font(BUNDLED_FONT_FALLBACK_BYTES))
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_REGULAR_PATH"))
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_PATH"))
         .or_else(load_system_font);
     let bold = load_bundled_font(BUNDLED_FONT_BOLD_BYTES)
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_BOLD_PATH"))
-        .or_else(|| load_bundled_font(BUNDLED_FONT_FALLBACK_BYTES))
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_PATH"))
         .or_else(load_system_font);
     let italic = load_bundled_font(BUNDLED_FONT_ITALIC_BYTES)
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_ITALIC_PATH"))
-        .or_else(|| load_bundled_font(BUNDLED_FONT_FALLBACK_BYTES))
         .or_else(|| load_font_from_env("OXIDE_UI_TEXT_FONT_PATH"))
         .or_else(load_system_font);
     (regular, bold, italic)
@@ -935,6 +931,22 @@ mod prefix_width_tests
                }
             }
          }
+      }
+   }
+}
+
+#[cfg(test)]
+mod bundled_font_tests
+{
+   use super::*;
+
+   // The host font chains try env and system fonts only after these faces.
+   #[test]
+   fn every_bundled_face_parses()
+   {
+      for bytes in [BUNDLED_FONT_REGULAR_BYTES, BUNDLED_FONT_BOLD_BYTES, BUNDLED_FONT_ITALIC_BYTES]
+      {
+         assert!(load_bundled_font(bytes).is_some());
       }
    }
 }
