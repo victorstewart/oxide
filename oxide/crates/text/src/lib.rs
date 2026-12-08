@@ -3127,11 +3127,7 @@ fn cache_empty_glyph_entry(atlas: &mut Atlas, key: GlyphKey, left: i16, top: i16
 }
 
 fn pack_rgba(color: api::Color) -> u32 {
-    let red = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let green = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let blue = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let alpha = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (alpha << 24) | (blue << 16) | (green << 8) | red
+    color.pack_srgba8()
 }
 
 fn push_v(verts: &mut Vec<api::Vertex>, x: f32, y: f32, u: f32, v: f32, rgba: u32) {

@@ -776,11 +776,10 @@ pub fn color_to_css(color: api::Color) -> String {
     format!("rgba({r}, {g}, {b}, {a:.3})")
 }
 
-/// Converts a packed linear Oxide vertex color (`Vertex::rgba`) to a Canvas2D
-/// CSS color string, sRGB-encoding RGB like [`color_to_css`].
+/// Converts a packed Oxide vertex color (`Vertex::rgba`: sRGB RGB, linear alpha)
+/// to a Canvas2D CSS color string.
 #[must_use]
 pub fn packed_rgba_to_css(rgba: u32) -> String {
-    let rgba = api::linear_rgba8_to_srgba8(rgba);
     let r = rgba & 0xFF;
     let g = (rgba >> 8) & 0xFF;
     let b = (rgba >> 16) & 0xFF;

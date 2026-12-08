@@ -1960,7 +1960,7 @@ mod headless
          position: [vertex.x, vertex.y],
          uv: [vertex.u, vertex.v],
          rgba: if preserve_vertex_color && vertex.rgba != 0 {
-            api::linear_rgba8_to_srgba8(vertex.rgba)
+            vertex.rgba
          } else {
             inherited
          },

@@ -6,7 +6,7 @@ Lower Oxide draw lists into persistent wgpu/WebGPU buffers, pipelines, passes, a
 
 ## Relation to the rest of the code
 
-Consumes renderer-api values and lowers generic 2D geometry through `packed_geometry`; embedded WGSL interpolates the normalized packed vertex color.
+Consumes renderer-api values and lowers generic 2D geometry through `packed_geometry`; embedded WGSL decodes the packed sRGB vertex color and interpolates it in the selected blend space.
 
 Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of the browser's preferred 8-bit surface format. Scene3D, overlays, retained color layers, and MSAA resolve targets use the same color format so blending takes place in linear light. The attachment encodes RGB on write. Alpha stays linear.
 

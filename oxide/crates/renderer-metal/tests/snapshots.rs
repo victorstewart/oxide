@@ -2299,8 +2299,8 @@ fn snapshot_solid_vertex_color_interpolates_and_zero_inherits_uniform()
    let height = 64_u32;
    renderer.resize(width, height, 1.0).expect("resize");
 
-   let red = api::Color::rgba(1.0, 0.0, 0.0, 1.0).pack_rgba8();
-   let blue = api::Color::rgba(0.0, 0.0, 1.0, 1.0).pack_rgba8();
+   let red = api::Color::rgba(1.0, 0.0, 0.0, 1.0).pack_srgba8();
+   let blue = api::Color::rgba(0.0, 0.0, 1.0, 1.0).pack_srgba8();
    let vertex = |x, y, rgba| api::Vertex { x, y, u: 0.0, v: 0.0, rgba };
    let mut list = api::DrawList::default();
    list.vertices.extend_from_slice(&[

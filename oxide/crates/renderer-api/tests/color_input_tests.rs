@@ -1,5 +1,5 @@
 use oxide_renderer_api::{
-   color_conformance, linear_rgba8_to_srgba8, premultiply_srgba8_in_place, Color, SdrCompositing,
+   color_conformance, premultiply_srgba8_in_place, Color, SdrCompositing,
 };
 
 fn assert_close(actual: f32, expected: f32)
@@ -107,25 +107,12 @@ fn pack_srgba8_round_trips_every_srgb_byte_and_keeps_alpha_linear()
 }
 
 #[test]
-fn linear_rgba8_to_srgba8_maps_each_linear_byte_to_its_nearest_srgb_byte()
-{
-   for value in 0 ..= 255_u32
-   {
-      let encoded = linear_rgba8_to_srgba8(value | (value << 8) | (value << 16) | 0x7f00_0000);
-      let expected = Color::rgba(value as f32 / 255.0, 0.0, 0.0, 1.0).pack_srgba8() & 0xff;
-      assert_eq!(encoded & 0xff, expected, "value {value}");
-      assert_eq!(encoded >> 24, 0x7f);
-      assert_eq!((encoded >> 8) & 0xff, expected);
-   }
-}
-
-#[test]
 fn color_conformance_scene_is_complete_and_its_probes_stay_inside_the_frame()
 {
    assert_eq!(color_conformance::photo_srgba8().len(), (color_conformance::PHOTO_WIDTH * color_conformance::PHOTO_HEIGHT * 4) as usize);
    assert_eq!(color_conformance::coverage_a8().len(), (color_conformance::COVERAGE_WIDTH * color_conformance::COVERAGE_HEIGHT) as usize);
    let list = color_conformance::draw_list(oxide_renderer_api::ImageHandle(1), oxide_renderer_api::ImageHandle(2));
-   assert_eq!(list.items.len(), 20);
+   assert_eq!(list.items.len(), 21);
    for mode in [SdrCompositing::Linear, SdrCompositing::SrgbSourceOver]
    {
       let probes = color_conformance::probes(mode);

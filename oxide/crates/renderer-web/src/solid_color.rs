@@ -22,7 +22,7 @@ pub(crate) fn colored_quad(
       return None;
    }
 
-   let inherited = uniform.pack_rgba8();
+   let inherited = uniform.pack_srgba8();
    let mut colors = [None; 4];
    let mut triangles = [0_u8; 2];
    for (index, vertex) in vertices.iter().enumerate()

@@ -161,6 +161,9 @@ impl Color {
    }
 
     /// Packs clamped channels as `AABBGGRR`, with red in the least-significant byte.
+    ///
+    /// Every channel is stored as given (linear RGB). This is not the
+    /// [`Vertex::rgba`] form; vertex colors use [`Color::pack_srgba8`].
     #[inline]
     #[must_use]
     pub fn pack_rgba8(self) -> u32 {
@@ -178,12 +181,12 @@ impl Color {
             | (channel(self.a) << 24)
     }
 
-   /// Packs clamped channels as `AABBGGRR` with RGB sRGB-encoded and alpha linear.
+   /// Packs clamped channels as `AABBGGRR` with RGB sRGB-encoded and alpha linear:
+   /// the [`Vertex::rgba`] form on every backend.
    ///
-   /// This is the 8-bit GPU vertex-color form for backends that cannot pass float
-   /// colors per vertex. sRGB bytes keep the precision the final 8-bit target can
-   /// show, so a decoded color matches Metal's float path; linear bytes lose up to
-   /// two output levels in dark channels. Shaders decode RGB with the sRGB transfer.
+   /// sRGB bytes keep the precision an 8-bit target can show, so an sRGB-authored
+   /// color (for example [`Color::from_srgba8`]) round-trips to the same bytes;
+   /// linear bytes would lose up to two output levels in dark channels.
    #[inline]
    #[must_use]
    pub fn pack_srgba8(self) -> u32
@@ -202,28 +205,6 @@ impl Color {
          | (encoded(self.b) << 16)
          | (linear(self.a) << 24)
    }
-}
-
-/// Re-packs one linear `AABBGGRR` vertex color ([`Vertex::rgba`]) in the
-/// [`Color::pack_srgba8`] form. Each RGB byte maps to the nearest sRGB byte; zero
-/// stays zero, so an inherited-color marker survives the conversion.
-#[inline]
-#[must_use]
-pub fn linear_rgba8_to_srgba8(rgba: u32) -> u32
-{
-   static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
-   let table = TABLE.get_or_init(|| {
-      let mut table = [0_u8; 256];
-      for (value, encoded) in table.iter_mut().enumerate()
-      {
-         *encoded = linear_to_srgb8(value as f32 / 255.0);
-      }
-      table
-   });
-   u32::from(table[(rgba & 0xff) as usize])
-      | (u32::from(table[((rgba >> 8) & 0xff) as usize]) << 8)
-      | (u32::from(table[((rgba >> 16) & 0xff) as usize]) << 16)
-      | (rgba & 0xff00_0000)
 }
 
 /// Source-over blend space, selected once when a renderer is created, with SDR
@@ -410,8 +391,10 @@ pub struct Vertex {
     pub y: f32,
     pub u: f32,
     pub v: f32,
-    /// Packed `AABBGGRR`. On solid draws, zero inherits the draw's uniform color;
-    /// every nonzero value is the final per-vertex color and is interpolated.
+    /// Packed `AABBGGRR` with sRGB-encoded RGB and linear alpha, as
+    /// [`Color::pack_srgba8`] produces. On solid draws, zero inherits the draw's
+    /// uniform color; every nonzero value is the final per-vertex color and is
+    /// interpolated in the selected [`SdrCompositing`] space.
     pub rgba: u32,
 }
 

@@ -57,7 +57,7 @@ Call flow:
 - `oxide_renderer_web::BrowserRenderer::encode_neon_markers(&mut self, pass: &neon_marker::NeonMarkerPass<'_>) -> Result<(), RenderError>`: encodes the generic neon marker overlay path into the current WebGPU frame by lowering bounded markers to rounded-rect draw work.
 - `impl oxide_renderer_api::Renderer for BrowserRenderer`: provides device caps, frame begin, WebGPU draw-list encoding, submit, and resize.
 - `oxide_renderer_web::color_to_css(color: Color) -> String`: converts Oxide colors to Canvas2D CSS strings.
-- `oxide_renderer_web::packed_rgba_to_css(rgba: u32) -> String`: converts packed vertex color to CSS.
+- `oxide_renderer_web::packed_rgba_to_css(rgba: u32) -> String`: converts a packed vertex color (sRGB RGB, linear alpha) to CSS without conversion.
 - `oxide_renderer_web::color_cache_key(color: Color) -> u32`: returns the glyph tint cache key.
 - `oxide_renderer_web::sanitize_scale(scale: f32) -> f32`: normalizes invalid device scales.
 

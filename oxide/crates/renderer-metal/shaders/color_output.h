@@ -38,6 +38,19 @@ inline float4 source_to_output(float4 color)
     return color;
 }
 
+// Vertex::rgba arrives (UChar4Normalized) as sRGB-encoded RGB with linear alpha,
+// which is already the sRGB compositing output domain; Linear decodes it.
+inline float4 vertex_color_to_output(float4 color)
+{
+   if (!oxide_srgb_compositing)
+   {
+      float3 linear = select(pow((color.rgb + 0.055) / 1.055, float3(2.4)),
+         color.rgb / 12.92, color.rgb <= float3(0.04045));
+      color.rgb = linear;
+   }
+   return color;
+}
+
 // Effects sample output-domain render targets, but material/tint arithmetic
 // keeps its linear-input contract before returning to the selected output space.
 inline float4 output_to_source(float4 color)

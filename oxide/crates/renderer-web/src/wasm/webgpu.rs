@@ -13778,7 +13778,7 @@ fn quad_vertices(
 }
 
 fn gpu_vertex(x: f32, y: f32, u: f32, v: f32, rgba: u32, inherited: u32) -> PackedVertex {
-    PackedVertex::new(x, y, u, v, if rgba == 0 { inherited } else { api::linear_rgba8_to_srgba8(rgba) })
+    PackedVertex::new(x, y, u, v, if rgba == 0 { inherited } else { rgba })
 }
 
 fn append_glyph_instances(
@@ -13868,7 +13868,7 @@ fn append_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
             )
         }),
     );
@@ -13906,7 +13906,7 @@ fn append_indexed_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
             )
         }),
     );
@@ -13941,7 +13941,7 @@ fn append_local_indexed_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
             )
         }),
     );

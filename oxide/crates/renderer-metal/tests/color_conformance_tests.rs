@@ -69,19 +69,22 @@ fn write_png(path: &PathBuf, rgba: &[u8])
 
 fn check(mode: SdrCompositing)
 {
-   check_shared_rows(mode, &render(mode), true);
+   check_shared_rows(mode, &render(mode), true, 0);
 }
 
-fn check_shared_rows(mode: SdrCompositing, rgba: &[u8], update: bool)
+/// `slack` widens every probe for extended-range readback, whose 1/510 steps
+/// keep half-levels that an 8-bit view rounds once more.
+fn check_shared_rows(mode: SdrCompositing, rgba: &[u8], update: bool, slack: u8)
 {
    for probe in scene::probes(mode)
    {
       let actual = pixel(rgba, probe.x, probe.y);
+      let tolerance = probe.tolerance.max(slack);
       for channel in 0 .. 4
       {
          assert!(
-            actual[channel].abs_diff(probe.expected[channel]) <= probe.tolerance,
-            "{mode:?} {}: {actual:?}, expected {:?} ±{}", probe.label, probe.expected, probe.tolerance,
+            actual[channel].abs_diff(probe.expected[channel]) <= tolerance,
+            "{mode:?} {}: {actual:?}, expected {:?} ±{tolerance}", probe.label, probe.expected,
          );
       }
    }
@@ -167,7 +170,7 @@ fn check_hdr(mode: SdrCompositing)
       let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
       [byte(encoded[0]), byte(encoded[1]), byte(encoded[2]), byte(texel[3])]
    }).collect();
-   check_shared_rows(mode, &rgba, false);
+   check_shared_rows(mode, &rgba, false, 1);
    for probe in scene::hdr_probes(mode)
    {
       let actual = at(probe.x, probe.y);

@@ -40,6 +40,8 @@ const AMBER: [u8; 3] = [250, 200, 30];
 const SHADOW: [u8; 3] = [20, 20, 20];
 const GRADIENT_LEFT: [u8; 3] = [255, 57, 117];
 const GRADIENT_RIGHT: [u8; 3] = [20, 120, 230];
+/// Dark end of the sRGB-authored pink-to-evening vertex gradient.
+pub const EVENING: [u8; 3] = [35, 37, 44];
 
 /// Golden file name under `goldens/snapshots/` for one compositing mode.
 #[must_use]
@@ -163,7 +165,7 @@ pub fn draw_list(photo: ImageHandle, coverage: ImageHandle) -> DrawList
    solid(&mut list, rect(16.0, 0.0, 16.0, 16.0), color(BRAND_PINK, 255));
    solid(&mut list, rect(32.0, 0.0, 16.0, 16.0), color(DARK, 255));
    rrect(&mut list, rect(48.0, 0.0, 16.0, 16.0), color(TEAL, 255));
-   let violet = color(VIOLET, 255).pack_rgba8();
+   let violet = color(VIOLET, 255).pack_srgba8();
    let (vb, ib) = quad(&mut list, rect(64.0, 0.0, 16.0, 16.0), [0.0; 4], [violet; 4]);
    list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
    solid(&mut list, rect(80.0, 0.0, 16.0, 16.0), color(BLUE, 255));
@@ -190,12 +192,16 @@ pub fn draw_list(photo: ImageHandle, coverage: ImageHandle) -> DrawList
       atlas: coverage, atlas_revision: 0, vb, ib, sdf: false, color: color(BRAND_PINK, 255),
    }});
 
-   // Row 3: the photo as an image mesh, then a per-vertex color gradient.
+   // Row 3: the photo as an image mesh, then sRGB per-vertex gradients: pink to
+   // blue above, pink to evening below.
    let (vb, ib) = quad(&mut list, rect(0.0, 48.0, 64.0, 16.0), [0.0, 0.0, 1.0, 1.0], [0xffff_ffff; 4]);
    list.items.push(DrawCmd::ImageMesh {tex: photo, vb, ib, alpha: 1.0});
-   let left = color(GRADIENT_LEFT, 255).pack_rgba8();
-   let right = color(GRADIENT_RIGHT, 255).pack_rgba8();
-   let (vb, ib) = quad(&mut list, rect(64.0, 48.0, 64.0, 16.0), [0.0; 4], [left, right, left, right]);
+   let left = color(GRADIENT_LEFT, 255).pack_srgba8();
+   let right = color(GRADIENT_RIGHT, 255).pack_srgba8();
+   let (vb, ib) = quad(&mut list, rect(64.0, 48.0, 64.0, 8.0), [0.0; 4], [left, right, left, right]);
+   list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
+   let evening = color(EVENING, 255).pack_srgba8();
+   let (vb, ib) = quad(&mut list, rect(64.0, 56.0, 64.0, 8.0), [0.0; 4], [left, evening, left, evening]);
    list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
    list
 }
@@ -233,22 +239,22 @@ fn over(source: [u8; 3], alpha: f32, backdrop: [u8; 3], mode: SdrCompositing) ->
 
 /// Per-vertex gradient value at horizontal fraction `t`. Vertex colors are packed
 /// linear bytes; the gradient interpolates in the selected blend space.
-fn gradient(t: f32, mode: SdrCompositing) -> [u8; 4]
+fn gradient(left: [u8; 3], right: [u8; 3], t: f32, mode: SdrCompositing) -> [u8; 4]
 {
-   let left = color(GRADIENT_LEFT, 255).pack_rgba8().to_le_bytes();
-   let right = color(GRADIENT_RIGHT, 255).pack_rgba8().to_le_bytes();
    let mut out = [255_u8; 4];
    for channel in 0 .. 3
    {
-      let left = f32::from(left[channel]) / 255.0;
-      let right = f32::from(right[channel]) / 255.0;
       out[channel] = match mode
       {
-         SdrCompositing::Linear => linear_to_srgb8(left + (right - left) * t),
+         SdrCompositing::Linear =>
+         {
+            let [left, right] = [left[channel], right[channel]].map(srgb8_to_linear);
+            linear_to_srgb8(left + (right - left) * t)
+         }
          SdrCompositing::SrgbSourceOver =>
          {
-            let [left, right] = [left, right].map(|value| SdrCompositing::SrgbSourceOver.output_rgb([value; 3])[0]);
-            ((left + (right - left) * t) * 255.0).round().clamp(0.0, 255.0) as u8
+            let [left, right] = [left[channel], right[channel]].map(f32::from);
+            (left + (right - left) * t).round().clamp(0.0, 255.0) as u8
          }
       };
    }
@@ -272,8 +278,6 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
 {
    let exact = MAX_CHANNEL_ERROR;
    let stored = MAX_CHANNEL_ERROR + 1;
-   let violet = color(VIOLET, 255).pack_rgba8().to_le_bytes();
-   let violet = [0, 1, 2].map(|channel| linear_to_srgb8(f32::from(violet[channel]) / 255.0));
    let photo = photo_pixel(10, 5);
    let translucent = photo_pixel(56, 8);
    let probe = |label, x, y, expected, tolerance| Probe {label, x, y, expected, tolerance};
@@ -282,7 +286,7 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
       probe("solid brand pink", 24, 8, opaque(BRAND_PINK), exact),
       probe("solid dark", 40, 8, opaque(DARK), exact),
       probe("rrect teal", 56, 8, opaque(TEAL), exact),
-      probe("per-vertex linear color", 72, 8, opaque(violet), exact),
+      probe("per-vertex sRGB color", 72, 8, opaque(VIOLET), 0),
       probe("half-alpha amber over blue", 88, 8, over(AMBER, 128.0 / 255.0, BLUE, mode), exact),
       probe("half-alpha shadow over pink", 104, 8, over(SHADOW, 128.0 / 255.0, BRAND_PINK, mode), exact),
       probe("quarter white over dark", 120, 8, over([255; 3], 64.0 / 255.0, DARK, mode), exact),
@@ -296,8 +300,12 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
       probe("half-coverage ink over paper", 19, 40, over(INK, 128.0 / 255.0, PAPER, mode), stored),
       probe("full-coverage pink on night", 80, 40, opaque(BRAND_PINK), exact),
       probe("image mesh photo texel", 10, 53, photo, exact),
-      probe("vertex gradient midpoint", 96, 56, gradient(32.5 / 64.0, mode), exact),
-      probe("vertex gradient quarter", 80, 56, gradient(16.5 / 64.0, mode), exact),
+      probe("vertex gradient midpoint", 96, 52, gradient(GRADIENT_LEFT, GRADIENT_RIGHT, 32.5 / 64.0, mode), exact),
+      probe("vertex gradient quarter", 80, 52, gradient(GRADIENT_LEFT, GRADIENT_RIGHT, 16.5 / 64.0, mode), exact),
+      probe("pink-evening gradient start", 64, 60, gradient(GRADIENT_LEFT, EVENING, 0.5 / 64.0, mode), 0),
+      probe("pink-evening gradient quarter", 80, 60, gradient(GRADIENT_LEFT, EVENING, 16.5 / 64.0, mode), 0),
+      probe("pink-evening gradient midpoint", 96, 60, gradient(GRADIENT_LEFT, EVENING, 32.5 / 64.0, mode), 0),
+      probe("pink-evening gradient end", 127, 60, gradient(GRADIENT_LEFT, EVENING, 63.5 / 64.0, mode), 0),
    ]
 }
 
