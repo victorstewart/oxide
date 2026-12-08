@@ -32,7 +32,6 @@ fn with_env_var(key: &str, value: Option<&str>, body: impl FnOnce()) {
 fn synthetic_direct_preview_renderer() -> Option<MetalRenderer> {
     match MetalRenderer::new_with_config(MetalRendererConfig {
         wants_hdr: false,
-        sample_count: 1,
         camera_render_mode: CameraRenderMode::Nv12Legacy,
         camera_texture_source: CameraTextureSource::SyntheticBenchmark,
         direct_preview_only: true,

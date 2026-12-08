@@ -207,6 +207,15 @@ impl Color {
    }
 }
 
+/// Rasterization samples per pixel for every frame Oxide draws: 2D draw lists,
+/// prepared snapshots, layers, effects, ID masks and Scene3D.
+///
+/// This is the one owner of the sample count. Metal, browser WebGPU, native
+/// wgpu and Canvas2D all draw single-sample, so a shape's edge pixels are the
+/// same on every platform. Edge antialiasing comes only from analytic shader
+/// coverage (rounded rects, SDF and glyph masks), never from MSAA.
+pub const FRAME_SAMPLE_COUNT: u32 = 1;
+
 /// Source-over blend space, selected once when a renderer is created, with SDR
 /// or HDR output alike.
 ///

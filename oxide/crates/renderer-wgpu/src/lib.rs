@@ -1779,7 +1779,7 @@ mod headless
          },
          primitive: wgpu::PrimitiveState::default(),
          depth_stencil: None,
-         multisample: wgpu::MultisampleState::default(),
+         multisample: wgpu::MultisampleState { count: api::FRAME_SAMPLE_COUNT, ..Default::default() },
          fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment),
@@ -1829,7 +1829,7 @@ mod headless
          label: Some("oxide-headless-wgpu-rgba-target"),
          size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
          mip_level_count: 1,
-         sample_count: 1,
+         sample_count: api::FRAME_SAMPLE_COUNT,
          dimension: wgpu::TextureDimension::D2,
          format,
          usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,

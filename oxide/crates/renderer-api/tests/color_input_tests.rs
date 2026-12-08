@@ -112,7 +112,7 @@ fn color_conformance_scene_is_complete_and_its_probes_stay_inside_the_frame()
    assert_eq!(color_conformance::photo_srgba8().len(), (color_conformance::PHOTO_WIDTH * color_conformance::PHOTO_HEIGHT * 4) as usize);
    assert_eq!(color_conformance::coverage_a8().len(), (color_conformance::COVERAGE_WIDTH * color_conformance::COVERAGE_HEIGHT) as usize);
    let list = color_conformance::draw_list(oxide_renderer_api::ImageHandle(1), oxide_renderer_api::ImageHandle(2));
-   assert_eq!(list.items.len(), 21);
+   assert_eq!(list.items.len(), 24);
    for mode in [SdrCompositing::Linear, SdrCompositing::SrgbSourceOver]
    {
       let probes = color_conformance::probes(mode);

@@ -25,7 +25,7 @@ const colorConformanceGolden = {
    "srgb-source-over": join(repoRoot, "goldens", "snapshots", "color_conformance_srgb_source_over.png"),
 };
 const COLOR_CONFORMANCE_WIDTH = 128;
-const COLOR_CONFORMANCE_HEIGHT = 64;
+const COLOR_CONFORMANCE_HEIGHT = 80;
 const COLOR_CONFORMANCE_MAX_CHANNEL_ERROR = 1;
 
 function defaultGoldenForTarget(target, sdrCompositing)

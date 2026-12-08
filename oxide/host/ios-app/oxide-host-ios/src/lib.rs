@@ -2371,7 +2371,6 @@ fn init_injected_app(app_state: &mut AppState, w: u32, h: u32, scale: f32) -> ::
 {
    let renderer_cfg = metal::MetalRendererConfig {
       wants_hdr: false,
-      sample_count: 1,
       camera_render_mode: metal::CameraRenderMode::Nv12Optimized,
       camera_texture_source: metal::CameraTextureSource::Live,
       direct_preview_only: false,
@@ -2477,7 +2476,6 @@ pub extern "C" fn oxide_host_app_init(w: u32, h: u32, scale: f32) -> ::libc::c_i
     let direct_preview_only = benchmark_camera_fast_path_active(&app);
     let renderer_cfg = metal::MetalRendererConfig {
         wants_hdr: false,
-        sample_count: 1,
         camera_render_mode: app.camera_render_mode,
         camera_texture_source: app.camera_texture_source,
         direct_preview_only,

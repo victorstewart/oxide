@@ -8,7 +8,7 @@ Lower Oxide draw lists into persistent wgpu/WebGPU buffers, pipelines, passes, a
 
 Consumes renderer-api values and lowers generic 2D geometry through `packed_geometry`; embedded WGSL decodes the packed sRGB vertex color and interpolates it in the selected blend space.
 
-Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of the browser's preferred 8-bit surface format. Scene3D, overlays, retained color layers, and MSAA resolve targets use the same color format so blending takes place in linear light. The attachment encodes RGB on write. Alpha stays linear.
+Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of the browser's preferred 8-bit surface format. Scene3D, overlays, and retained color layers use the same color format so blending takes place in linear light. The attachment encodes RGB on write. Alpha stays linear.
 
 `SdrCompositing` is fixed at construction, as on Metal. `Linear` (the default) uses the sRGB view above. `BrowserRenderer::from_canvas_webgpu_with_sdr_compositing(canvas, profile, SdrCompositing::SrgbSourceOver)` (or the canvas-id form) uses the unorm view instead: shader modules are specialized once to encode each source to sRGB before blending, so source-over happens in the sRGB domain as in CSS and UIKit. Retained layers and scene targets keep output-domain color and pass through unchanged; backdrop effects decode their samples before the linear tint mix and re-encode. Scene3D clear colors are encoded on the CPU.
 
@@ -126,6 +126,7 @@ Packed `0xFFFF_0000` uploads as opaque blue; packed zero uploads the draw unifor
 
 ## Changelog
 
+- 2026-12-08: removed the direct-2D 4x MSAA path from 1fb4e6aa; every pipeline and target uses `oxide_renderer_api::FRAME_SAMPLE_COUNT` (single-sample), matching Metal edge for edge.
 - 2026-08-06: kept custom-profile clean retained and prepared layers body-free while preserving undeclared-pipeline failure before cache or target mutation.
 - 2026-08-05: removed diagnostic timestamp resources, allocator snapshots, submit timers, and memory scans from default product builds behind `diagnostic-instrumentation`.
 - 2026-09-06: returned adapter/device ownership to each wgpu instance and exposed a renderer-owned queue-completion fence without JavaScript request interception.

@@ -5,9 +5,11 @@
 //! mode, within [`MAX_CHANNEL_ERROR`]. The probes restate the color contract
 //! analytically so the golden itself is checked, not only reproduced.
 //!
-//! Every edge sits on a pixel boundary and every texture is sampled 1:1 at
-//! texel centers, so the scene measures color, blending, image, and coverage
-//! semantics without antialiasing or filtering differences.
+//! Rows 0..4 put every edge on a pixel boundary and sample every texture 1:1 at
+//! texel centers, so they measure color, blending, image, and coverage
+//! semantics without filtering differences. Row 4 holds antialiased pill edges
+//! and fails if a backend renders them with anything but single-sample analytic
+//! coverage ([`crate::FRAME_SAMPLE_COUNT`]).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -18,7 +20,7 @@ use crate::{
 };
 
 pub const WIDTH: u32 = 128;
-pub const HEIGHT: u32 = 64;
+pub const HEIGHT: u32 = 80;
 pub const PHOTO_WIDTH: u32 = 64;
 pub const PHOTO_HEIGHT: u32 = 16;
 pub const COVERAGE_WIDTH: u32 = 64;
@@ -152,6 +154,16 @@ fn rrect(list: &mut DrawList, area: RectF, fill: Color)
    list.items.push(DrawCmd::RRect {rect: area, radii: [0.0; 4], color: fill});
 }
 
+fn pill(list: &mut DrawList, area: RectF, fill: Color)
+{
+   list.items.push(DrawCmd::RRect {rect: area, radii: [area.h * 0.5; 4], color: fill});
+}
+
+/// Pixel-aligned brand-pink pill on paper; its straight edges end on row boundaries.
+const ALIGNED_PILL: [f32; 4] = [4.0, 66.0, 56.0, 12.0];
+/// Brand-pink pill on evening whose edges fall a quarter pixel inside rows 66 and 77.
+const FRACTIONAL_PILL: [f32; 4] = [68.25, 66.25, 55.5, 11.5];
+
 /// Builds the scene. `photo` must hold [`photo_srgba8`] as an RGBA image and
 /// `coverage` must hold [`coverage_a8`] as an A8 image.
 #[must_use]
@@ -203,6 +215,13 @@ pub fn draw_list(photo: ImageHandle, coverage: ImageHandle) -> DrawList
    let evening = color(EVENING, 255).pack_srgba8();
    let (vb, ib) = quad(&mut list, rect(64.0, 56.0, 64.0, 8.0), [0.0; 4], [left, evening, left, evening]);
    list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
+
+   // Row 4: antialiased pill edges, the shape of a Nametag button.
+   let [x, y, w, h] = ALIGNED_PILL;
+   pill(&mut list, rect(x, y, w, h), color(BRAND_PINK, 255));
+   solid(&mut list, rect(64.0, 64.0, 64.0, 16.0), color(EVENING, 255));
+   let [x, y, w, h] = FRACTIONAL_PILL;
+   pill(&mut list, rect(x, y, w, h), color(BRAND_PINK, 255));
    list
 }
 
@@ -261,6 +280,15 @@ fn gradient(left: [u8; 3], right: [u8; 3], t: f32, mode: SdrCompositing) -> [u8;
    out
 }
 
+/// Single-sample rounded-rect coverage at a pixel center `distance` pixels from
+/// a straight edge (negative inside), where the shaders' `fwidth` is exactly 1:
+/// `1 - smoothstep(-1, 1, distance)`.
+fn edge_coverage(distance: f32) -> f32
+{
+   let t = ((distance + 1.0) * 0.5).clamp(0.0, 1.0);
+   1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 fn opaque(srgb: [u8; 3]) -> [u8; 4]
 {
    [srgb[0], srgb[1], srgb[2], 255]
@@ -306,6 +334,15 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
       probe("pink-evening gradient quarter", 80, 60, gradient(GRADIENT_LEFT, EVENING, 16.5 / 64.0, mode), 0),
       probe("pink-evening gradient midpoint", 96, 60, gradient(GRADIENT_LEFT, EVENING, 32.5 / 64.0, mode), 0),
       probe("pink-evening gradient end", 127, 60, gradient(GRADIENT_LEFT, EVENING, 63.5 / 64.0, mode), 0),
+      probe("pill interior", 32, 72, opaque(BRAND_PINK), exact),
+      probe("aligned pill top edge row", 32, 66, over(BRAND_PINK, edge_coverage(-0.5), PAPER, mode), exact),
+      probe("aligned pill bottom edge row", 32, 77, over(BRAND_PINK, edge_coverage(-0.5), PAPER, mode), exact),
+      probe("no fringe above aligned pill", 32, 65, opaque(PAPER), 0),
+      probe("no fringe below aligned pill", 32, 78, opaque(PAPER), 0),
+      probe("fractional pill top edge row", 96, 66, over(BRAND_PINK, edge_coverage(-0.25), EVENING, mode), exact),
+      probe("fractional pill bottom edge row", 96, 77, over(BRAND_PINK, edge_coverage(-0.25), EVENING, mode), exact),
+      probe("no fringe above fractional pill", 96, 65, opaque(EVENING), 0),
+      probe("no fringe below fractional pill", 96, 78, opaque(EVENING), 0),
    ]
 }
 

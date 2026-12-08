@@ -120,21 +120,15 @@ fn normalized_rgba(readback: &MetalSnapshotColorReadback) -> Vec<u8>
 }
 
 #[test]
-fn metal_single_sample_and_msaa4x_have_exact_capability_goldens()
+fn metal_single_sample_has_exact_capability_golden()
 {
+   // Every backend draws single-sample (api::FRAME_SAMPLE_COUNT), so Metal
+   // offers no MSAA configuration and this is its only SDR edge image.
+   assert_eq!(api::FRAME_SAMPLE_COUNT, 1);
    let (_, single) = render(MetalRendererConfig::default());
-   let (caps, msaa) = render(MetalRendererConfig {
-      sample_count: 4,
-      ..MetalRendererConfig::default()
-   });
-   assert!(caps.supports_msaa4x, "test device must expose Metal 4x MSAA");
    assert_eq!(single.format, MetalSnapshotColorFormat::Bgra8Srgb);
-   assert_eq!(msaa.format, MetalSnapshotColorFormat::Bgra8Srgb);
    let single_rgba = normalized_rgba(&single);
-   let msaa_rgba = normalized_rgba(&msaa);
-   assert_ne!(single_rgba, msaa_rgba, "4x MSAA must alter asymmetric edge coverage");
    assert_golden("metal_single_sample", single.width, single.height, &single_rgba);
-   assert_golden("metal_msaa4x", msaa.width, msaa.height, &msaa_rgba);
 }
 
 #[test]

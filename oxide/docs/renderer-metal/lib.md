@@ -126,7 +126,7 @@ Cache telemetry reports hits, misses, entries, resident/budget bytes, evictions,
 
 - Preconditions:
   - `MetalRenderer` must be resized before encode work.
-  - `encode_scene3d()` currently requires `sample_count == 1`.
+  - Every frame, including `encode_scene3d()`, is single-sample (`oxide_renderer_api::FRAME_SAMPLE_COUNT`).
   - `encode_scene3d()` must run before `encode_pass()` within a frame.
   - ID-mask compositor dimensions must be non-zero, and GPU raster input must be a non-empty triangle list.
   - Stable ID-mask vertex revisions and chunk content hashes must change whenever their covered geometry changes.
@@ -218,3 +218,4 @@ Stable assets that are repeatedly sampled below source resolution call `image_cr
 - 2026-05-13: Moved ID-mask GPU compositor and neon-marker encode internals into focused modules without changing the public renderer API.
 - 2026-12-08: `SrgbSourceOver` with `wants_hdr` renders extended sRGB encoding to BGRA10_XR instead of failing; added `sdr_compositing`, `hdr_enabled`, and `output_color_space` for drawable tagging.
 - 2026-12-08: solid shaders decode `Vertex::rgba` as sRGB-encoded RGB with linear alpha (`vertex_color_to_output`).
+- 2026-12-08: removed `MetalRendererConfig::sample_count`; Metal draws at `oxide_renderer_api::FRAME_SAMPLE_COUNT` (single-sample) like every other backend.

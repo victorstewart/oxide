@@ -637,14 +637,6 @@ fn apply_simulator_safety_bool(simulator: bool, enabled: bool) -> bool {
 }
 
 #[inline(always)]
-fn apply_simulator_sample_count(simulator: bool, sample_count: u32) -> u32 {
-    if simulator {
-        return 1;
-    }
-    sample_count.max(1)
-}
-
-#[inline(always)]
 fn apply_simulator_hdr(simulator: bool, wants_hdr: bool) -> bool {
     if simulator {
         return false;
@@ -797,7 +789,6 @@ pub use api::{OutputColorSpace, SdrCompositing};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalRendererConfig {
     pub wants_hdr: bool,
-    pub sample_count: u32,
     pub camera_render_mode: CameraRenderMode,
     pub camera_texture_source: CameraTextureSource,
     pub direct_preview_only: bool,
@@ -826,7 +817,6 @@ impl Default for MetalRendererConfig {
     fn default() -> Self {
         Self {
             wants_hdr: false,
-            sample_count: 1,
             camera_render_mode: camera_render_mode_from_env()
                 .unwrap_or(CameraRenderMode::Nv12Optimized),
             camera_texture_source: camera_texture_source_from_env()
@@ -1723,10 +1713,9 @@ impl MetalRenderer {
         let simulator = running_on_ios_simulator();
         let frame_resource_depth = config.frame_resource_depth.clamp(1, MAX_FRAME_RESOURCE_DEPTH);
         ios_log(&format!(
-            "oxide.renderer-metal: init begin simulator={} wants_hdr={} sample_count={} camera_mode={:?} camera_source={:?} frame_resource_depth={}",
+            "oxide.renderer-metal: init begin simulator={} wants_hdr={} camera_mode={:?} camera_source={:?} frame_resource_depth={}",
             simulator,
             config.wants_hdr,
-            config.sample_count,
             config.camera_render_mode,
             config.camera_texture_source,
             frame_resource_depth
@@ -1756,13 +1745,8 @@ impl MetalRenderer {
         // Float bloom intermediates retain linear radiance in either output mode.
         let linear_library = ShaderLibrary::new(shaders, false);
         ios_log("oxide.renderer-metal: init after shader library load");
-        let mut sample_count = apply_simulator_sample_count(simulator, config.sample_count);
-        while sample_count > 1 && !device.supports_texture_sample_count(sample_count as u64) {
-            sample_count = sample_count / 2;
-        }
-        if sample_count == 0 {
-            sample_count = 1;
-        }
+        // Every backend draws single-sample so edges match across platforms.
+        let sample_count = api::FRAME_SAMPLE_COUNT;
 
         // BGRA10_XR stores what the shaders write: linear light for `Linear`, or
         // the sign-symmetric sRGB encoding for `SrgbSourceOver`, whose 1/510 steps
@@ -2313,7 +2297,6 @@ impl MetalRenderer {
             .unwrap_or(0.25);
         let applied_config = MetalRendererConfig {
             wants_hdr: hdr_enabled,
-            sample_count,
             camera_render_mode: config.camera_render_mode,
             camera_texture_source: config.camera_texture_source,
             direct_preview_only,
@@ -13412,10 +13395,7 @@ mod tests {
 
     #[test]
     fn simulator_safety_overrides_force_non_hdr_single_sample() {
-        assert_eq!(apply_simulator_sample_count(true, 4), 1);
-        assert_eq!(apply_simulator_sample_count(true, 1), 1);
-        assert_eq!(apply_simulator_sample_count(false, 0), 1);
-        assert_eq!(apply_simulator_sample_count(false, 4), 4);
+        assert_eq!(api::FRAME_SAMPLE_COUNT, 1);
         assert!(!apply_simulator_hdr(true, true));
         assert!(!apply_simulator_hdr(true, false));
         assert!(apply_simulator_hdr(false, true));

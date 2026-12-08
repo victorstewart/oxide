@@ -16,12 +16,14 @@
   Packs the `Vertex::rgba` form: sRGB-encoded RGB and linear alpha. Every backend (Metal, WebGPU, native wgpu, Canvas2D) reads vertex colors in this form, so an sRGB-authored color round-trips to its own bytes instead of losing up to two output levels in dark channels.
 - `SdrCompositing::{Linear, SrgbSourceOver}`
   The one blend-space choice for every backend, fixed at renderer creation with SDR or HDR output alike. `Linear` (default) blends linear light; `SrgbSourceOver` blends sRGB-encoded values like CSS and UIKit. Metal: `MetalRenderer::new_with_config_and_sdr_compositing`, with `wants_hdr` on or off; HDR `SrgbSourceOver` writes extended sRGB encoding to BGRA10_XR, keeping values above 1.0. Browser WebGPU: `BrowserRenderer::from_canvas_webgpu_with_sdr_compositing` or `from_canvas_id_webgpu_with_sdr_compositing`. Native wgpu: `HeadlessWgpuRenderer::new_with_sdr_compositing` or `request_with_adapter_policy_and_sdr_compositing`. Canvas2D always blends encoded values, so it only matches `SrgbSourceOver`.
+- `FRAME_SAMPLE_COUNT` (1)
+  The one sample count for every frame on every backend: 2D draw lists, prepared snapshots, layers, effects, ID masks, and Scene3D. Metal, browser WebGPU, native wgpu, and Canvas2D all draw single-sample, so edge pixels come only from analytic shader coverage and match across platforms. No backend offers an MSAA option.
 - `SdrCompositing::output_color_space(hdr) -> OutputColorSpace`
   The color space a host tags its drawable with: `Srgb` for SDR output, `ExtendedSrgb` (`kCGColorSpaceExtendedSRGB`) for HDR `SrgbSourceOver`, and `ExtendedLinearSrgb` (`kCGColorSpaceExtendedLinearSRGB`) for HDR `Linear`. Metal reports its effective value, after any SDR fallback, through `MetalRenderer::output_color_space`.
 - `premultiply_srgba8_in_place(pixels)`
   The one conversion from straight sRGBA8 bytes to the RGBA image contract: premultiplied linear light stored in an sRGB texture. Metal, WebGPU, and native wgpu all upload through it.
 - `color_conformance`
-  One cross-backend scene (sRGB-authored solids including brand pink 255,57,117, half-alpha blends, a translucent photo, A8 text coverage, an image mesh, and a vertex gradient) with analytic probes and one golden per compositing mode in `goldens/snapshots/color_conformance_{linear,srgb_source_over}.png`. Every backend must stay within `MAX_CHANNEL_ERROR` (1). Runners: `cargo test -p oxide-renderer-metal --features snapshot-tests --test color_conformance_tests` (owns regeneration via `OXIDE_UPDATE_COLOR_CONFORMANCE=1`) and `node scripts/check_webgpu_browser_golden.mjs --target color-conformance [--sdr-compositing linear]`. `hdr_draw_list` adds a headroom row below the shared scene for extended-range targets: Metal HDR `SrgbSourceOver` must match the shared golden in rows `0..HEIGHT` and meet `hdr_probes` above 1.0.
+  One cross-backend scene (sRGB-authored solids including brand pink 255,57,117, half-alpha blends, a translucent photo, A8 text coverage, an image mesh, vertex gradients, and antialiased pill edges that must show no fringe pixel) with analytic probes and one golden per compositing mode in `goldens/snapshots/color_conformance_{linear,srgb_source_over}.png`. Every backend must stay within `MAX_CHANNEL_ERROR` (1). Runners: `cargo test -p oxide-renderer-metal --features snapshot-tests --test color_conformance_tests` (owns regeneration via `OXIDE_UPDATE_COLOR_CONFORMANCE=1`) and `node scripts/check_webgpu_browser_golden.mjs --target color-conformance [--sdr-compositing linear]`. `hdr_draw_list` adds a headroom row below the shared scene for extended-range targets: Metal HDR `SrgbSourceOver` must match the shared golden in rows `0..HEIGHT` and meet `hdr_probes` above 1.0.
 - `Vertex::rgba`
   `AABBGGRR` with sRGB-encoded RGB and linear alpha (`Color::pack_srgba8`). On solid draws, zero inherits the command color and nonzero is the final vertex color, interpolated in the selected `SdrCompositing` space. `Color::pack_rgba8` packs linear bytes and is not this form.
 - `DrawList`
@@ -116,6 +118,7 @@
 `Color::rgba(1.0, 0.0, 0.0, 1.0).pack_rgba8()` produces `0xFF00_00FF`.
 
 ## Changelog
+- 2026-12-08: added `FRAME_SAMPLE_COUNT`, single-sample for every frame on every backend; the conformance scene grows to 128x80 with an antialiased pill-edge row.
 - 2026-12-08: `Vertex::rgba` is sRGB-encoded RGB with linear alpha on every backend; removed `linear_rgba8_to_srgba8`; the conformance scene adds an exact pink-to-evening vertex gradient.
 - 2026-12-08: `SrgbSourceOver` now applies with HDR output; added `OutputColorSpace`, `SdrCompositing::output_color_space`, and the `color_conformance` headroom row.
 - 2026-12-07: moved the Scene3D `Mat4` and `perspective` into `scene3d` so Metal and WebGPU share one projection.
