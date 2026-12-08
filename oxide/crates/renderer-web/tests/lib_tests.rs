@@ -61,8 +61,8 @@ fn browser_pipeline_profiles_count_exact_eager_pipeline_sets() {
         )
         .with_id_mask_compositor();
 
-    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 43);
-    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 43);
+    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 44);
+    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 44);
     assert_eq!(minimal.declared_pipeline_count(), 2);
     assert_eq!(mixed.declared_pipeline_count(), 9);
     assert!(minimal.contains_draw(BrowserDrawPipeline::Solid));
@@ -256,7 +256,7 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
    assert!(compact_rust.contains("_adapter:wgpu::Adapter,_instance:wgpu::Instance,"));
    assert!(compact_rust.contains("_device_session:BrowserWebGpuDeviceSessionLease,"));
    assert!(compact_rust.contains(
-      "pubasyncfnfrom_canvas_with_profile(canvas:HtmlCanvasElement,pipeline_profile:BrowserRendererPipelineProfile,)->Result<Self,api::RenderError>{letdevice_session=BrowserWebGpuDeviceSessionLease::acquire().await?;letinstance=browser_webgpu_instance()"
+      "pubasyncfnfrom_canvas_with_profile_and_sdr_compositing(canvas:HtmlCanvasElement,pipeline_profile:BrowserRendererPipelineProfile,sdr_compositing:api::SdrCompositing,)->Result<Self,api::RenderError>{letdevice_session=BrowserWebGpuDeviceSessionLease::acquire().await?;letinstance=browser_webgpu_instance()"
    ));
    assert!(compact_rust.contains(
       "thread_local!{staticBROWSER_WEBGPU_INSTANCE:RefCell<Option<wgpu::Instance>>"
@@ -599,7 +599,7 @@ fn wasm_webgpu_solid_vertex_colors_decode_aabbggrr_and_interpolate()
    assert!(vertex.contains("ifrgba==0{uniform.pack_rgba8()}else{rgba}"));
    assert!(source.contains("format: wgpu::VertexFormat::Unorm8x4"));
    assert!(shader.contains("out.color=vec4<f32>(input.color.rgb,input.color.a*viewport.translation_opacity.z)"));
-   assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returninput.color;"));
+   assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returnsource_to_output(input.color);"));
 
    let uniform = api::Color::rgba(0.25, 0.5, 0.75, 1.0);
    assert_eq!(uniform.pack_rgba8(), 0xFFBF_8040);
@@ -1712,7 +1712,7 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         "pub const fn with_scene3d",
         "pub const fn with_id_mask_compositor",
         "pub const fn declared_pipeline_count",
-        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 43",
+        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 44",
         ".declared_pipeline_count() == 2",
         ".declared_pipeline_count() == 9",
     ] {

@@ -36,10 +36,14 @@ pub enum BrowserDrawPipeline
    GlyphRgba,
    GlyphA8,
    GlyphSdf,
+   /// Composites retained layers and offscreen scene targets, which already hold
+   /// output-domain color.
    Rgba,
    A8,
    Sdf,
    Effect,
+   /// Draws RGBA images on arbitrary meshes, including the RGBA glyph fallback.
+   ImageMeshRgba,
 }
 
 /// Static Scene3D blend/depth pipeline families a browser renderer may construct.
@@ -81,10 +85,10 @@ impl BrowserScene3dPipeline
    }
 }
 
-const BROWSER_DRAW_PIPELINE_COUNT: u32 = BrowserDrawPipeline::Effect as u32 + 1;
+const BROWSER_DRAW_PIPELINE_COUNT: u32 = BrowserDrawPipeline::ImageMeshRgba as u32 + 1;
 const BROWSER_SCENE3D_PIPELINE_COUNT: u32 =
    (BrowserScene3dPipeline::AdditiveNoDepth as u32 + 1) * 3;
-const BROWSER_DRAW_PIPELINES_ALL: u16 = (1_u16 << BROWSER_DRAW_PIPELINE_COUNT) - 1;
+const BROWSER_DRAW_PIPELINES_ALL: u32 = (1_u32 << BROWSER_DRAW_PIPELINE_COUNT) - 1;
 const BROWSER_SCENE3D_PIPELINES_ALL: u32 = (1_u32 << BROWSER_SCENE3D_PIPELINE_COUNT) - 1;
 
 const fn browser_scene3d_cull_index(cull: scene3d::CullMode3d) -> u32
@@ -104,7 +108,7 @@ const fn browser_scene3d_cull_index(cull: scene3d::CullMode3d) -> u32
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrowserRendererPipelineProfile
 {
-   draw: u16,
+   draw: u32,
    scene3d: u32,
    id_mask_compositor: bool,
 }
@@ -133,7 +137,7 @@ impl BrowserRendererPipelineProfile
    #[must_use]
    pub const fn with_draw(mut self, pipeline: BrowserDrawPipeline) -> Self
    {
-      self.draw |= 1_u16 << pipeline as u8;
+      self.draw |= 1_u32 << pipeline as u8;
       self
    }
 
@@ -161,7 +165,7 @@ impl BrowserRendererPipelineProfile
    #[must_use]
    pub const fn contains_draw(self, pipeline: BrowserDrawPipeline) -> bool
    {
-      self.draw & (1_u16 << pipeline as u8) != 0
+      self.draw & (1_u32 << pipeline as u8) != 0
    }
 
    #[must_use]
@@ -213,7 +217,7 @@ impl Default for BrowserRendererPipelineProfile
 
 const _: () =
 {
-   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 43);
+   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 44);
    assert!(BrowserRendererPipelineProfile::empty()
       .with_draw(BrowserDrawPipeline::Solid)
       .with_draw(BrowserDrawPipeline::RRect)

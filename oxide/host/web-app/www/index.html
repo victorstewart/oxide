@@ -86,6 +86,7 @@
          const canvasFrames = boundedNumber("canvas_frames", 24, 1, 120);
          const canvasQuads = boundedNumber("canvas_quads", 512, 1, 4096);
          const captureTarget = params.get("capture_target") || "app";
+         const sdrCompositing = params.get("sdr_compositing") || "srgb-source-over";
          const spinnerPhaseMs = boundedNumber("spinner_phase_ms", 0, 0, 999);
          const spinnerReference = params.get("spinner_reference") === "1";
          const captureOnly = params.get("capture_only") === "1";
@@ -573,6 +574,15 @@
             window.oxideApp = await newMeasuredOxideApp();
             window.oxideWebGpuAppSnapshot = measureFirstFrame(() => window.oxideApp.render_webgpu_rrect_snapshot(captureWidth, captureHeight, window.devicePixelRatio));
             console.log("oxide-webgpu-rrect-snapshot", window.oxideWebGpuAppSnapshot);
+            if (captureOnly) {
+               for (let frame = 0; frame < 3; frame += 1) {
+                  await nextAnimationFrame();
+               }
+            }
+         } else if (captureTarget === "srgb-compositing") {
+            window.oxideApp = await measureStartup("app_init", () => OxideWebApp.newAsyncWithSdrCompositing("oxide-canvas", sdrCompositing));
+            window.oxideWebGpuAppSnapshot = measureFirstFrame(() => window.oxideApp.render_webgpu_srgb_compositing_snapshot(captureWidth, captureHeight));
+            console.log("oxide-webgpu-srgb-compositing-snapshot", window.oxideWebGpuAppSnapshot);
             if (captureOnly) {
                for (let frame = 0; frame < 3; frame += 1) {
                   await nextAnimationFrame();

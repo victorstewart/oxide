@@ -15,9 +15,14 @@ const defaultAppGolden = join(repoRoot, "goldens", "snapshots", "webgpu_browser.
 const defaultIdMaskGolden = join(repoRoot, "goldens", "snapshots", "webgpu_id_mask_compositor.png");
 const defaultScene3dGolden = join(repoRoot, "goldens", "snapshots", "webgpu_scene3d.png");
 const defaultGlyphGolden = join(repoRoot, "goldens", "snapshots", "webgpu_glyph_atlas.png");
+const defaultSrgbCompositingGolden = join(repoRoot, "goldens", "snapshots", "webgpu_srgb_compositing.png");
+const defaultLinearCompositingGolden = join(repoRoot, "goldens", "snapshots", "webgpu_linear_compositing.png");
 
-function defaultGoldenForTarget(target)
+function defaultGoldenForTarget(target, sdrCompositing)
 {
+   if (target === "srgb-compositing") {
+      return sdrCompositing === "linear" ? defaultLinearCompositingGolden : defaultSrgbCompositingGolden;
+   }
    if (target === "app") {
       return defaultAppGolden;
    }
@@ -40,6 +45,7 @@ function parseArgs(argv)
       chromeArch: process.env.CHROME_ARCH || "",
       userDataDir: process.env.CHROME_USER_DATA_DIR || "",
       target: "app",
+      sdrCompositing: "srgb-source-over",
       golden: "",
       out: "",
       update: false,
@@ -128,6 +134,8 @@ function parseArgs(argv)
          args.userDataDir = next();
       } else if (arg === "--target" || arg === "--capture-target") {
          args.target = next();
+      } else if (arg === "--sdr-compositing") {
+         args.sdrCompositing = next();
       } else if (arg === "--golden") {
          args.golden = next();
       } else if (arg === "--out") {
@@ -271,11 +279,17 @@ function parseArgs(argv)
       }
    }
 
-   if (args.target !== "app" && args.target !== "glyph" && args.target !== "id-mask" && args.target !== "scene3d" && args.target !== "prepared" && args.target !== "local-layers" && args.target !== "rrect" && args.target !== "image" && args.target !== "nine-slice" && args.target !== "spinner" && args.target !== "neon-marker") {
-      throw new Error("--target must be app, glyph, id-mask, scene3d, prepared, local-layers, rrect, image, nine-slice, spinner, or neon-marker");
+   if (args.target !== "app" && args.target !== "glyph" && args.target !== "id-mask" && args.target !== "scene3d" && args.target !== "prepared" && args.target !== "local-layers" && args.target !== "rrect" && args.target !== "image" && args.target !== "nine-slice" && args.target !== "spinner" && args.target !== "neon-marker" && args.target !== "srgb-compositing") {
+      throw new Error("--target must be app, glyph, id-mask, scene3d, prepared, local-layers, rrect, image, nine-slice, spinner, neon-marker, or srgb-compositing");
+   }
+   if (args.sdrCompositing !== "srgb-source-over" && args.sdrCompositing !== "linear") {
+      throw new Error("--sdr-compositing must be srgb-source-over or linear");
+   }
+   if (args.target === "srgb-compositing" && (args.width < 256 || args.height < 96 || args.dpr !== 1)) {
+      throw new Error("--target srgb-compositing needs --width >= 256, --height >= 96, and --dpr 1");
    }
    if (!args.golden) {
-      args.golden = defaultGoldenForTarget(args.target);
+      args.golden = defaultGoldenForTarget(args.target, args.sdrCompositing);
    }
    if (!Number.isFinite(args.width) || args.width <= 0 || !Number.isFinite(args.height) || args.height <= 0) {
       throw new Error("width and height must be positive numbers");
@@ -735,6 +749,9 @@ function browserUrl(args, baseUrl, reportEndpoint, startupOnly = false, canvasDi
       url.searchParams.set("canvas_quads", String(args.canvasQuads));
    }
    url.searchParams.set("capture_target", args.target);
+   if (args.target === "srgb-compositing") {
+      url.searchParams.set("sdr_compositing", args.sdrCompositing);
+   }
    if (args.preparedFlat) {
       url.searchParams.set("prepared_flat", "1");
    }
@@ -1115,9 +1132,11 @@ function comparePngs(capture, golden)
    return { pixdiff, maxErr, mse: sumSq / capture.rgba.length };
 }
 
-function assertRendered(image, target)
+function assertRendered(image, target, sdrCompositing)
 {
-   if (target === "id-mask") {
+   if (target === "srgb-compositing") {
+      assertSdrCompositingSwatches(image, sdrCompositing);
+   } else if (target === "id-mask") {
       assertIdMaskRendered(image);
    } else if (target === "scene3d") {
       assertScene3dRendered(image);
@@ -1140,6 +1159,60 @@ function assertRendered(image, target)
    } else {
       assertAppRendered(image);
    }
+}
+
+function srgbToLinear(value)
+{
+   return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgb(value)
+{
+   return value <= 0.0031308 ? value * 12.92 : 1.055 * Math.pow(value, 1 / 2.4) - 0.055;
+}
+
+// Straight-alpha source-over of 8-bit sRGB colors. CSS and SrgbSourceOver blend the
+// encoded values; Linear blends linear light and encodes the result.
+function sourceOver8(source, backdrop, alpha, sdrCompositing)
+{
+   return source.map((value, index) => {
+      let s = value / 255;
+      let b = backdrop[index] / 255;
+      let out = sdrCompositing === "linear"
+         ? linearToSrgb(srgbToLinear(s) * alpha + srgbToLinear(b) * (1 - alpha))
+         : s * alpha + b * (1 - alpha);
+      return Math.round(out * 255);
+   });
+}
+
+// Swatches drawn by OxideWebApp.render_webgpu_srgb_compositing_snapshot.
+function assertSdrCompositingSwatches(image, sdrCompositing)
+{
+   let failures = [];
+   let check = (label, x, y, expected, tolerance) => {
+      let offset = (y * image.width + x) * 4;
+      let actual = Array.from(image.rgba.subarray(offset, offset + 4));
+      let ok = actual[3] === 255 && expected.every((value, index) => Math.abs(actual[index] - value) <= tolerance);
+      if (!ok) {
+         failures.push(`${label}@${x},${y}: expected=${expected}±${tolerance} actual=${actual}`);
+      }
+   };
+   let pink = [255, 57, 117];
+   let backdrop = [40, 90, 200];
+   let half = 128 / 255;
+   check("brand pink", 16, 16, pink, sdrCompositing === "linear" ? 1 : 0);
+   check("half-alpha color", 48, 16, sourceOver8([250, 200, 30], backdrop, half, sdrCompositing), 1);
+   check("half-alpha image texel", 80, 16, sourceOver8([250, 200, 30], backdrop, half, sdrCompositing), 2);
+   check("opaque image at 0.5 opacity", 112, 16, sourceOver8([150, 44, 203], [230, 230, 230], 0.5, sdrCompositing), 1);
+   check("opaque image mesh", 144, 16, [14, 142, 66], 1);
+   for (let x = 0; x < 256; x++) {
+      check("sRGB ramp", x, 48, [x, 255 - x, (x * 97) & 255], 1);
+   }
+   check("retained layer pink", 16, 80, pink, 1);
+   if (failures.length > 0) {
+      throw new Error(`${sdrCompositing} swatches differ (${failures.length}): ${failures.slice(0, 8).join("; ")}`);
+   }
+   console.log(`${sdrCompositing} swatches matched: brand pink, color/image blends, image mesh, 256-value ramp, retained layer`);
 }
 
 function assertBackdropRegionRendered(image)
@@ -5908,6 +5981,7 @@ async function captureAndCompare(args, captureUrl, out)
          assertRendered(
             capture,
             args.backdropRegionCase >= 0 ? "backdrop-region" : args.target,
+            args.sdrCompositing,
          );
          if (args.update) {
             mkdirSync(dirname(args.golden), { recursive: true });

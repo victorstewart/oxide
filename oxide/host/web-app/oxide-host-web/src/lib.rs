@@ -44,7 +44,8 @@ mod wasm_host {
     use oxide_renderer_api as gfx;
     use oxide_renderer_api::Renderer;
     use oxide_renderer_web::{
-        id_mask_compositor, neon_marker, scene3d, BrowserRenderer, WebGpuCpuSubmitTimingSample,
+        id_mask_compositor, neon_marker, scene3d, BrowserRenderer, BrowserRendererPipelineProfile,
+        WebGpuCpuSubmitTimingSample,
         WebGpuTimestampSample, WebIdMaskSnapshotReadback, WebRendererStats,
     };
     use oxide_test_scenes as scenes;
@@ -483,6 +484,33 @@ mod wasm_host {
             Self::new_with_renderer(renderer, metrics)
         }
 
+        /// Creates the host with an explicit SDR blend space: `"linear"` or
+        /// `"srgb-source-over"`.
+        #[wasm_bindgen(js_name = newAsyncWithSdrCompositing)]
+        pub async fn new_async_with_sdr_compositing(
+            canvas_id: &str,
+            compositing: &str,
+        ) -> Result<OxideWebApp, JsValue> {
+            let compositing = match compositing {
+                "linear" => gfx::SdrCompositing::Linear,
+                "srgb-source-over" => gfx::SdrCompositing::SrgbSourceOver,
+                _ => return Err(JsValue::from_str("unknown SDR compositing mode")),
+            };
+            let _platform = oxide_platform_web::install_current_platform();
+            let canvas = canvas_by_id(canvas_id)?;
+            let metrics = measure_canvas_metrics(&canvas);
+            canvas.set_width(metrics.physical_width);
+            canvas.set_height(metrics.physical_height);
+            let renderer = BrowserRenderer::from_canvas_webgpu_with_sdr_compositing(
+                canvas,
+                BrowserRendererPipelineProfile::full(),
+                compositing,
+            )
+            .await
+            .map_err(render_err)?;
+            Self::new_with_renderer(renderer, metrics)
+        }
+
         fn new_with_renderer(
             mut renderer: BrowserRenderer,
             metrics: CanvasMetrics,
@@ -756,6 +784,28 @@ mod wasm_host {
                 stats.width,
                 stats.height,
                 dpr,
+            ))
+        }
+
+        /// Draws sRGB-authored colors, blends, images, and a retained layer at DPR 1
+        /// so the browser golden script can check exact output bytes.
+        pub fn render_webgpu_srgb_compositing_snapshot(
+            &self,
+            width: u32,
+            height: u32,
+        ) -> Result<String, JsValue> {
+            self.state.borrow_mut().direct_capture_active = true;
+            let renderer = self.state.borrow().renderer.clone();
+            let mut renderer = renderer.borrow_mut();
+            srgb_compositing_capture_frame(&mut renderer, width, height)?;
+            let stats = renderer.last_stats();
+            Ok(format!(
+                "sdr_compositing={:?};draws={};frame_id={};width={};height={}",
+                renderer.sdr_compositing(),
+                stats.draws,
+                stats.frame_id,
+                stats.width,
+                stats.height,
             ))
         }
 
@@ -7998,6 +8048,91 @@ mod wasm_host {
 
     fn render_err(err: gfx::RenderError) -> JsValue {
         JsValue::from_str(&err.to_string())
+    }
+
+    /// Fixed swatches checked by `check_webgpu_browser_golden.mjs --target srgb-compositing`.
+    /// Row 0 holds 32-px swatches: opaque brand pink, a half-alpha color over a
+    /// backdrop, a half-alpha image texel over the same backdrop, an opaque image at
+    /// 0.5 opacity over grey, and an opaque image mesh. Row 1 is a texel-aligned
+    /// 256-value opaque sRGB ramp. Row 2 is the brand pink inside a retained layer.
+    fn srgb_compositing_capture_frame(
+        renderer: &mut BrowserRenderer,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        renderer.resize(width.max(256), height.max(96), 1.0).map_err(render_err)?;
+        let translucent = renderer.image_create_rgba8(1, 1, &[250, 200, 30, 128], 4);
+        let opaque = renderer.image_create_rgba8(1, 1, &[150, 44, 203, 255], 4);
+        let mesh = renderer.image_create_rgba8(1, 1, &[14, 142, 66, 255], 4);
+        let mut ramp = vec![0_u8; 256 * 4];
+        for (index, pixel) in ramp.chunks_exact_mut(4).enumerate() {
+            let value = index as u8;
+            pixel.copy_from_slice(&[value, 255 - value, value.wrapping_mul(97), 255]);
+        }
+        let ramp = renderer.image_create_rgba8(256, 1, &ramp, 256 * 4);
+        let swatch = |x: f32, y: f32, color: gfx::Color| gfx::DrawCmd::RRect {
+            rect: gfx::RectF::new(x, y, 32.0, 32.0),
+            radii: [0.0; 4],
+            color,
+        };
+        let pink = gfx::Color::from_srgba8(255, 57, 117, 255);
+        let backdrop = gfx::Color::from_srgba8(40, 90, 200, 255);
+        let texel = gfx::RectF::new(0.0, 0.0, 1.0, 1.0);
+        let vertex = |x: f32, y: f32, u: f32, v: f32| gfx::Vertex { x, y, u, v, rgba: 0xffff_ffff };
+        let list = gfx::DrawList {
+            items: vec![
+                swatch(0.0, 0.0, pink),
+                swatch(32.0, 0.0, backdrop),
+                swatch(32.0, 0.0, gfx::Color::from_srgba8(250, 200, 30, 128)),
+                swatch(64.0, 0.0, backdrop),
+                gfx::DrawCmd::Image {
+                    tex: translucent,
+                    dst: gfx::RectF::new(64.0, 0.0, 32.0, 32.0),
+                    src: texel,
+                    alpha: 1.0,
+                },
+                swatch(96.0, 0.0, gfx::Color::from_srgba8(230, 230, 230, 255)),
+                gfx::DrawCmd::Image {
+                    tex: opaque,
+                    dst: gfx::RectF::new(96.0, 0.0, 32.0, 32.0),
+                    src: texel,
+                    alpha: 0.5,
+                },
+                gfx::DrawCmd::ImageMesh {
+                    tex: mesh,
+                    vb: gfx::VertexSpan { offset: 0, len: 4 },
+                    ib: gfx::IndexSpan { offset: 0, len: 6 },
+                    alpha: 1.0,
+                },
+                gfx::DrawCmd::Image {
+                    tex: ramp,
+                    dst: gfx::RectF::new(0.0, 32.0, 256.0, 32.0),
+                    src: gfx::RectF::new(0.0, 0.0, 256.0, 1.0),
+                    alpha: 1.0,
+                },
+                gfx::DrawCmd::LayerBegin {
+                    id: 0x5352_4742,
+                    rect: gfx::RectF::new(0.0, 64.0, 32.0, 32.0),
+                    dirty: true,
+                },
+                swatch(0.0, 64.0, pink),
+                gfx::DrawCmd::LayerEnd,
+            ],
+            vertices: vec![
+                vertex(128.0, 0.0, 0.0, 0.0),
+                vertex(160.0, 0.0, 1.0, 0.0),
+                vertex(128.0, 32.0, 0.0, 1.0),
+                vertex(160.0, 32.0, 1.0, 1.0),
+            ],
+            indices: vec![0, 1, 2, 2, 1, 3],
+        };
+        let token = renderer.begin_frame(&gfx::FrameTarget, None);
+        renderer.encode_pass(&list);
+        let result = renderer.submit(token).map_err(render_err);
+        for image in [translucent, opaque, mesh, ramp] {
+            renderer.image_release(image);
+        }
+        result
     }
 
     fn perf_now() -> f64 {

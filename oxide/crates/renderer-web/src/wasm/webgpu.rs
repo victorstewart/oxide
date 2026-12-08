@@ -238,9 +238,12 @@ enum GpuImageKind {
 }
 
 impl GpuImageKind {
+    // RGBA images follow Metal's contract: premultiplied linear light stored in an
+    // sRGB texture (see `api::premultiply_srgba8_in_place`). Sampling decodes to
+    // linear premultiplied color, so filtering stays alpha-safe.
     const fn format(self) -> wgpu::TextureFormat {
         match self {
-            Self::Rgba => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Rgba => wgpu::TextureFormat::Rgba8UnormSrgb,
             Self::A8 => wgpu::TextureFormat::R8Unorm,
         }
     }
@@ -298,6 +301,32 @@ fn linear_channel_to_srgb(value: f32) -> u8
       1.055 * value.powf(1.0 / 2.4) - 0.055
    };
    (encoded * 255.0).round() as u8
+}
+
+/// Encodes a linear renderer color for an attachment in the selected output domain,
+/// matching the shaders' `source_to_output` for clear colors that bypass them.
+fn color_for_output(mut color: api::Color, compositing: api::SdrCompositing) -> api::Color
+{
+   if compositing == api::SdrCompositing::SrgbSourceOver
+   {
+      let encode = |value: f32| {
+         let magnitude = value.abs();
+         let encoded = if magnitude <= 0.003_130_8 {magnitude * 12.92}
+            else {1.055 * magnitude.powf(1.0 / 2.4) - 0.055};
+         encoded.copysign(value)
+      };
+      color.r = encode(color.r);
+      color.g = encode(color.g);
+      color.b = encode(color.b);
+   }
+   color
+}
+
+/// Opaque straight sRGBA8 pixels already satisfy the premultiplied image contract,
+/// so their bytes may be uploaded without a converted copy.
+fn rgba8_pixels_opaque(pixels: &[u8]) -> bool
+{
+   pixels.chunks_exact(4).all(|pixel| pixel[3] == 255)
 }
 
 fn rgba8_mip_chain(width: u32, height: u32, rgba: Vec<u8>) -> Vec<RgbaMipLevel>
@@ -2100,6 +2129,7 @@ struct GpuPrograms {
     glyph_a8_pipeline: PipelineSlot,
     glyph_sdf_pipeline: PipelineSlot,
     rgba_pipeline: PipelineSlot,
+    image_mesh_rgba_pipeline: PipelineSlot,
     a8_pipeline: PipelineSlot,
     sdf_pipeline: PipelineSlot,
     effect_pipeline: PipelineSlot,
@@ -2131,6 +2161,7 @@ struct SurfaceMsaaPrograms {
     glyph_a8: PipelineSlot,
     glyph_sdf: PipelineSlot,
     rgba: PipelineSlot,
+    image_mesh_rgba: PipelineSlot,
     a8: PipelineSlot,
     sdf: PipelineSlot,
 }
@@ -2150,6 +2181,7 @@ impl SurfaceMsaaPrograms {
             DrawPipelineKey::GlyphA8 => self.glyph_a8.get(),
             DrawPipelineKey::GlyphSdf => self.glyph_sdf.get(),
             DrawPipelineKey::Rgba => self.rgba.get(),
+            DrawPipelineKey::ImageMeshRgba => self.image_mesh_rgba.get(),
             DrawPipelineKey::A8 => self.a8.get(),
             DrawPipelineKey::Sdf => self.sdf.get(),
             DrawPipelineKey::Effect => None,
@@ -2247,12 +2279,46 @@ impl BrowserRenderer {
       profile: BrowserRendererPipelineProfile,
    ) -> Result<Self, api::RenderError>
    {
+      Self::from_canvas_webgpu_with_sdr_compositing(canvas, profile, api::SdrCompositing::Linear).await
+   }
+
+   /// Creates a WebGPU renderer whose SDR source-over blend space is fixed for its
+   /// lifetime, like `MetalRenderer::new_with_config_and_sdr_compositing`.
+   ///
+   /// `Linear` (the default of every other constructor) renders through the canvas's
+   /// sRGB view and blends in linear light. `SrgbSourceOver` renders to the canvas's
+   /// unorm view and encodes each source to sRGB before blending, as CSS does, so
+   /// `Color::from_srgba8` values and sRGB images reproduce their exact bytes.
+   pub async fn from_canvas_webgpu_with_sdr_compositing(
+      canvas: HtmlCanvasElement,
+      profile: BrowserRendererPipelineProfile,
+      compositing: api::SdrCompositing,
+   ) -> Result<Self, api::RenderError>
+   {
       if !browser_webgpu_present()
       {
          return Err(api::RenderError::Unsupported("webgpu unavailable"));
       }
-      let inner = WebGpuRenderer::from_canvas_with_profile(canvas, profile).await?;
+      let inner =
+         WebGpuRenderer::from_canvas_with_profile_and_sdr_compositing(canvas, profile, compositing).await?;
       Ok(Self { inner })
+   }
+
+   /// Canvas-id form of [`Self::from_canvas_webgpu_with_sdr_compositing`].
+   pub async fn from_canvas_id_webgpu_with_sdr_compositing(
+      id: &str,
+      profile: BrowserRendererPipelineProfile,
+      compositing: api::SdrCompositing,
+   ) -> Result<Self, api::RenderError>
+   {
+      Self::from_canvas_webgpu_with_sdr_compositing(canvas_by_id(id)?, profile, compositing).await
+   }
+
+   /// SDR blend space selected at construction.
+   #[must_use]
+   pub fn sdr_compositing(&self) -> api::SdrCompositing
+   {
+      self.inner.sdr_compositing
    }
 
     #[must_use]
@@ -2710,6 +2776,7 @@ pub struct WebGpuRenderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     color_format: wgpu::TextureFormat,
+    sdr_compositing: api::SdrCompositing,
     pipeline_profile: BrowserRendererPipelineProfile,
     pipeline_profile_violation: Option<&'static str>,
     programs: GpuPrograms,
@@ -3149,6 +3216,19 @@ impl WebGpuRenderer {
         canvas: HtmlCanvasElement,
         pipeline_profile: BrowserRendererPipelineProfile,
     ) -> Result<Self, api::RenderError> {
+        Self::from_canvas_with_profile_and_sdr_compositing(
+            canvas,
+            pipeline_profile,
+            api::SdrCompositing::Linear,
+        )
+        .await
+    }
+
+    pub async fn from_canvas_with_profile_and_sdr_compositing(
+        canvas: HtmlCanvasElement,
+        pipeline_profile: BrowserRendererPipelineProfile,
+        sdr_compositing: api::SdrCompositing,
+    ) -> Result<Self, api::RenderError> {
         let device_session = BrowserWebGpuDeviceSessionLease::acquire().await?;
         let instance = browser_webgpu_instance();
         let surface = instance
@@ -3218,10 +3298,16 @@ impl WebGpuRenderer {
         config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         config.desired_maximum_frame_latency = 1;
         config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-        // Canvas storage uses the browser's preferred format. Its sRGB view
-        // accepts the renderer's linear RGB, blends in linear light, and encodes
-        // the displayed color on attachment write, just like Metal's SDR target.
-        let color_format = config.format.add_srgb_suffix();
+        // Canvas storage uses the browser's preferred format. With `Linear`, its
+        // sRGB view accepts the renderer's linear RGB, blends in linear light, and
+        // encodes the displayed color on attachment write, just like Metal's SDR
+        // target. `SrgbSourceOver` renders to the unorm view instead; the shaders
+        // encode each source so source-over happens in the sRGB domain.
+        let color_format = match sdr_compositing
+        {
+           api::SdrCompositing::Linear => config.format.add_srgb_suffix(),
+           api::SdrCompositing::SrgbSourceOver => config.format.remove_srgb_suffix(),
+        };
         if color_format != config.format
         {
            config.view_formats.push(color_format);
@@ -3238,6 +3324,7 @@ impl WebGpuRenderer {
         let programs = create_programs(
             &device,
             color_format,
+            sdr_compositing,
             packed_id_mask_fields,
             pipeline_profile,
             surface_msaa_supported,
@@ -3293,6 +3380,7 @@ impl WebGpuRenderer {
             queue,
             config,
             color_format,
+            sdr_compositing,
             pipeline_profile,
             pipeline_profile_violation: None,
             programs,
@@ -3532,7 +3620,11 @@ impl WebGpuRenderer {
         let Some(tight_len) = (tight_row as usize).checked_mul(height as usize) else {
             return api::ImageHandle(0);
         };
-        let result = if !mipmapped && row_bytes == tight_row as usize && data.len() >= tight_len {
+        let result = if !mipmapped
+            && row_bytes == tight_row as usize
+            && data.len() >= tight_len
+            && rgba8_pixels_opaque(&data[..tight_len])
+        {
             self.push_image_with_format(
                 width,
                 height,
@@ -3542,9 +3634,10 @@ impl WebGpuRenderer {
                 format,
             )
         } else {
-            let Some(rgba) = copy_rgba_rows(width, height, data, row_bytes) else {
+            let Some(mut rgba) = copy_rgba_rows(width, height, data, row_bytes) else {
                 return api::ImageHandle(0);
             };
+            api::premultiply_srgba8_in_place(&mut rgba);
             if mipmapped {
                 self.push_mipmapped_rgba_image(width, height, rgba, format)
             } else {
@@ -4615,8 +4708,9 @@ impl WebGpuRenderer {
         data: &[u8],
         row_bytes: usize,
     ) -> Result<api::ImageHandle, api::RenderError> {
-        let rgba = copy_rgba_rows(width, height, data, row_bytes)
+        let mut rgba = copy_rgba_rows(width, height, data, row_bytes)
             .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))?;
+        api::premultiply_srgba8_in_place(&mut rgba);
         self.push_image(
             width,
             height,
@@ -4778,6 +4872,7 @@ impl WebGpuRenderer {
             let grew =
                 copy_rgba_rows_into(&mut self.image_upload_scratch, width, height, data, row_bytes)
                     .ok_or(api::RenderError::InvalidOperation("invalid rgba update rows"))?;
+            api::premultiply_srgba8_in_place(&mut self.image_upload_scratch);
             self.record_image_upload_scratch(grew);
             return self.update_image_from_upload_scratch(
                 handle,
@@ -4788,8 +4883,9 @@ impl WebGpuRenderer {
                 GpuImageKind::Rgba,
             );
         }
-        let rgba = copy_rgba_rows(width, height, data, row_bytes)
+        let mut rgba = copy_rgba_rows(width, height, data, row_bytes)
             .ok_or(api::RenderError::InvalidOperation("invalid rgba update rows"))?;
+        api::premultiply_srgba8_in_place(&mut rgba);
         self.record_image_upload_temp(rgba.len(), 1);
         self.update_image(handle, x, y, width, height, GpuImageKind::Rgba, &rgba)
     }
@@ -4810,7 +4906,10 @@ impl WebGpuRenderer {
         let tight_len = (tight_row as usize)
             .checked_mul(height as usize)
             .ok_or(api::RenderError::InvalidOperation("invalid rgba append size"))?;
-        if row_bytes == tight_row as usize && data.len() >= tight_len {
+        if row_bytes == tight_row as usize
+            && data.len() >= tight_len
+            && rgba8_pixels_opaque(&data[..tight_len])
+        {
             let image = image_for_update(
                 &self.images,
                 handle,
@@ -4841,6 +4940,7 @@ impl WebGpuRenderer {
             row_bytes,
         )
         .ok_or(api::RenderError::InvalidOperation("invalid rgba append rows"))?;
+        api::premultiply_srgba8_in_place(&mut self.image_upload_scratch);
         self.record_image_upload_scratch(grew);
         let image = image_for_update(
             &self.images,
@@ -8587,6 +8687,7 @@ impl WebGpuRenderer
          DrawPipelineKey::GlyphA8 => self.programs.glyph_a8_pipeline.get(),
          DrawPipelineKey::GlyphSdf => self.programs.glyph_sdf_pipeline.get(),
          DrawPipelineKey::Rgba => self.programs.rgba_pipeline.get(),
+         DrawPipelineKey::ImageMeshRgba => self.programs.image_mesh_rgba_pipeline.get(),
          DrawPipelineKey::A8 => self.programs.a8_pipeline.get(),
          DrawPipelineKey::Sdf => self.programs.sdf_pipeline.get(),
          DrawPipelineKey::Effect => self.programs.effect_pipeline.get(),
@@ -8608,7 +8709,8 @@ impl WebGpuRenderer
          DrawKind::Glyph { kind: GlyphPipelineKind::Rgba, .. } => DrawPipelineKey::GlyphRgba,
          DrawKind::Glyph { kind: GlyphPipelineKind::A8, .. } => DrawPipelineKey::GlyphA8,
          DrawKind::Glyph { kind: GlyphPipelineKind::Sdf, .. } => DrawPipelineKey::GlyphSdf,
-         DrawKind::Rgba { .. } | DrawKind::Layer { .. } => DrawPipelineKey::Rgba,
+         DrawKind::Rgba { .. } => DrawPipelineKey::ImageMeshRgba,
+         DrawKind::Layer { .. } => DrawPipelineKey::Rgba,
          DrawKind::A8 { .. } => DrawPipelineKey::A8,
          DrawKind::Sdf { .. } => DrawPipelineKey::Sdf,
          DrawKind::Backdrop { .. } => DrawPipelineKey::Effect,
@@ -10130,8 +10232,10 @@ impl WebGpuRenderer {
         if !self.scene3d_draws.is_empty() && bind_group.is_none() {
             return;
         }
-        let clear =
-            self.scene3d_clear_color.unwrap_or_else(|| api::Color::rgba(0.0, 0.0, 0.0, 0.0));
+        let clear = color_for_output(
+            self.scene3d_clear_color.unwrap_or_else(|| api::Color::rgba(0.0, 0.0, 0.0, 0.0)),
+            self.sdr_compositing,
+        );
         let depth_ops = if self.scene3d_clear_depth {
             wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }
         } else {
@@ -10573,7 +10677,7 @@ impl WebGpuRenderer {
             }
             DrawKind::Rgba { image } => {
                 self.image(api::ImageHandle(image))?;
-                (DrawPipelineKey::Rgba, DrawBindKey::Texture { image })
+                (DrawPipelineKey::ImageMeshRgba, DrawBindKey::Texture { image })
             }
             DrawKind::A8 { image } => {
                 self.image(api::ImageHandle(image))?;
@@ -10823,7 +10927,7 @@ impl WebGpuRenderer {
                         pass.set_pipeline(pipeline);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                     }
-                    DrawPipelineKey::Rgba => {
+                    DrawPipelineKey::Rgba | DrawPipelineKey::ImageMeshRgba => {
                         let Some(buffer) = vertex_buffer.as_ref() else { continue };
                         pass.set_pipeline(pipeline);
                         pass.set_vertex_buffer(0, buffer.slice(..));
@@ -11135,6 +11239,7 @@ fn create_glyph_pipeline_with_sample_count(
 fn create_programs(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
+    sdr_compositing: api::SdrCompositing,
     packed_id_mask_fields: bool,
     profile: BrowserRendererPipelineProfile,
     surface_msaa_supported: bool,
@@ -11340,19 +11445,19 @@ fn create_programs(
     let shader = profile.has_draw_pipelines().then(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide-webgpu-shader"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(color_output_wgsl(sdr_compositing, WGSL).into()),
         })
     });
     let scene3d_shader = profile.has_scene3d_pipelines().then(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide-webgpu-scene3d-shader"),
-            source: wgpu::ShaderSource::Wgsl(SCENE3D_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(color_output_wgsl(sdr_compositing, SCENE3D_WGSL).into()),
         })
     });
     let id_mask_shader = profile.includes_id_mask_compositor().then(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide-webgpu-id-mask-shader"),
-            source: wgpu::ShaderSource::Wgsl(ID_MASK_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(color_output_wgsl(sdr_compositing, ID_MASK_WGSL).into()),
         })
     });
     let id_mask_field_shader = profile.includes_id_mask_compositor().then(|| {
@@ -11445,7 +11550,7 @@ fn create_programs(
             &image_vertex_layouts,
             &draw_color_target,
             "vs_image_instance",
-            "fs_rgba",
+            "fs_image_rgba",
             "oxide-webgpu-image-rgba",
         ),
     );
@@ -11490,7 +11595,7 @@ fn create_programs(
             &nine_slice_vertex_layouts,
             &draw_color_target,
             "vs_nine_slice_instance",
-            "fs_rgba",
+            "fs_image_rgba",
             "oxide-webgpu-nine-slice-rgba",
         ),
     );
@@ -11563,7 +11668,7 @@ fn create_programs(
             &texture_pipeline_layout,
             &glyph_vertex_layouts,
             &draw_color_target,
-            "fs_rgba",
+            "fs_image_rgba",
             "oxide-webgpu-glyph-rgba",
         ),
     );
@@ -11603,6 +11708,18 @@ fn create_programs(
             &draw_vertex_layout,
             &draw_color_target,
             "fs_rgba",
+        ),
+    );
+    let image_mesh_rgba_pipeline = PipelineSlot::create_with(
+        profile.contains_draw(BrowserDrawPipeline::ImageMeshRgba),
+        shader.as_ref(),
+        |shader| create_pipeline(
+            device,
+            shader,
+            &texture_pipeline_layout,
+            &draw_vertex_layout,
+            &draw_color_target,
+            "fs_image_rgba",
         ),
     );
     let a8_pipeline = PipelineSlot::create_with(
@@ -11824,16 +11941,17 @@ fn create_programs(
     let surface_msaa = surface_msaa_supported.then(|| SurfaceMsaaPrograms {
         solid: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::Solid), shader.as_ref(), |shader| create_pipeline_with_sample_count(device, shader, &solid_pipeline_layout, &draw_vertex_layout, &draw_color_target, "fs_solid", 4)),
         rrect: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::RRect), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &solid_pipeline_layout, &rrect_vertex_layouts, &draw_color_target, "vs_rrect", "fs_rrect", "oxide-webgpu-rrect-msaa4x", 4)),
-        image_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::ImageRgba), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &image_vertex_layouts, &draw_color_target, "vs_image_instance", "fs_rgba", "oxide-webgpu-image-rgba-msaa4x", 4)),
+        image_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::ImageRgba), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &image_vertex_layouts, &draw_color_target, "vs_image_instance", "fs_image_rgba", "oxide-webgpu-image-rgba-msaa4x", 4)),
         image_a8: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::ImageA8), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &image_vertex_layouts, &draw_color_target, "vs_image_instance", "fs_a8", "oxide-webgpu-image-a8-msaa4x", 4)),
-        nine_slice_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::NineSliceRgba), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &nine_slice_vertex_layouts, &draw_color_target, "vs_nine_slice_instance", "fs_rgba", "oxide-webgpu-nine-slice-rgba-msaa4x", 4)),
+        nine_slice_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::NineSliceRgba), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &nine_slice_vertex_layouts, &draw_color_target, "vs_nine_slice_instance", "fs_image_rgba", "oxide-webgpu-nine-slice-rgba-msaa4x", 4)),
         nine_slice_a8: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::NineSliceA8), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &nine_slice_vertex_layouts, &draw_color_target, "vs_nine_slice_instance", "fs_a8", "oxide-webgpu-nine-slice-a8-msaa4x", 4)),
         spinner: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::Spinner), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &solid_pipeline_layout, &spinner_vertex_layouts, &draw_color_target, "vs_spinner_instance", "fs_rrect", "oxide-webgpu-spinner-msaa4x", 4)),
         neon_marker: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::NeonMarker), shader.as_ref(), |shader| create_instanced_pipeline_with_sample_count(device, shader, &solid_pipeline_layout, &neon_marker_vertex_layouts, &draw_color_target, "vs_neon_marker_instance", "fs_neon_marker", "oxide-webgpu-neon-marker-msaa4x", 4)),
-        glyph_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::GlyphRgba), shader.as_ref(), |shader| create_glyph_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &glyph_vertex_layouts, &draw_color_target, "fs_rgba", "oxide-webgpu-glyph-rgba-msaa4x", 4)),
+        glyph_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::GlyphRgba), shader.as_ref(), |shader| create_glyph_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &glyph_vertex_layouts, &draw_color_target, "fs_image_rgba", "oxide-webgpu-glyph-rgba-msaa4x", 4)),
         glyph_a8: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::GlyphA8), shader.as_ref(), |shader| create_glyph_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &glyph_vertex_layouts, &draw_color_target, "fs_a8", "oxide-webgpu-glyph-a8-msaa4x", 4)),
         glyph_sdf: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::GlyphSdf), shader.as_ref(), |shader| create_glyph_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &glyph_vertex_layouts, &draw_color_target, "fs_sdf", "oxide-webgpu-glyph-sdf-msaa4x", 4)),
         rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::Rgba), shader.as_ref(), |shader| create_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &draw_vertex_layout, &draw_color_target, "fs_rgba", 4)),
+        image_mesh_rgba: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::ImageMeshRgba), shader.as_ref(), |shader| create_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &draw_vertex_layout, &draw_color_target, "fs_image_rgba", 4)),
         a8: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::A8), shader.as_ref(), |shader| create_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &draw_vertex_layout, &draw_color_target, "fs_a8", 4)),
         sdf: PipelineSlot::create_with(profile.contains_draw(BrowserDrawPipeline::Sdf), shader.as_ref(), |shader| create_pipeline_with_sample_count(device, shader, &texture_pipeline_layout, &draw_vertex_layout, &draw_color_target, "fs_sdf", 4)),
     });
@@ -11861,6 +11979,7 @@ fn create_programs(
         glyph_a8_pipeline,
         glyph_sdf_pipeline,
         rgba_pipeline,
+        image_mesh_rgba_pipeline,
         a8_pipeline,
         sdf_pipeline,
         effect_pipeline,
@@ -14153,6 +14272,68 @@ fn write_u32(out: &mut [u8], offset: &mut usize, value: u32) {
     *offset += 4;
 }
 
+/// Shared color-output helpers, mirroring Metal's `color_output.h`. Renderer colors
+/// and sampled sRGB image textures are linear. With `SdrCompositing::Linear` the
+/// pipelines write them to an sRGB view, which encodes after linear blending.
+/// `SrgbSourceOver` modules are specialized once at renderer creation to encode
+/// each source to sRGB and blend on the canvas's unorm view, as UIKit and CSS do.
+/// Alpha is always linear.
+const COLOR_OUTPUT_WGSL: &str = r#"
+fn oxide_linear_to_srgb(value: f32) -> f32 {
+   let magnitude = abs(value);
+   let encoded = select(1.055 * pow(magnitude, 1.0 / 2.4) - 0.055, magnitude * 12.92, magnitude <= 0.0031308);
+   return select(-encoded, encoded, value >= 0.0);
+}
+
+fn oxide_srgb_to_linear(value: f32) -> f32 {
+   let magnitude = abs(value);
+   let linear = select(pow((magnitude + 0.055) / 1.055, 2.4), magnitude / 12.92, magnitude <= 0.04045);
+   return select(-linear, linear, value >= 0.0);
+}
+
+// RGBA image storage is premultiplied in linear light before filtering.
+fn straight_image_sample(color: vec4<f32>) -> vec4<f32> {
+   if (color.a > 1e-6) {
+      return vec4<f32>(color.rgb / color.a, color.a);
+   }
+   return vec4<f32>(0.0, 0.0, 0.0, color.a);
+}
+
+fn source_to_output(color: vec4<f32>) -> vec4<f32> {
+   if (OXIDE_SRGB_COMPOSITING) {
+      return vec4<f32>(
+         oxide_linear_to_srgb(color.r),
+         oxide_linear_to_srgb(color.g),
+         oxide_linear_to_srgb(color.b),
+         color.a,
+      );
+   }
+   return color;
+}
+
+// Effects sample output-domain render targets, but material and tint arithmetic
+// keeps its linear-input contract before returning to the selected output space.
+fn output_to_source(color: vec4<f32>) -> vec4<f32> {
+   if (OXIDE_SRGB_COMPOSITING) {
+      return vec4<f32>(
+         oxide_srgb_to_linear(color.r),
+         oxide_srgb_to_linear(color.g),
+         oxide_srgb_to_linear(color.b),
+         color.a,
+      );
+   }
+   return color;
+}
+"#;
+
+/// Prefixes a color-producing WGSL module with the selected output-domain constant
+/// and helpers. Runs only while programs are created, never in the frame loop.
+fn color_output_wgsl(compositing: api::SdrCompositing, body: &str) -> String
+{
+   let srgb = compositing == api::SdrCompositing::SrgbSourceOver;
+   format!("const OXIDE_SRGB_COMPOSITING: bool = {srgb};\n{COLOR_OUTPUT_WGSL}{body}")
+}
+
 const WGSL: &str = r#"
 struct Viewport {
    size_origin: vec4<f32>,
@@ -14406,7 +14587,7 @@ fn fs_neon_marker(input: NeonMarkerOut) -> @location(0) vec4<f32> {
    if (distance <= input.shape.x) {
       let edge = clamp(distance / max(input.shape.x, 0.001), 0.0, 1.0);
       let core_alpha = input.core_color.a * (1.0 - edge * 0.08);
-      return vec4<f32>(input.core_color.rgb, core_alpha);
+      return source_to_output(vec4<f32>(input.core_color.rgb, core_alpha));
    }
    let ring_width = max(input.shape.z, 0.001);
    let ring_alpha = clamp(1.0 - abs(distance - input.shape.y) / ring_width, 0.0, 1.0)
@@ -14417,7 +14598,7 @@ fn fs_neon_marker(input: NeonMarkerOut) -> @location(0) vec4<f32> {
    if (marker_alpha <= 0.001) {
       return vec4<f32>(0.0);
    }
-   return vec4<f32>(input.ring_color.rgb, clamp(marker_alpha, 0.0, 1.0));
+   return source_to_output(vec4<f32>(input.ring_color.rgb, clamp(marker_alpha, 0.0, 1.0)));
 }
 
 @vertex
@@ -14460,23 +14641,34 @@ fn fs_rrect(input: RRectOut) -> @location(0) vec4<f32> {
    if coverage <= 0.0 {
       discard;
    }
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
 fn fs_solid(input: VertexOut) -> @location(0) vec4<f32> {
-   return input.color;
+   return source_to_output(input.color);
 }
 
+// Retained layers and scene targets already hold output-domain color, so their
+// composite passes samples through unchanged in either SDR compositing mode.
 @fragment
 fn fs_rgba(input: VertexOut) -> @location(0) vec4<f32> {
    return textureSample(source_tex, source_sampler, input.uv) * input.color;
 }
 
+// RGBA images store premultiplied linear light in sRGB textures. Unpremultiply
+// after filtering, apply tint and opacity in linear light, then encode for the
+// selected output domain.
+@fragment
+fn fs_image_rgba(input: VertexOut) -> @location(0) vec4<f32> {
+   let color = straight_image_sample(textureSample(source_tex, source_sampler, input.uv));
+   return source_to_output(vec4<f32>(color.rgb * input.color.rgb, color.a * input.color.a));
+}
+
 @fragment
 fn fs_a8(input: VertexOut) -> @location(0) vec4<f32> {
    let coverage = textureSample(source_tex, source_sampler, input.uv).r;
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
@@ -14484,7 +14676,7 @@ fn fs_sdf(input: VertexOut) -> @location(0) vec4<f32> {
    let distance = textureSample(source_tex, source_sampler, input.uv).r;
    let width = max(fwidth(distance), 0.001);
    let coverage = smoothstep(0.5 - width, 0.5 + width, distance);
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
@@ -14501,8 +14693,10 @@ fn fs_backdrop(input: VertexOut) -> @location(0) vec4<f32> {
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x,  step.y)) * 0.035135;
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>( step.x, -step.y)) * 0.035135;
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, -step.y)) * 0.035135;
+   // The blur reads an output-domain target; the tint mix keeps its linear contract.
+   color = output_to_source(color);
    let tint = input.color;
-   return vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a));
+   return source_to_output(vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a)));
 }
 "#;
 
@@ -14538,7 +14732,7 @@ fn vs_scene3d_color(
 
 @fragment
 fn fs_scene3d_color(input: Scene3dColorVertexOut) -> @location(0) vec4<f32> {
-   return input.color;
+   return source_to_output(input.color);
 }
 "#;
 
@@ -14936,8 +15130,7 @@ fn gaussian_alpha(distance_mask_px: f32, mask_scale: f32, sigma_px: f32, max_alp
    return clamp(max_alpha * exp(-(distance_px * distance_px) / (2.0 * sigma * sigma)), 0.0, 1.0);
 }
 
-@fragment
-fn fs_id_mask_compositor(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
+fn id_mask_compositor_color(input: IdMaskCompositorRaster) -> vec4<f32> {
    let mask_size = max(compositor_params.mask_size_scale_alpha.xy, vec2<f32>(1.0, 1.0));
    let size = vec2<u32>(u32(mask_size.x), u32(mask_size.y));
    let p = vec2<i32>(clamp(input.pos_mask, vec2<f32>(0.0, 0.0), mask_size - vec2<f32>(1.0, 1.0)));
@@ -15019,8 +15212,7 @@ fn fs_id_mask_compositor(input: IdMaskCompositorRaster) -> @location(0) vec4<f32
    return vec4<f32>(fill, 0.96);
 }
 
-@fragment
-fn fs_id_mask_compositor_packed(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
+fn id_mask_compositor_packed_color(input: IdMaskCompositorRaster) -> vec4<f32> {
    let mask_size = max(compositor_params.mask_size_scale_alpha.xy, vec2<f32>(1.0, 1.0));
    let size = vec2<u32>(u32(mask_size.x), u32(mask_size.y));
    let p = vec2<i32>(clamp(input.pos_mask, vec2<f32>(0.0, 0.0), mask_size - vec2<f32>(1.0, 1.0)));
@@ -15107,5 +15299,16 @@ fn fs_id_mask_compositor_packed(input: IdMaskCompositorRaster) -> @location(0) v
    }
 
    return vec4<f32>(fill, 0.96);
+}
+
+// Every compositor color is a linear source color; encode it for the output domain.
+@fragment
+fn fs_id_mask_compositor(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
+   return source_to_output(id_mask_compositor_color(input));
+}
+
+@fragment
+fn fs_id_mask_compositor_packed(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
+   return source_to_output(id_mask_compositor_packed_color(input));
 }
 "#;

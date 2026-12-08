@@ -178,6 +178,84 @@ impl Color {
     }
 }
 
+/// SDR source-over blend space, selected once when a renderer is created.
+///
+/// CPU [`Color`] values and uploaded sRGB images keep their linear contracts in
+/// both modes; alpha is never gamma encoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SdrCompositing
+{
+   /// Blend linear light and encode the final display color (the existing default).
+   #[default]
+   Linear,
+   /// Encode each source to sRGB before blending, as conventional UIKit UI and
+   /// CSS do. Requires an 8-bit unorm SDR target; incompatible with HDR output.
+   SrgbSourceOver,
+}
+
+fn srgb8_to_linear(value: u8) -> f32
+{
+   let value = value as f32 / 255.0;
+   if value <= 0.04045 {value / 12.92}
+   else {((value + 0.055) / 1.055).powf(2.4)}
+}
+
+fn linear_to_srgb8(value: f32) -> u8
+{
+   let value = value.clamp(0.0, 1.0);
+   let encoded = if value <= 0.0031308 {value * 12.92}
+      else {1.055 * value.powf(1.0 / 2.4) - 0.055};
+   (encoded * 255.0).round() as u8
+}
+
+/// Exact `[alpha][channel]` table for `linear_to_srgb8(srgb8_to_linear(channel) * alpha / 255)`,
+/// built once from the scalar conversion so table lookups stay bit-identical to it.
+fn premultiply_srgb8_table() -> &'static [[u8; 256]; 256]
+{
+   static TABLE: std::sync::OnceLock<Box<[[u8; 256]; 256]>> = std::sync::OnceLock::new();
+   TABLE.get_or_init(|| {
+      let mut linear = [0.0_f32; 256];
+      for (channel, value) in linear.iter_mut().enumerate()
+      {
+         *value = srgb8_to_linear(channel as u8);
+      }
+      let mut table = Box::new([[0_u8; 256]; 256]);
+      for (alpha, row) in table.iter_mut().enumerate()
+      {
+         let alpha = alpha as f32 / 255.0;
+         for (channel, value) in row.iter_mut().enumerate()
+         {
+            *value = linear_to_srgb8(linear[channel] * alpha);
+         }
+      }
+      table
+   })
+}
+
+/// Converts tightly packed straight-alpha sRGBA8 pixels in place into the renderer
+/// RGBA image contract: premultiplied linear-light color encoded for an sRGB texture.
+/// This makes hardware linear filtering alpha-safe. Opaque and fully transparent
+/// pixels never touch the table; trailing bytes that do not form a pixel are left as is.
+pub fn premultiply_srgba8_in_place(pixels: &mut [u8])
+{
+   let mut table = None;
+   for pixel in pixels.chunks_exact_mut(4)
+   {
+      match pixel[3]
+      {
+         0 => pixel[.. 3].fill(0),
+         255 => {}
+         alpha =>
+         {
+            let row = &table.get_or_insert_with(premultiply_srgb8_table)[alpha as usize];
+            pixel[0] = row[pixel[0] as usize];
+            pixel[1] = row[pixel[1] as usize];
+            pixel[2] = row[pixel[2] as usize];
+         }
+      }
+   }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VisualEffect {
     UIKitDark,

@@ -10,6 +10,10 @@ Consumes renderer-api values and lowers generic 2D geometry through `packed_geom
 
 Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of the browser's preferred 8-bit surface format. Scene3D, overlays, retained color layers, and MSAA resolve targets use the same color format so blending takes place in linear light. The attachment encodes RGB on write. Alpha stays linear.
 
+`SdrCompositing` is fixed at construction, as on Metal. `Linear` (the default) uses the sRGB view above. `BrowserRenderer::from_canvas_webgpu_with_sdr_compositing(canvas, profile, SdrCompositing::SrgbSourceOver)` (or the canvas-id form) uses the unorm view instead: shader modules are specialized once to encode each source to sRGB before blending, so source-over happens in the sRGB domain as in CSS and UIKit. Retained layers and scene targets keep output-domain color and pass through unchanged; backdrop effects decode their samples before the linear tint mix and re-encode. Scene3D clear colors are encoded on the CPU.
+
+RGBA images follow Metal's contract: straight sRGBA8 bytes become premultiplied linear light in an `Rgba8UnormSrgb` texture through the shared `api::premultiply_srgba8_in_place` table. Opaque uploads skip the converted copy. Image, nine-slice, RGBA glyph, and `ImageMeshRgba` pipelines unpremultiply after filtering. A8 images are unchanged. `scripts/check_webgpu_browser_golden.mjs --target srgb-compositing --width 256 --height 256 [--sdr-compositing linear]` checks exact brand-pink, blend, image, ramp, and retained-layer bytes in either mode.
+
 The default product build contains ordinary renderer counters but no diagnostic allocator snapshots, CPU submit timing, memory scans, timestamp feature requests, query set, resolve buffer, or 48-slot readback ring. `diagnostic-instrumentation` restores that measurement path without changing rendering semantics.
 
 ## Entry points list

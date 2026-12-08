@@ -789,18 +789,9 @@ fn build_init_stage<T>(
 
 const DEFAULT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
 
-/// SDR source-over blend space. CPU Color values and uploaded sRGB images keep
-/// their existing contracts in both modes; alpha is never gamma encoded.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SdrCompositing
-{
-   /// Blend linear light and encode the final display color (the existing default).
-   #[default]
-   Linear,
-   /// Encode each source to sRGB before blending, as conventional UIKit UI does.
-   /// Requires a BGRA8Unorm drawable; incompatible with HDR output.
-   SrgbSourceOver,
-}
+/// SDR source-over blend space, shared with the WebGPU renderer. `SrgbSourceOver`
+/// requires a BGRA8Unorm drawable on Metal.
+pub use api::SdrCompositing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalRendererConfig {
@@ -1041,6 +1032,7 @@ fn checked_rgba8_layout(w: u32, h: u32, data_len: usize, row_bytes: usize) -> Op
    Some(bytes_per_row)
 }
 
+#[cfg(test)]
 fn srgb8_to_linear(value: u8) -> f32
 {
    let value = value as f32 / 255.0;
@@ -1048,6 +1040,7 @@ fn srgb8_to_linear(value: u8) -> f32
    else {((value + 0.055) / 1.055).powf(2.4)}
 }
 
+#[cfg(test)]
 fn linear_to_srgb8(value: f32) -> u8
 {
    let value = value.clamp(0.0, 1.0);
@@ -1056,57 +1049,18 @@ fn linear_to_srgb8(value: f32) -> u8
    (encoded * 255.0).round() as u8
 }
 
-/// Exact `[alpha][channel]` table for `linear_to_srgb8(srgb8_to_linear(channel) * alpha / 255)`,
-/// built once from the scalar conversion so table lookups stay bit-identical to it.
-fn premultiply_srgb8_table() -> &'static [[u8; 256]; 256]
-{
-   static TABLE: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
-   TABLE.get_or_init(|| {
-      let mut linear = [0.0_f32; 256];
-      for (channel, value) in linear.iter_mut().enumerate()
-      {
-         *value = srgb8_to_linear(channel as u8);
-      }
-      let mut table = Box::new([[0_u8; 256]; 256]);
-      for (alpha, row) in table.iter_mut().enumerate()
-      {
-         let alpha = alpha as f32 / 255.0;
-         for (channel, value) in row.iter_mut().enumerate()
-         {
-            *value = linear_to_srgb8(linear[channel] * alpha);
-         }
-      }
-      table
-   })
-}
-
 /// Converts straight-alpha sRGBA8 source pixels into premultiplied linear-light
 /// color encoded for an sRGB texture. This makes hardware linear filtering alpha-safe.
+/// The table is shared with the WebGPU renderer through `api::premultiply_srgba8_in_place`.
 fn premultiplied_srgba8(data: &[u8], w: u32, h: u32, bytes_per_row: usize) -> Vec<u8>
 {
-   let mut table = None;
    let mut output = vec![0; bytes_per_row.saturating_mul(h as usize)];
    for row in 0 .. h as usize
    {
       let offset = row * bytes_per_row;
       let available = data.len().saturating_sub(offset).min(bytes_per_row);
       output[offset .. offset + available].copy_from_slice(&data[offset .. offset + available]);
-      for pixel in 0 .. w as usize
-      {
-         let index = offset + pixel * 4;
-         match data[index + 3]
-         {
-            0 => output[index .. index + 3].fill(0),
-            255 => output[index .. index + 3].copy_from_slice(&data[index .. index + 3]),
-            alpha =>
-            {
-               let row = &table.get_or_insert_with(premultiply_srgb8_table)[alpha as usize];
-               output[index] = row[data[index] as usize];
-               output[index + 1] = row[data[index + 1] as usize];
-               output[index + 2] = row[data[index + 2] as usize];
-            }
-         }
-      }
+      api::premultiply_srgba8_in_place(&mut output[offset .. offset + w as usize * 4]);
    }
    output
 }

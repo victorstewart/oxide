@@ -1,4 +1,4 @@
-use oxide_renderer_api::Color;
+use oxide_renderer_api::{premultiply_srgba8_in_place, Color};
 
 fn assert_close(actual: f32, expected: f32)
 {
@@ -56,4 +56,39 @@ fn rgba_remains_linear_and_pack_rgba8_is_unchanged()
 
    assert_eq!(color, Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 });
    assert_eq!(color.pack_rgba8(), 0xFFBF_8040);
+}
+
+#[test]
+fn premultiply_srgba8_in_place_matches_scalar_linear_premultiplication()
+{
+   let decode = |value: u8| {
+      let value = value as f32 / 255.0;
+      if value <= 0.04045 {value / 12.92} else {((value + 0.055) / 1.055).powf(2.4)}
+   };
+   let encode = |value: f32| {
+      let encoded = if value <= 0.0031308 {value * 12.92} else {1.055 * value.powf(1.0 / 2.4) - 0.055};
+      (encoded * 255.0).round() as u8
+   };
+   let mut pixels = Vec::with_capacity(256 * 4 * 3 + 2);
+   for alpha in [0_u8, 128, 255]
+   {
+      for channel in 0 ..= 255_u8
+      {
+         pixels.extend_from_slice(&[channel, 255 - channel, channel / 2, alpha]);
+      }
+   }
+   pixels.extend_from_slice(&[7, 9]);
+   let source = pixels.clone();
+   premultiply_srgba8_in_place(&mut pixels);
+
+   for (output, input) in pixels.chunks_exact(4).zip(source.chunks_exact(4))
+   {
+      let alpha = input[3] as f32 / 255.0;
+      assert_eq!(output[3], input[3]);
+      for index in 0 .. 3
+      {
+         assert_eq!(output[index], encode(decode(input[index]) * alpha), "{input:?}");
+      }
+   }
+   assert_eq!(&pixels[pixels.len() - 2 ..], &[7, 9]);
 }
