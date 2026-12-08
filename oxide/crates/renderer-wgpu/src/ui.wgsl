@@ -37,7 +37,8 @@ fn vs_main(input: VertexIn) -> VertexOut {
    var out: VertexOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = input.uv;
-   out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
+   let color = oxide_vertex_color(input.color);
+   out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
 }
 
@@ -66,7 +67,8 @@ fn vs_glyph_instance(
    var out: VertexOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = mix(input.uv_rect.xy, input.uv_rect.zw, unit);
-   out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
+   let color = oxide_vertex_color(input.color);
+   out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
 }
 
@@ -193,7 +195,7 @@ fn vs_spinner_instance(
    out.local_px = local_px;
    out.rect_size = rect_size;
    out.radii = vec4<f32>(dot_radius);
-   out.color = vec4<f32>(input.color.rgb, dot_alpha * viewport.translation_opacity.z);
+   out.color = vec4<f32>(oxide_vertex_color(input.color).rgb, dot_alpha * viewport.translation_opacity.z);
    return out;
 }
 
@@ -235,8 +237,8 @@ fn vs_neon_marker_instance(
    out.center = input.center;
    out.shape = input.shape;
    out.alpha = input.alpha;
-   out.core_color = input.core_color;
-   out.ring_color = input.ring_color;
+   out.core_color = oxide_vertex_color(input.core_color);
+   out.ring_color = oxide_vertex_color(input.ring_color);
    return out;
 }
 
@@ -249,7 +251,7 @@ fn fs_neon_marker(input: NeonMarkerOut) -> @location(0) vec4<f32> {
    if (distance <= input.shape.x) {
       let edge = clamp(distance / max(input.shape.x, 0.001), 0.0, 1.0);
       let core_alpha = input.core_color.a * (1.0 - edge * 0.08);
-      return vec4<f32>(input.core_color.rgb, core_alpha);
+      return source_to_output(vec4<f32>(input.core_color.rgb, core_alpha));
    }
    let ring_width = max(input.shape.z, 0.001);
    let ring_alpha = clamp(1.0 - abs(distance - input.shape.y) / ring_width, 0.0, 1.0)
@@ -260,7 +262,7 @@ fn fs_neon_marker(input: NeonMarkerOut) -> @location(0) vec4<f32> {
    if (marker_alpha <= 0.001) {
       return vec4<f32>(0.0);
    }
-   return vec4<f32>(input.ring_color.rgb, clamp(marker_alpha, 0.0, 1.0));
+   return source_to_output(vec4<f32>(input.ring_color.rgb, clamp(marker_alpha, 0.0, 1.0)));
 }
 
 @vertex
@@ -282,7 +284,8 @@ fn vs_rrect(@builtin(vertex_index) vertex_index: u32, input: RRectIn) -> RRectOu
    out.local_px = local_px;
    out.rect_size = input.rect.zw;
    out.radii = input.radii;
-   out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
+   let color = oxide_vertex_color(input.color);
+   out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
 }
 
@@ -301,23 +304,24 @@ fn fs_rrect(input: RRectOut) -> @location(0) vec4<f32> {
    if coverage <= 0.0 {
       discard;
    }
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
 fn fs_solid(input: VertexOut) -> @location(0) vec4<f32> {
-   return input.color;
+   return source_to_output(input.color);
 }
 
 @fragment
 fn fs_rgba(input: VertexOut) -> @location(0) vec4<f32> {
-   return textureSample(source_tex, source_sampler, input.uv) * input.color;
+   let image = straight_image_sample(textureSample(source_tex, source_sampler, input.uv));
+   return source_to_output(vec4<f32>(image.rgb * input.color.rgb, image.a * input.color.a));
 }
 
 @fragment
 fn fs_a8(input: VertexOut) -> @location(0) vec4<f32> {
    let coverage = textureSample(source_tex, source_sampler, input.uv).r;
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
@@ -325,7 +329,7 @@ fn fs_sdf(input: VertexOut) -> @location(0) vec4<f32> {
    let distance = textureSample(source_tex, source_sampler, input.uv).r;
    let width = max(fwidth(distance), 0.001);
    let coverage = smoothstep(0.5 - width, 0.5 + width, distance);
-   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
 }
 
 @fragment
@@ -342,7 +346,8 @@ fn fs_backdrop(input: VertexOut) -> @location(0) vec4<f32> {
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x,  step.y)) * 0.035135;
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>( step.x, -step.y)) * 0.035135;
    color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, -step.y)) * 0.035135;
+   color = output_to_source(color);
    let tint = input.color;
-   return vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a));
+   return source_to_output(vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a)));
 }
 

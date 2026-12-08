@@ -1,4 +1,6 @@
-use oxide_renderer_api::{premultiply_srgba8_in_place, Color};
+use oxide_renderer_api::{
+   color_conformance, linear_rgba8_to_srgba8, premultiply_srgba8_in_place, Color, SdrCompositing,
+};
 
 fn assert_close(actual: f32, expected: f32)
 {
@@ -91,4 +93,47 @@ fn premultiply_srgba8_in_place_matches_scalar_linear_premultiplication()
       }
    }
    assert_eq!(&pixels[pixels.len() - 2 ..], &[7, 9]);
+}
+
+#[test]
+fn pack_srgba8_round_trips_every_srgb_byte_and_keeps_alpha_linear()
+{
+   for value in 0 ..= 255_u8
+   {
+      let packed = Color::from_srgba8(value, value, value, value).pack_srgba8();
+      assert_eq!(packed.to_le_bytes(), [value; 4], "value {value}");
+   }
+   assert_eq!(Color::rgba(f32::NAN, 2.0, -1.0, 0.5).pack_srgba8(), 0x8000_FF00);
+}
+
+#[test]
+fn linear_rgba8_to_srgba8_maps_each_linear_byte_to_its_nearest_srgb_byte()
+{
+   for value in 0 ..= 255_u32
+   {
+      let encoded = linear_rgba8_to_srgba8(value | (value << 8) | (value << 16) | 0x7f00_0000);
+      let expected = Color::rgba(value as f32 / 255.0, 0.0, 0.0, 1.0).pack_srgba8() & 0xff;
+      assert_eq!(encoded & 0xff, expected, "value {value}");
+      assert_eq!(encoded >> 24, 0x7f);
+      assert_eq!((encoded >> 8) & 0xff, expected);
+   }
+}
+
+#[test]
+fn color_conformance_scene_is_complete_and_its_probes_stay_inside_the_frame()
+{
+   assert_eq!(color_conformance::photo_srgba8().len(), (color_conformance::PHOTO_WIDTH * color_conformance::PHOTO_HEIGHT * 4) as usize);
+   assert_eq!(color_conformance::coverage_a8().len(), (color_conformance::COVERAGE_WIDTH * color_conformance::COVERAGE_HEIGHT) as usize);
+   let list = color_conformance::draw_list(oxide_renderer_api::ImageHandle(1), oxide_renderer_api::ImageHandle(2));
+   assert_eq!(list.items.len(), 20);
+   for mode in [SdrCompositing::Linear, SdrCompositing::SrgbSourceOver]
+   {
+      let probes = color_conformance::probes(mode);
+      assert!(probes.iter().all(|probe| probe.x < color_conformance::WIDTH && probe.y < color_conformance::HEIGHT));
+      assert!(probes.iter().any(|probe| probe.expected == [255, 57, 117, 255] && probe.tolerance <= 1));
+   }
+   assert_ne!(
+      color_conformance::golden_file_name(SdrCompositing::Linear),
+      color_conformance::golden_file_name(SdrCompositing::SrgbSourceOver),
+   );
 }

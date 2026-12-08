@@ -12,6 +12,7 @@
 
 use core::fmt;
 
+pub mod color_conformance;
 mod effect_graph;
 mod retained;
 pub mod scene3d;
@@ -176,6 +177,53 @@ impl Color {
             | (channel(self.b) << 16)
             | (channel(self.a) << 24)
     }
+
+   /// Packs clamped channels as `AABBGGRR` with RGB sRGB-encoded and alpha linear.
+   ///
+   /// This is the 8-bit GPU vertex-color form for backends that cannot pass float
+   /// colors per vertex. sRGB bytes keep the precision the final 8-bit target can
+   /// show, so a decoded color matches Metal's float path; linear bytes lose up to
+   /// two output levels in dark channels. Shaders decode RGB with the sRGB transfer.
+   #[inline]
+   #[must_use]
+   pub fn pack_srgba8(self) -> u32
+   {
+      fn encoded(value: f32) -> u32
+      {
+         if value.is_finite() {u32::from(linear_to_srgb8(value))} else {0}
+      }
+      fn linear(value: f32) -> u32
+      {
+         if value.is_finite() {(value.clamp(0.0, 1.0) * 255.0).round() as u32} else {0}
+      }
+
+      encoded(self.r)
+         | (encoded(self.g) << 8)
+         | (encoded(self.b) << 16)
+         | (linear(self.a) << 24)
+   }
+}
+
+/// Re-packs one linear `AABBGGRR` vertex color ([`Vertex::rgba`]) in the
+/// [`Color::pack_srgba8`] form. Each RGB byte maps to the nearest sRGB byte; zero
+/// stays zero, so an inherited-color marker survives the conversion.
+#[inline]
+#[must_use]
+pub fn linear_rgba8_to_srgba8(rgba: u32) -> u32
+{
+   static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+   let table = TABLE.get_or_init(|| {
+      let mut table = [0_u8; 256];
+      for (value, encoded) in table.iter_mut().enumerate()
+      {
+         *encoded = linear_to_srgb8(value as f32 / 255.0);
+      }
+      table
+   });
+   u32::from(table[(rgba & 0xff) as usize])
+      | (u32::from(table[((rgba >> 8) & 0xff) as usize]) << 8)
+      | (u32::from(table[((rgba >> 16) & 0xff) as usize]) << 16)
+      | (rgba & 0xff00_0000)
 }
 
 /// SDR source-over blend space, selected once when a renderer is created.

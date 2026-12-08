@@ -579,6 +579,15 @@
                   await nextAnimationFrame();
                }
             }
+         } else if (captureTarget === "color-conformance") {
+            window.oxideApp = await measureStartup("app_init", () => OxideWebApp.newAsyncWithSdrCompositing("oxide-canvas", sdrCompositing));
+            window.oxideWebGpuAppSnapshot = measureFirstFrame(() => window.oxideApp.render_webgpu_color_conformance_snapshot(captureWidth, captureHeight));
+            console.log("oxide-webgpu-color-conformance-snapshot", window.oxideWebGpuAppSnapshot);
+            if (captureOnly) {
+               for (let frame = 0; frame < 3; frame += 1) {
+                  await nextAnimationFrame();
+               }
+            }
          } else if (captureTarget === "srgb-compositing") {
             window.oxideApp = await measureStartup("app_init", () => OxideWebApp.newAsyncWithSdrCompositing("oxide-canvas", sdrCompositing));
             window.oxideWebGpuAppSnapshot = measureFirstFrame(() => window.oxideApp.render_webgpu_srgb_compositing_snapshot(captureWidth, captureHeight));

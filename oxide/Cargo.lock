@@ -1217,6 +1217,7 @@ dependencies = [
  "js-sys",
  "oxide-image-store",
  "oxide-renderer-api",
+ "oxide-renderer-wgpu",
  "oxide-wasm-alloc-counter",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -1229,6 +1230,7 @@ name = "oxide-renderer-wgpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "naga",
  "oxide-image-store",
  "oxide-renderer-api",
  "pollster",

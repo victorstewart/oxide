@@ -856,7 +856,7 @@ impl SpinnerInstance
          center,
          atom,
          alpha: alpha.min(1.0),
-         rgba: api::Color::rgba(0.15, 0.15, 0.15, 1.0).pack_rgba8(),
+         rgba: api::Color::rgba(0.15, 0.15, 0.15, 1.0).pack_srgba8(),
       })
    }
 }
@@ -921,8 +921,8 @@ impl NeonMarkerInstance
             marker.halo_alpha_max.clamp(0.0, 1.0),
             marker.ring_alpha_max.clamp(0.0, 1.0),
          ],
-         core_rgba: marker.core_color.pack_rgba8(),
-         ring_rgba: marker.ring_color.pack_rgba8(),
+         core_rgba: marker.core_color.pack_srgba8(),
+         ring_rgba: marker.ring_color.pack_srgba8(),
          viewport: [viewport.x, viewport.y, viewport.w, viewport.h],
       })
    }
@@ -6439,10 +6439,11 @@ impl WebGpuRenderer {
                 return;
             }
         } else if vertices.len() == 4 {
+            let inherited = color.pack_srgba8();
             self.scratch_vertices.extend(
                 vertices
                     .iter()
-                    .map(|vertex| gpu_vertex(vertex.x, vertex.y, vertex.u, vertex.v, vertex.rgba, color)),
+                    .map(|vertex| gpu_vertex(vertex.x, vertex.y, vertex.u, vertex.v, vertex.rgba, inherited)),
             );
             self.scratch_indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
         } else {
@@ -13765,7 +13766,7 @@ fn quad_vertices(
     v1: f32,
     color: api::Color,
 ) -> [PackedVertex; 4] {
-    let rgba = color.pack_rgba8();
+    let rgba = color.pack_srgba8();
     [
         PackedVertex::new(rect.x, rect.y, u0, v0, rgba),
         PackedVertex::new(rect.x + rect.w, rect.y, u1, v0, rgba),
@@ -13774,8 +13775,8 @@ fn quad_vertices(
     ]
 }
 
-fn gpu_vertex(x: f32, y: f32, u: f32, v: f32, rgba: u32, uniform: api::Color) -> PackedVertex {
-    PackedVertex::new(x, y, u, v, if rgba == 0 { uniform.pack_rgba8() } else { rgba })
+fn gpu_vertex(x: f32, y: f32, u: f32, v: f32, rgba: u32, inherited: u32) -> PackedVertex {
+    PackedVertex::new(x, y, u, v, if rgba == 0 { inherited } else { api::linear_rgba8_to_srgba8(rgba) })
 }
 
 fn append_glyph_instances(
@@ -13792,6 +13793,7 @@ fn append_glyph_instances(
         return None;
     }
     let start = out.len();
+    let rgba = color.pack_srgba8();
     for (glyph, quad) in vertices.chunks_exact(4).enumerate()
     {
         let base = (glyph * 4) as u16;
@@ -13842,7 +13844,7 @@ fn append_glyph_instances(
                 bottom_left.y - top_left.y,
             ],
             uv: [top_left.u, top_left.v, top_right.u, bottom_left.v],
-            rgba: color.pack_rgba8(),
+            rgba,
         });
     }
     Some(out.len() - start)
@@ -13856,7 +13858,7 @@ fn append_gpu_vertices(
     preserve_vertex_color: bool,
 ) {
     let base = out.len() as u32;
-    let inherited = color.pack_rgba8();
+    let inherited = color.pack_srgba8();
     out.extend(
         vertices.iter().map(|vertex| {
             PackedVertex::new(
@@ -13864,7 +13866,7 @@ fn append_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
             )
         }),
     );
@@ -13894,7 +13896,7 @@ fn append_indexed_gpu_vertices(
     }
 
     let base = out.len() as u32;
-    let inherited = color.pack_rgba8();
+    let inherited = color.pack_srgba8();
     out.extend(
         vertices.iter().map(|vertex| {
             PackedVertex::new(
@@ -13902,7 +13904,7 @@ fn append_indexed_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
             )
         }),
     );
@@ -13929,7 +13931,7 @@ fn append_local_indexed_gpu_vertices(
     }
 
     let base = out.len() as u32;
-    let inherited = color.pack_rgba8();
+    let inherited = color.pack_srgba8();
     out.extend(
         vertices.iter().map(|vertex| {
             PackedVertex::new(
@@ -13937,7 +13939,7 @@ fn append_local_indexed_gpu_vertices(
                 vertex.y,
                 vertex.u,
                 vertex.v,
-                if preserve_vertex_color && vertex.rgba != 0 { vertex.rgba } else { inherited },
+                if preserve_vertex_color && vertex.rgba != 0 { api::linear_rgba8_to_srgba8(vertex.rgba) } else { inherited },
             )
         }),
     );
@@ -14278,60 +14280,12 @@ fn write_u32(out: &mut [u8], offset: &mut usize, value: u32) {
 /// `SrgbSourceOver` modules are specialized once at renderer creation to encode
 /// each source to sRGB and blend on the canvas's unorm view, as UIKit and CSS do.
 /// Alpha is always linear.
-const COLOR_OUTPUT_WGSL: &str = r#"
-fn oxide_linear_to_srgb(value: f32) -> f32 {
-   let magnitude = abs(value);
-   let encoded = select(1.055 * pow(magnitude, 1.0 / 2.4) - 0.055, magnitude * 12.92, magnitude <= 0.0031308);
-   return select(-encoded, encoded, value >= 0.0);
-}
-
-fn oxide_srgb_to_linear(value: f32) -> f32 {
-   let magnitude = abs(value);
-   let linear = select(pow((magnitude + 0.055) / 1.055, 2.4), magnitude / 12.92, magnitude <= 0.04045);
-   return select(-linear, linear, value >= 0.0);
-}
-
-// RGBA image storage is premultiplied in linear light before filtering.
-fn straight_image_sample(color: vec4<f32>) -> vec4<f32> {
-   if (color.a > 1e-6) {
-      return vec4<f32>(color.rgb / color.a, color.a);
-   }
-   return vec4<f32>(0.0, 0.0, 0.0, color.a);
-}
-
-fn source_to_output(color: vec4<f32>) -> vec4<f32> {
-   if (OXIDE_SRGB_COMPOSITING) {
-      return vec4<f32>(
-         oxide_linear_to_srgb(color.r),
-         oxide_linear_to_srgb(color.g),
-         oxide_linear_to_srgb(color.b),
-         color.a,
-      );
-   }
-   return color;
-}
-
-// Effects sample output-domain render targets, but material and tint arithmetic
-// keeps its linear-input contract before returning to the selected output space.
-fn output_to_source(color: vec4<f32>) -> vec4<f32> {
-   if (OXIDE_SRGB_COMPOSITING) {
-      return vec4<f32>(
-         oxide_srgb_to_linear(color.r),
-         oxide_srgb_to_linear(color.g),
-         oxide_srgb_to_linear(color.b),
-         color.a,
-      );
-   }
-   return color;
-}
-"#;
-
 /// Prefixes a color-producing WGSL module with the selected output-domain constant
-/// and helpers. Runs only while programs are created, never in the frame loop.
+/// and the shared color helpers. Runs only while programs are created, never in
+/// the frame loop.
 fn color_output_wgsl(compositing: api::SdrCompositing, body: &str) -> String
 {
-   let srgb = compositing == api::SdrCompositing::SrgbSourceOver;
-   format!("const OXIDE_SRGB_COMPOSITING: bool = {srgb};\n{COLOR_OUTPUT_WGSL}{body}")
+   oxide_renderer_wgpu::color_output_wgsl(compositing, body)
 }
 
 const WGSL: &str = r#"
@@ -14374,7 +14328,8 @@ fn vs_main(input: VertexIn) -> VertexOut {
    var out: VertexOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = input.uv;
-   out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
+   let color = oxide_vertex_color(input.color);
+   out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
 }
 
@@ -14403,7 +14358,8 @@ fn vs_glyph_instance(
    var out: VertexOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = mix(input.uv_rect.xy, input.uv_rect.zw, unit);
-   out.color = vec4<f32>(input.color.rgb, input.color.a * viewport.translation_opacity.z);
+   let color = oxide_vertex_color(input.color);
+   out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
 }
 
@@ -14531,7 +14487,7 @@ fn vs_spinner_instance(
    out.pos_dp = dp;
    out.rect = vec4<f32>(origin, rect_size);
    out.radii = vec4<f32>(dot_radius);
-   out.color = vec4<f32>(input.color.rgb, dot_alpha * viewport.translation_opacity.z);
+   out.color = vec4<f32>(oxide_vertex_color(input.color).rgb, dot_alpha * viewport.translation_opacity.z);
    return out;
 }
 
@@ -14573,8 +14529,8 @@ fn vs_neon_marker_instance(
    out.center = input.center;
    out.shape = input.shape;
    out.alpha = input.alpha;
-   out.core_color = input.core_color;
-   out.ring_color = input.ring_color;
+   out.core_color = oxide_vertex_color(input.core_color);
+   out.ring_color = oxide_vertex_color(input.ring_color);
    return out;
 }
 

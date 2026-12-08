@@ -809,6 +809,28 @@ mod wasm_host {
             ))
         }
 
+        /// Draws the shared cross-backend color conformance scene from
+        /// `oxide_renderer_api::color_conformance` at DPR 1, top-left aligned.
+        pub fn render_webgpu_color_conformance_snapshot(
+            &self,
+            width: u32,
+            height: u32,
+        ) -> Result<String, JsValue> {
+            self.state.borrow_mut().direct_capture_active = true;
+            let renderer = self.state.borrow().renderer.clone();
+            let mut renderer = renderer.borrow_mut();
+            color_conformance_capture_frame(&mut renderer, width, height)?;
+            let stats = renderer.last_stats();
+            Ok(format!(
+                "sdr_compositing={:?};draws={};frame_id={};width={};height={}",
+                renderer.sdr_compositing(),
+                stats.draws,
+                stats.frame_id,
+                stats.width,
+                stats.height,
+            ))
+        }
+
         pub fn render_webgpu_nine_slice_snapshot(
             &self,
             width: u32,
@@ -8055,6 +8077,36 @@ mod wasm_host {
     /// backdrop, a half-alpha image texel over the same backdrop, an opaque image at
     /// 0.5 opacity over grey, and an opaque image mesh. Row 1 is a texel-aligned
     /// 256-value opaque sRGB ramp. Row 2 is the brand pink inside a retained layer.
+    fn color_conformance_capture_frame(
+        renderer: &mut BrowserRenderer,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        use gfx::color_conformance as scene;
+        renderer
+            .resize(width.max(scene::WIDTH), height.max(scene::HEIGHT), 1.0)
+            .map_err(render_err)?;
+        let photo = renderer.image_create_rgba8(
+            scene::PHOTO_WIDTH,
+            scene::PHOTO_HEIGHT,
+            &scene::photo_srgba8(),
+            scene::PHOTO_WIDTH as usize * 4,
+        );
+        let coverage = renderer.image_create_a8(
+            scene::COVERAGE_WIDTH,
+            scene::COVERAGE_HEIGHT,
+            &scene::coverage_a8(),
+            scene::COVERAGE_WIDTH as usize,
+        );
+        let list = scene::draw_list(photo, coverage);
+        let token = renderer.begin_frame(&gfx::FrameTarget, None);
+        renderer.encode_pass(&list);
+        let submitted = renderer.submit(token).map_err(render_err);
+        renderer.image_release(photo);
+        renderer.image_release(coverage);
+        submitted
+    }
+
     fn srgb_compositing_capture_frame(
         renderer: &mut BrowserRenderer,
         width: u32,

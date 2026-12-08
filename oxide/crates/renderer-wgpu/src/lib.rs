@@ -1,8 +1,28 @@
 //! Target-neutral wgpu shader ownership and native headless rendering.
 #![forbid(unsafe_code)]
 
-/// Canonical Oxide 2D wgpu shader shared with the browser backend.
+use oxide_renderer_api as api;
+
+/// Canonical Oxide 2D wgpu shader for the native headless backend. Prefix it
+/// with `color_output_wgsl` before compiling.
 pub const UI_WGSL: &str = include_str!("ui.wgsl");
+
+/// The one WGSL definition of the renderer color contract, shared by the browser
+/// WebGPU backend and the native headless backend: `source_to_output` maps linear
+/// source color into the selected SDR compositing space, `output_to_source` maps
+/// render-target samples back for effects, and `straight_image_sample`
+/// unpremultiplies RGBA image texels. It mirrors Metal's `color_output.h`.
+pub const COLOR_OUTPUT_WGSL: &str = include_str!("color_output.wgsl");
+
+/// Prefixes a color-producing WGSL module with the selected SDR compositing
+/// constant and `COLOR_OUTPUT_WGSL`. Call it while creating programs, never in a
+/// frame loop.
+#[must_use]
+pub fn color_output_wgsl(compositing: api::SdrCompositing, body: &str) -> String
+{
+   let srgb = compositing == api::SdrCompositing::SrgbSourceOver;
+   format!("const OXIDE_SRGB_COMPOSITING: bool = {srgb};\n{COLOR_OUTPUT_WGSL}{body}")
+}
 
 /// Browser and native image-ingest rules shared by the wgpu backends.
 pub mod image
@@ -40,8 +60,8 @@ pub mod image
    }
 
    /// Generates a top-left-oriented sRGB mip chain by averaging RGB in linear light.
-   /// RGB is stored straight (not alpha-weighted), matching the shared UI shader's
-   /// straight-alpha blend contract.
+   /// Callers pass premultiplied texels (the renderer-api RGBA image contract), so
+   /// the average is alpha-weighted and needs no straight-color correction.
    pub fn rgba8_srgb_mip_chain(width: u32, height: u32, rgba: Vec<u8>) -> Vec<RgbaMipLevel>
    {
       let mut levels = vec![RgbaMipLevel { width, height, rgba }];
@@ -278,18 +298,37 @@ mod headless
    use bytemuck::{Pod, Zeroable};
    use oxide_image_store::ImageResidencyBackend;
    use oxide_renderer_api as api;
-   use crate::{image, UI_WGSL};
+   use crate::{color_output_wgsl, image, UI_WGSL};
 
-   // Chromium configures its WebGPU canvas as a non-sRGB BGRA target. Readback
-   // must therefore retain the linear RGBA8 shader values without an attachment
-   // transfer conversion.
-   const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-   const OUTPUT_TRANSFER: &str = "linear-unorm";
-   const DIRECT_RGBA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+   // RGBA images follow the renderer-api contract shared with Metal and browser
+   // WebGPU: premultiplied linear light, sampled through an sRGB view.
+   const DIRECT_RGBA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
    // This is the source of viewport opacity for the headless target.  Keep
    // opaque replacement tied to it if the viewport uniform ever changes.
    const HEADLESS_VIEWPORT_OPACITY: f32 = 1.0;
    const IMAGE_STORE_RGBA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+   /// Offscreen attachment for one SDR compositing mode. `Linear` blends linear
+   /// light and encodes on store; `SrgbSourceOver` blends encoded values in a unorm
+   /// target after each fragment encodes its source. Readback bytes are sRGB in
+   /// both modes, matching Metal's BGRA8 drawable and the browser canvas.
+   const fn output_format(compositing: api::SdrCompositing) -> wgpu::TextureFormat
+   {
+      match compositing
+      {
+         api::SdrCompositing::Linear => wgpu::TextureFormat::Rgba8UnormSrgb,
+         api::SdrCompositing::SrgbSourceOver => wgpu::TextureFormat::Rgba8Unorm,
+      }
+   }
+
+   const fn output_transfer(compositing: api::SdrCompositing) -> &'static str
+   {
+      match compositing
+      {
+         api::SdrCompositing::Linear => "srgb-attachment",
+         api::SdrCompositing::SrgbSourceOver => "srgb-source-over-unorm",
+      }
+   }
    const COPY_ALIGNMENT: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
    const INITIAL_VERTEX_BYTES: u64 = 64 * 1024;
    const INITIAL_INDEX_BYTES: u64 = 32 * 1024;
@@ -338,7 +377,7 @@ mod headless
 
    impl CpuAdapterReceipt
    {
-      fn from_adapter(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> Self
+      fn from_adapter(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo, compositing: api::SdrCompositing) -> Self
       {
          let limits = adapter.limits();
          Self {
@@ -358,8 +397,8 @@ mod headless
                max_uniform_buffer_binding_size: limits.max_uniform_buffer_binding_size,
                max_buffer_size: limits.max_buffer_size,
             },
-            output_format: format!("{OUTPUT_FORMAT:?}"),
-            output_transfer: OUTPUT_TRANSFER.into(),
+            output_format: format!("{:?}", output_format(compositing)),
+            output_transfer: output_transfer(compositing).into(),
          }
       }
    }
@@ -441,7 +480,7 @@ mod headless
       }
    }
 
-   /// Tightly packed linear RGBA8 pixels read from the unorm offscreen target.
+   /// Tightly packed sRGB-encoded RGBA8 pixels read from the offscreen target.
    #[derive(Clone, Debug, PartialEq, Eq)]
    pub struct RgbaFrame
    {
@@ -593,6 +632,7 @@ mod headless
       width: u32,
       height: u32,
       scale: f32,
+      sdr_compositing: api::SdrCompositing,
    }
 
    impl HeadlessWgpuRenderer
@@ -608,6 +648,13 @@ mod headless
          Self::request_with_adapter_policy(width, height, scale, HeadlessAdapterPolicy::Cpu).await
       }
 
+      /// Requests the default CPU Vulkan adapter with one SDR compositing mode,
+      /// the same `renderer-api` choice Metal and browser WebGPU accept.
+      pub fn new_with_sdr_compositing(width: u32, height: u32, scale: f32, compositing: api::SdrCompositing) -> Result<Self, api::RenderError>
+      {
+         pollster::block_on(Self::request_with_adapter_policy_and_sdr_compositing(width, height, scale, HeadlessAdapterPolicy::Cpu, compositing))
+      }
+
       /// Requests one explicit Vulkan adapter policy and rejects every mismatch.
       pub fn new_with_adapter_policy(width: u32, height: u32, scale: f32, adapter_policy: HeadlessAdapterPolicy) -> Result<Self, api::RenderError>
       {
@@ -615,6 +662,11 @@ mod headless
       }
 
       pub async fn request_with_adapter_policy(width: u32, height: u32, scale: f32, adapter_policy: HeadlessAdapterPolicy) -> Result<Self, api::RenderError>
+      {
+         Self::request_with_adapter_policy_and_sdr_compositing(width, height, scale, adapter_policy, api::SdrCompositing::Linear).await
+      }
+
+      pub async fn request_with_adapter_policy_and_sdr_compositing(width: u32, height: u32, scale: f32, adapter_policy: HeadlessAdapterPolicy, compositing: api::SdrCompositing) -> Result<Self, api::RenderError>
       {
          validate_dimensions(width, height, scale)?;
          let driver_files_present = std::env::var_os("VK_DRIVER_FILES")
@@ -644,13 +696,13 @@ mod headless
             .map_err(|error| api::RenderError::Io(error.to_string()))?;
          let info = adapter.get_info();
          validate_adapter_policy(adapter_policy, info.backend, info.device_type, info.vendor, info.device)?;
-         let format_features = adapter.get_texture_format_features(OUTPUT_FORMAT);
+         let format_features = adapter.get_texture_format_features(output_format(compositing));
          let required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING;
          if !format_features.allowed_usages.contains(required_usage)
          {
-            return Err(api::RenderError::Unsupported("headless Vulkan adapter lacks RGBA8 unorm render/readback support"));
+            return Err(api::RenderError::Unsupported("headless Vulkan adapter lacks RGBA8 render/readback support"));
          }
          let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -662,8 +714,8 @@ mod headless
             })
             .await
             .map_err(|error| api::RenderError::Io(error.to_string()))?;
-         let receipt = CpuAdapterReceipt::from_adapter(&adapter, &info);
-         let programs = create_programs(&device);
+         let receipt = CpuAdapterReceipt::from_adapter(&adapter, &info, compositing);
+         let programs = create_programs(&device, compositing);
          let viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("oxide-headless-wgpu-viewport"),
             size: 48,
@@ -678,7 +730,7 @@ mod headless
                resource: viewport_buffer.as_entire_binding(),
             }],
          });
-         let (target, target_view) = create_target(&device, width, height);
+         let (target, target_view) = create_target(&device, width, height, output_format(compositing));
          let vertex_buffer = create_buffer(
             &device,
             "oxide-headless-wgpu-vertices",
@@ -732,6 +784,7 @@ mod headless
             width,
             height,
             scale,
+            sdr_compositing: compositing,
          };
          renderer.write_viewport();
          Ok(renderer)
@@ -746,7 +799,13 @@ mod headless
       #[must_use]
       pub const fn output_format(&self) -> wgpu::TextureFormat
       {
-         OUTPUT_FORMAT
+         output_format(self.sdr_compositing)
+      }
+
+      #[must_use]
+      pub const fn sdr_compositing(&self) -> api::SdrCompositing
+      {
+         self.sdr_compositing
       }
 
       #[must_use]
@@ -965,7 +1024,10 @@ mod headless
          validate_image_rows(width, height, data, row_bytes, bytes_per_pixel)?;
          let rgba_mips = (kind == ImageKind::Rgba && mipmapped).then(|| {
             image::copy_rgba_rows(width, height, data, row_bytes)
-               .map(|rgba| image::rgba8_srgb_mip_chain(width, height, rgba))
+               .map(|mut rgba| {
+                  api::premultiply_srgba8_in_place(&mut rgba);
+                  image::rgba8_srgb_mip_chain(width, height, rgba)
+               })
                .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))
          }).transpose()?;
          let packed_row = width as usize * bytes_per_pixel;
@@ -1007,8 +1069,10 @@ mod headless
          else
          {
             let upload = if kind == ImageKind::Rgba {
-               image::copy_rgba_rows(width, height, data, row_bytes)
-                  .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))?
+               let mut rgba = image::copy_rgba_rows(width, height, data, row_bytes)
+                  .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))?;
+               api::premultiply_srgba8_in_place(&mut rgba);
+               rgba
             }
             else { a8 };
             self.queue.write_texture(
@@ -1160,7 +1224,7 @@ mod headless
             &mut self.indices,
             dst,
             [u0, v0, u1, v1],
-            api::Color::rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)).pack_rgba8(),
+            api::Color::rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)).pack_srgba8(),
          );
          self.push_index_batch(image_batch(kind, handle), first, opaque_rgba, eligible_opaque_rgba);
       }
@@ -1252,7 +1316,7 @@ mod headless
          self.rrects.push(RRectInstance {
             rect: [rect.x, rect.y, rect.w, rect.h],
             radii,
-            rgba: color.pack_rgba8(),
+            rgba: color.pack_srgba8(),
          });
          self.batches.push(DrawBatch {
             kind: BatchKind::RRect, first, count: 1, clip: self.active_clip(),
@@ -1298,7 +1362,7 @@ mod headless
                   &mut self.indices,
                   api::RectF::new(rect.x + dx[column], rect.y + dy[row], dx[column + 1] - dx[column], dy[row + 1] - dy[row]),
                   [sx[column] / image_width, sy[row] / image_height, sx[column + 1] / image_width, sy[row + 1] / image_height],
-                  api::Color::rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)).pack_rgba8(),
+                  api::Color::rgba(1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)).pack_srgba8(),
                );
             }
          }
@@ -1321,7 +1385,7 @@ mod headless
             self.rrects.push(RRectInstance {
                rect: [dot_center[0] - radius, dot_center[1] - radius, radius * 2.0, radius * 2.0],
                radii: [radius; 4],
-               rgba: api::Color::rgba(1.0, 1.0, 1.0, dot_alpha).pack_rgba8(),
+               rgba: api::Color::rgba(1.0, 1.0, 1.0, dot_alpha).pack_srgba8(),
             });
          }
          self.batches.push(DrawBatch {
@@ -1520,7 +1584,7 @@ mod headless
          self.width = width;
          self.height = height;
          self.scale = scale;
-         (self.target, self.target_view) = create_target(&self.device, width, height);
+         (self.target, self.target_view) = create_target(&self.device, width, height, output_format(self.sdr_compositing));
          self.write_viewport();
          Ok(())
       }
@@ -1553,6 +1617,14 @@ mod headless
          }
          let bytes_per_pixel = if kind == ImageKind::Rgba { 4 } else { 1 };
          validate_image_rows(width, height, data, row_bytes, bytes_per_pixel)?;
+         let premultiplied = if kind == ImageKind::Rgba {
+            let mut rgba = image::copy_rgba_rows(width, height, data, row_bytes)
+               .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))?;
+            api::premultiply_srgba8_in_place(&mut rgba);
+            Some(rgba)
+         } else { None };
+         let (upload, upload_row_bytes) = premultiplied.as_deref()
+            .map_or((data, row_bytes as u32), |rgba| (rgba, width * 4));
          self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                texture: &image.texture,
@@ -1560,10 +1632,10 @@ mod headless
                origin: wgpu::Origin3d { x, y, z: 0 },
                aspect: wgpu::TextureAspect::All,
             },
-            data,
+            upload,
             wgpu::TexelCopyBufferLayout {
                offset: 0,
-               bytes_per_row: Some(row_bytes as u32),
+               bytes_per_row: Some(upload_row_bytes),
                rows_per_image: Some(height),
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1618,7 +1690,7 @@ mod headless
       }
    }
 
-   fn create_programs(device: &wgpu::Device) -> Programs
+   fn create_programs(device: &wgpu::Device, compositing: api::SdrCompositing) -> Programs
    {
       let viewport_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
          label: Some("oxide-wgpu-viewport-layout"),
@@ -1666,15 +1738,16 @@ mod headless
       });
       let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
          label: Some("oxide-shared-wgpu-ui-shader"),
-         source: wgpu::ShaderSource::Wgsl(UI_WGSL.into()),
+         source: wgpu::ShaderSource::Wgsl(color_output_wgsl(compositing, UI_WGSL).into()),
       });
-      let solid = create_pipeline(device, &shader, &solid_layout, &[vertex_layout()], "vs_main", "fs_solid", "oxide-wgpu-solid", Some(wgpu::BlendState::ALPHA_BLENDING));
-      let rgba = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba", Some(wgpu::BlendState::ALPHA_BLENDING));
+      let format = output_format(compositing);
+      let solid = create_pipeline(device, &shader, &solid_layout, &[vertex_layout()], "vs_main", "fs_solid", "oxide-wgpu-solid", format, Some(wgpu::BlendState::ALPHA_BLENDING));
+      let rgba = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba", format, Some(wgpu::BlendState::ALPHA_BLENDING));
       #[cfg(feature = "benchmark-timings")]
-      let rgba_opaque = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba-opaque", None);
-      let a8 = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_a8", "oxide-wgpu-a8", Some(wgpu::BlendState::ALPHA_BLENDING));
-      let sdf = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_sdf", "oxide-wgpu-sdf", Some(wgpu::BlendState::ALPHA_BLENDING));
-      let rrect = create_pipeline(device, &shader, &solid_layout, &[rrect_layout()], "vs_rrect", "fs_rrect", "oxide-wgpu-rrect", Some(wgpu::BlendState::ALPHA_BLENDING));
+      let rgba_opaque = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba-opaque", format, None);
+      let a8 = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_a8", "oxide-wgpu-a8", format, Some(wgpu::BlendState::ALPHA_BLENDING));
+      let sdf = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_sdf", "oxide-wgpu-sdf", format, Some(wgpu::BlendState::ALPHA_BLENDING));
+      let rrect = create_pipeline(device, &shader, &solid_layout, &[rrect_layout()], "vs_rrect", "fs_rrect", "oxide-wgpu-rrect", format, Some(wgpu::BlendState::ALPHA_BLENDING));
       let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
          label: Some("oxide-wgpu-linear-sampler"),
          address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1693,7 +1766,7 @@ mod headless
       }
    }
 
-   fn create_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, buffers: &[wgpu::VertexBufferLayout<'_>], vertex: &'static str, fragment: &'static str, label: &'static str, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline
+   fn create_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, buffers: &[wgpu::VertexBufferLayout<'_>], vertex: &'static str, fragment: &'static str, label: &'static str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline
    {
       device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
          label: Some(label),
@@ -1712,7 +1785,7 @@ mod headless
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-               format: OUTPUT_FORMAT,
+               format,
                blend,
                write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -1750,7 +1823,7 @@ mod headless
       }
    }
 
-   fn create_target(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView)
+   fn create_target(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> (wgpu::Texture, wgpu::TextureView)
    {
       let texture = device.create_texture(&wgpu::TextureDescriptor {
          label: Some("oxide-headless-wgpu-rgba-target"),
@@ -1758,7 +1831,7 @@ mod headless
          mip_level_count: 1,
          sample_count: 1,
          dimension: wgpu::TextureDimension::D2,
-         format: OUTPUT_FORMAT,
+         format,
          usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
          view_formats: &[],
       });
@@ -1880,13 +1953,16 @@ mod headless
    )
    {
       let base = out_vertices.len() as u32;
+      // GPU vertex colors use the shared sRGB-encoded packing that the WGSL color
+      // prelude decodes, matching Metal's float color precision.
+      let inherited = color.pack_srgba8();
       out_vertices.extend(vertices.iter().map(|vertex| PackedVertex {
          position: [vertex.x, vertex.y],
          uv: [vertex.u, vertex.v],
          rgba: if preserve_vertex_color && vertex.rgba != 0 {
-            vertex.rgba
+            api::linear_rgba8_to_srgba8(vertex.rgba)
          } else {
-            color.pack_rgba8()
+            inherited
          },
       }));
       for index in indices
@@ -1939,7 +2015,12 @@ mod headless
 
       fn cpu_renderer(width: u32, height: u32) -> Option<HeadlessWgpuRenderer>
       {
-         let renderer = HeadlessWgpuRenderer::new(width, height, 1.0).ok();
+         cpu_renderer_with(width, height, api::SdrCompositing::Linear)
+      }
+
+      fn cpu_renderer_with(width: u32, height: u32, compositing: api::SdrCompositing) -> Option<HeadlessWgpuRenderer>
+      {
+         let renderer = HeadlessWgpuRenderer::new_with_sdr_compositing(width, height, 1.0, compositing).ok();
          if std::env::var_os("OXIDE_REQUIRE_CPU_RENDERER").is_some() && renderer.is_none()
          {
             panic!("required CPU Vulkan renderer is unavailable");
@@ -2124,7 +2205,7 @@ mod headless
             false,
          );
          assert_eq!(lowered_indices, indices.map(u32::from));
-         assert!(lowered.iter().all(|vertex| vertex.rgba == black.pack_rgba8()));
+         assert!(lowered.iter().all(|vertex| vertex.rgba == black.pack_srgba8()));
       }
 
       #[test]
@@ -2141,54 +2222,91 @@ mod headless
             receipt.vk_driver_files,
             std::env::var_os("VK_DRIVER_FILES").map(|value| value.to_string_lossy().into_owned()),
          );
-         assert_eq!(receipt.output_format, "Rgba8Unorm");
-         assert_eq!(receipt.output_transfer, "linear-unorm");
-         assert_eq!(renderer.output_format(), wgpu::TextureFormat::Rgba8Unorm);
+         assert_eq!(receipt.output_format, "Rgba8UnormSrgb");
+         assert_eq!(receipt.output_transfer, "srgb-attachment");
+         assert_eq!(renderer.output_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+         assert_eq!(renderer.sdr_compositing(), api::SdrCompositing::Linear);
+         let Some(encoded) = cpu_renderer_with(1, 1, api::SdrCompositing::SrgbSourceOver) else
+         {
+            return;
+         };
+         assert_eq!(encoded.adapter_receipt().output_format, "Rgba8Unorm");
+         assert_eq!(encoded.adapter_receipt().output_transfer, "srgb-source-over-unorm");
+         assert_eq!(encoded.output_format(), wgpu::TextureFormat::Rgba8Unorm);
+      }
+
+      fn assert_pixels_near(pixels: &[u8], expected: [u8; 4], tolerance: u8, context: &str)
+      {
+         for pixel in pixels.chunks_exact(4)
+         {
+            for channel in 0..4
+            {
+               assert!(pixel[channel].abs_diff(expected[channel]) <= tolerance, "{context}: {pixel:?}, expected {expected:?}");
+            }
+         }
       }
 
       #[test]
       fn offscreen_readback_preserves_rgba_channels()
       {
-         let Some(mut renderer) = cpu_renderer(4, 4) else
+         for mode in [api::SdrCompositing::Linear, api::SdrCompositing::SrgbSourceOver]
          {
-            return;
-         };
-         let pixels = render(&mut renderer, &solid_list(4.0, 4.0, api::Color::rgba(1.0, 0.5, 0.25, 1.0)));
-         for pixel in pixels.chunks_exact(4)
-         {
-            assert_eq!(pixel, [255, 128, 64, 255]);
+            let Some(mut renderer) = cpu_renderer_with(4, 4, mode) else
+            {
+               return;
+            };
+            let pixels = render(&mut renderer, &solid_list(4.0, 4.0, api::Color::from_srgba8(255, 128, 64, 255)));
+            assert_pixels_near(&pixels, [255, 128, 64, 255], 1, &format!("{mode:?}"));
          }
       }
 
       #[test]
-      fn rgba8_unorm_target_preserves_linear_solid_midtone()
+      fn linear_default_encodes_linear_solid_midtone_on_store()
       {
          let Some(mut renderer) = cpu_renderer(2, 2) else
          {
             return;
          };
          let pixels = render(&mut renderer, &solid_list(2.0, 2.0, api::Color::rgba(0.5, 0.5, 0.5, 1.0)));
-         for pixel in pixels.chunks_exact(4)
-         {
-            assert_eq!(pixel[0], 128);
-            assert_eq!(pixel[0], pixel[1]);
-            assert_eq!(pixel[1], pixel[2]);
-            assert_eq!(pixel[3], 255);
-         }
+         assert_pixels_near(&pixels, [188, 188, 188, 255], 1, "linear midtone");
       }
 
       #[test]
-      fn direct_rgba8_upload_preserves_browser_unorm_texels()
+      fn srgb_source_over_blends_encoded_values()
       {
-         let Some(mut renderer) = cpu_renderer(2, 2) else
+         let backdrop = api::Color::from_srgba8(40, 90, 200, 255);
+         let source = api::Color::from_srgba8(250, 200, 30, 128);
+         let mut list = solid_list(2.0, 2.0, backdrop);
+         list.items.push(api::DrawCmd::Solid {
+            vb: api::VertexSpan { offset: 0, len: 4 },
+            ib: api::IndexSpan { offset: 0, len: 6 },
+            color: source,
+         });
+         let Some(mut encoded) = cpu_renderer_with(2, 2, api::SdrCompositing::SrgbSourceOver) else
          {
             return;
          };
-         let image = renderer.try_image_create_rgba8(1, 1, &[128, 64, 32, 255], 4).unwrap();
-         let pixels = render(&mut renderer, &image_list(image));
-         for pixel in pixels.chunks_exact(4)
+         // CSS source-over of the stored bytes: 250 * a + 40 * (1 - a), a = 128 / 255.
+         assert_pixels_near(&render(&mut encoded, &list), [145, 145, 115, 255], 1, "srgb source-over");
+         let Some(mut linear) = cpu_renderer(2, 2) else
          {
-            assert_eq!(pixel, [128, 64, 32, 255]);
+            return;
+         };
+         assert_pixels_near(&render(&mut linear, &list), [186, 158, 148, 255], 1, "linear source-over");
+      }
+
+      #[test]
+      fn direct_rgba8_upload_round_trips_srgb_texels()
+      {
+         for mode in [api::SdrCompositing::Linear, api::SdrCompositing::SrgbSourceOver]
+         {
+            let Some(mut renderer) = cpu_renderer_with(2, 2, mode) else
+            {
+               return;
+            };
+            let image = renderer.try_image_create_rgba8(1, 1, &[128, 64, 32, 255], 4).unwrap();
+            let pixels = render(&mut renderer, &image_list(image));
+            assert_pixels_near(&pixels, [128, 64, 32, 255], 1, &format!("{mode:?}"));
          }
       }
 
@@ -2322,7 +2440,7 @@ mod headless
       }
 
       #[test]
-      fn image_store_rgba8_mips_remain_srgb_before_unorm_output()
+      fn image_store_rgba8_mips_round_trip_srgb_texels()
       {
          let Some(mut renderer) = cpu_renderer(2, 2) else
          {
@@ -2330,14 +2448,11 @@ mod headless
          };
          let image = renderer.image_create_rgba8(1, 1, &[128, 64, 32, 255], 4, true);
          let pixels = render(&mut renderer, &image_list(image));
-         for pixel in pixels.chunks_exact(4)
-         {
-            assert_eq!(pixel, [55, 13, 4, 255]);
-         }
+         assert_pixels_near(&pixels, [128, 64, 32, 255], 1, "mipmapped image store");
       }
 
       #[test]
-      fn image_store_empty_rgba8_remains_srgb_after_append()
+      fn image_store_empty_rgba8_round_trips_after_append()
       {
          let Some(mut renderer) = cpu_renderer(2, 2) else
          {
@@ -2346,10 +2461,20 @@ mod headless
          let image = renderer.image_create_rgba8_empty(1, 1);
          renderer.image_append_rgba8(image, 0, 0, 1, 1, &[128, 64, 32, 255], 4);
          let pixels = render(&mut renderer, &image_list(image));
-         for pixel in pixels.chunks_exact(4)
+         assert_pixels_near(&pixels, [128, 64, 32, 255], 1, "appended image store");
+      }
+
+      #[test]
+      fn translucent_rgba8_image_blends_like_css_in_srgb_source_over()
+      {
+         let Some(mut renderer) = cpu_renderer_with(2, 2, api::SdrCompositing::SrgbSourceOver) else
          {
-            assert_eq!(pixel, [55, 13, 4, 255]);
-         }
+            return;
+         };
+         let image = renderer.try_image_create_rgba8(1, 1, &[250, 200, 30, 128], 4).unwrap();
+         let mut list = solid_list(2.0, 2.0, api::Color::from_srgba8(40, 90, 200, 255));
+         list.items.extend(image_list(image).items);
+         assert_pixels_near(&render(&mut renderer, &list), [145, 145, 115, 255], 2, "translucent image");
       }
 
       #[test]
@@ -2493,6 +2618,8 @@ pub use headless::{
 #[cfg(test)]
 mod parity_tests
 {
+   use oxide_renderer_api as api;
+
    use super::image::{copy_rgba_rows, rgba8_srgb_mip_chain};
    use super::parity::{
       compare_rgba, BrowserNativeRgbaFixture, PixelTolerance, RgbaImage, RgbaParityError,
@@ -2571,6 +2698,20 @@ mod parity_tests
          copy_rgba_rows(2, 2, &source, 10),
          Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
       );
+   }
+
+   #[test]
+   fn shared_ui_wgsl_validates_in_both_sdr_compositing_modes()
+   {
+      for mode in [api::SdrCompositing::Linear, api::SdrCompositing::SrgbSourceOver]
+      {
+         let source = crate::color_output_wgsl(mode, crate::UI_WGSL);
+         let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{mode:?}: {}", error.emit_to_string(&source)));
+         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+      }
    }
 
    #[test]

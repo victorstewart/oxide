@@ -27,8 +27,9 @@ fn compact_source_block(source: &str, start: &str, end: &str) -> String {
 #[test]
 fn color_conversion_clamps_channels() {
     let css = color_to_css(api::Color::rgba(1.4, -0.2, 0.5, 2.0));
-    assert_eq!(css, "rgba(255, 0, 128, 1.000)");
-    assert_eq!(packed_rgba_to_css(0x8040_2010), "rgba(16, 32, 64, 0.502)");
+    assert_eq!(css, "rgba(255, 0, 188, 1.000)");
+    assert_eq!(color_to_css(api::Color::from_srgba8(255, 57, 117, 128)), "rgba(255, 57, 117, 0.502)");
+    assert_eq!(packed_rgba_to_css(0x8040_2010), "rgba(71, 99, 137, 0.502)");
     assert_eq!(color_cache_key(api::Color::rgba(1.0, 0.0, 0.5, 0.25)), 0x4080_00FF);
 }
 
@@ -594,15 +595,20 @@ fn wasm_webgpu_solid_vertex_colors_decode_aabbggrr_and_interpolate()
    let vertex = compact_source_block(source, "fn gpu_vertex(", "fn append_gpu_vertices(");
    let shader = compact_source_block(source, "struct VertexIn", "@fragment\nfn fs_rgba");
 
-   assert!(solid.contains("vertex.rgba,color"));
+   assert!(solid.contains("letinherited=color.pack_srgba8();"));
+   assert!(solid.contains("vertex.rgba,inherited"));
    assert!(solid.matches("color,true").count() >= 3);
-   assert!(vertex.contains("ifrgba==0{uniform.pack_rgba8()}else{rgba}"));
+   assert!(vertex.contains("ifrgba==0{inherited}else{api::linear_rgba8_to_srgba8(rgba)}"));
    assert!(source.contains("format: wgpu::VertexFormat::Unorm8x4"));
-   assert!(shader.contains("out.color=vec4<f32>(input.color.rgb,input.color.a*viewport.translation_opacity.z)"));
+   assert!(shader.contains("letcolor=oxide_vertex_color(input.color);out.color=vec4<f32>(color.rgb,color.a*viewport.translation_opacity.z)"));
    assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returnsource_to_output(input.color);"));
 
-   let uniform = api::Color::rgba(0.25, 0.5, 0.75, 1.0);
-   assert_eq!(uniform.pack_rgba8(), 0xFFBF_8040);
+   // GPU vertex colors carry sRGB-encoded RGB and linear alpha so 8-bit storage
+   // keeps the precision Metal gets from float colors.
+   assert_eq!(api::Color::from_srgba8(255, 57, 117, 128).pack_srgba8(), 0x8075_39FF);
+   assert_eq!(api::Color::rgba(0.25, 0.5, 0.75, 1.0).pack_rgba8(), 0xFFBF_8040);
+   assert_eq!(api::linear_rgba8_to_srgba8(0), 0);
+   assert_eq!(api::linear_rgba8_to_srgba8(0x80FF_8000), 0x80FF_BC00);
 }
 
 #[test]

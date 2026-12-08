@@ -1,0 +1,276 @@
+//! One cross-backend color conformance scene.
+//!
+//! Every backend renders this scene at scale 1 and compares its sRGB RGBA8
+//! readback with the one shared golden for the selected [`SdrCompositing`]
+//! mode, within [`MAX_CHANNEL_ERROR`]. The probes restate the color contract
+//! analytically so the golden itself is checked, not only reproduced.
+//!
+//! Every edge sits on a pixel boundary and every texture is sampled 1:1 at
+//! texel centers, so the scene measures color, blending, image, and coverage
+//! semantics without antialiasing or filtering differences.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::{
+   linear_to_srgb8, srgb8_to_linear, Color, DrawCmd, DrawList, GlyphRun, ImageHandle, IndexSpan,
+   RectF, SdrCompositing, Vertex, VertexSpan,
+};
+
+pub const WIDTH: u32 = 128;
+pub const HEIGHT: u32 = 64;
+pub const PHOTO_WIDTH: u32 = 64;
+pub const PHOTO_HEIGHT: u32 = 16;
+pub const COVERAGE_WIDTH: u32 = 64;
+pub const COVERAGE_HEIGHT: u32 = 16;
+
+/// Largest per-channel difference any backend may show against the shared golden.
+pub const MAX_CHANNEL_ERROR: u8 = 1;
+
+pub const PAPER: [u8; 3] = [236, 232, 224];
+pub const BRAND_PINK: [u8; 3] = [255, 57, 117];
+pub const INK: [u8; 3] = [20, 24, 32];
+pub const NIGHT: [u8; 3] = [28, 36, 52];
+
+const DARK: [u8; 3] = [30, 40, 50];
+const TEAL: [u8; 3] = [12, 200, 180];
+const VIOLET: [u8; 3] = [90, 20, 160];
+const BLUE: [u8; 3] = [40, 90, 200];
+const AMBER: [u8; 3] = [250, 200, 30];
+const SHADOW: [u8; 3] = [20, 20, 20];
+const GRADIENT_LEFT: [u8; 3] = [255, 57, 117];
+const GRADIENT_RIGHT: [u8; 3] = [20, 120, 230];
+
+/// Golden file name under `goldens/snapshots/` for one compositing mode.
+#[must_use]
+pub const fn golden_file_name(mode: SdrCompositing) -> &'static str
+{
+   match mode
+   {
+      SdrCompositing::Linear => "color_conformance_linear.png",
+      SdrCompositing::SrgbSourceOver => "color_conformance_srgb_source_over.png",
+   }
+}
+
+/// Straight-alpha sRGBA8 "photo": smooth color fields with translucent columns 48..64.
+#[must_use]
+pub fn photo_srgba8() -> Vec<u8>
+{
+   let mut pixels = Vec::with_capacity((PHOTO_WIDTH * PHOTO_HEIGHT * 4) as usize);
+   for y in 0 .. PHOTO_HEIGHT
+   {
+      for x in 0 .. PHOTO_WIDTH
+      {
+         pixels.extend_from_slice(&photo_pixel(x, y));
+      }
+   }
+   pixels
+}
+
+#[must_use]
+pub fn photo_pixel(x: u32, y: u32) -> [u8; 4]
+{
+   let alpha = if x >= 48 {64 + y * 8} else {255};
+   [(x * 4) as u8, (y * 8 + x * 2) as u8, (255 - x * 3) as u8, alpha as u8]
+}
+
+/// A8 text coverage: a 0..255 ramp in columns 0..16, then stems with half-covered
+/// edges and a crossbar, the coverage shapes a glyph atlas produces.
+#[must_use]
+pub fn coverage_a8() -> Vec<u8>
+{
+   let mut texels = Vec::with_capacity((COVERAGE_WIDTH * COVERAGE_HEIGHT) as usize);
+   for y in 0 .. COVERAGE_HEIGHT
+   {
+      for x in 0 .. COVERAGE_WIDTH
+      {
+         texels.push(coverage(x, y));
+      }
+   }
+   texels
+}
+
+#[must_use]
+pub fn coverage(x: u32, y: u32) -> u8
+{
+   if x < 16
+   {
+      return (x * 17) as u8;
+   }
+   let in_rows = (2 .. 14).contains(&y);
+   if (24 .. 40).contains(&x) && (7 .. 9).contains(&y)
+   {
+      return 255;
+   }
+   match x % 8
+   {
+      0 ..= 2 if in_rows => 255,
+      3 if in_rows => 128,
+      _ => 0,
+   }
+}
+
+fn color(srgb: [u8; 3], alpha: u8) -> Color
+{
+   Color::from_srgba8(srgb[0], srgb[1], srgb[2], alpha)
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> RectF
+{
+   RectF::new(x, y, w, h)
+}
+
+/// Appends one axis-aligned quad with local indices `[0, 1, 2, 2, 1, 3]`.
+fn quad(list: &mut DrawList, area: RectF, uv: [f32; 4], rgba: [u32; 4]) -> (VertexSpan, IndexSpan)
+{
+   let vertex_offset = list.vertices.len() as u32;
+   let index_offset = list.indices.len() as u32;
+   let corners = [
+      (area.x, area.y, uv[0], uv[1]),
+      (area.x + area.w, area.y, uv[2], uv[1]),
+      (area.x, area.y + area.h, uv[0], uv[3]),
+      (area.x + area.w, area.y + area.h, uv[2], uv[3]),
+   ];
+   for ((x, y, u, v), rgba) in corners.into_iter().zip(rgba)
+   {
+      list.vertices.push(Vertex {x, y, u, v, rgba});
+   }
+   list.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+   (VertexSpan {offset: vertex_offset, len: 4}, IndexSpan {offset: index_offset, len: 6})
+}
+
+fn solid(list: &mut DrawList, area: RectF, fill: Color)
+{
+   let (vb, ib) = quad(list, area, [0.0; 4], [0; 4]);
+   list.items.push(DrawCmd::Solid {vb, ib, color: fill});
+}
+
+fn rrect(list: &mut DrawList, area: RectF, fill: Color)
+{
+   list.items.push(DrawCmd::RRect {rect: area, radii: [0.0; 4], color: fill});
+}
+
+/// Builds the scene. `photo` must hold [`photo_srgba8`] as an RGBA image and
+/// `coverage` must hold [`coverage_a8`] as an A8 image.
+#[must_use]
+pub fn draw_list(photo: ImageHandle, coverage: ImageHandle) -> DrawList
+{
+   let mut list = DrawList::default();
+   solid(&mut list, rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32), color(PAPER, 255));
+
+   // Row 0: opaque sRGB-authored colors and solid-color blends.
+   rrect(&mut list, rect(0.0, 0.0, 16.0, 16.0), color(BRAND_PINK, 255));
+   solid(&mut list, rect(16.0, 0.0, 16.0, 16.0), color(BRAND_PINK, 255));
+   solid(&mut list, rect(32.0, 0.0, 16.0, 16.0), color(DARK, 255));
+   rrect(&mut list, rect(48.0, 0.0, 16.0, 16.0), color(TEAL, 255));
+   let violet = color(VIOLET, 255).pack_rgba8();
+   let (vb, ib) = quad(&mut list, rect(64.0, 0.0, 16.0, 16.0), [0.0; 4], [violet; 4]);
+   list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
+   solid(&mut list, rect(80.0, 0.0, 16.0, 16.0), color(BLUE, 255));
+   rrect(&mut list, rect(80.0, 0.0, 16.0, 16.0), color(AMBER, 128));
+   solid(&mut list, rect(96.0, 0.0, 16.0, 16.0), color(BRAND_PINK, 255));
+   solid(&mut list, rect(96.0, 0.0, 16.0, 16.0), color(SHADOW, 128));
+   solid(&mut list, rect(112.0, 0.0, 16.0, 16.0), color(DARK, 255));
+   rrect(&mut list, rect(112.0, 0.0, 16.0, 16.0), Color::rgba(1.0, 1.0, 1.0, 64.0 / 255.0));
+
+   // Row 1: the photo over paper, then at half opacity over brand pink.
+   let photo_size = rect(0.0, 0.0, PHOTO_WIDTH as f32, PHOTO_HEIGHT as f32);
+   list.items.push(DrawCmd::Image {tex: photo, dst: rect(0.0, 16.0, 64.0, 16.0), src: photo_size, alpha: 1.0});
+   rrect(&mut list, rect(64.0, 16.0, 64.0, 16.0), color(BRAND_PINK, 255));
+   list.items.push(DrawCmd::Image {tex: photo, dst: rect(64.0, 16.0, 64.0, 16.0), src: photo_size, alpha: 0.5});
+
+   // Row 2: A8 text coverage, dark ink on paper and brand pink on night.
+   let (vb, ib) = quad(&mut list, rect(0.0, 32.0, 64.0, 16.0), [0.0, 0.0, 1.0, 1.0], [0xffff_ffff; 4]);
+   list.items.push(DrawCmd::GlyphRun {run: GlyphRun {
+      atlas: coverage, atlas_revision: 0, vb, ib, sdf: false, color: color(INK, 255),
+   }});
+   solid(&mut list, rect(64.0, 32.0, 64.0, 16.0), color(NIGHT, 255));
+   let (vb, ib) = quad(&mut list, rect(64.0, 32.0, 64.0, 16.0), [0.0, 0.0, 1.0, 1.0], [0xffff_ffff; 4]);
+   list.items.push(DrawCmd::GlyphRun {run: GlyphRun {
+      atlas: coverage, atlas_revision: 0, vb, ib, sdf: false, color: color(BRAND_PINK, 255),
+   }});
+
+   // Row 3: the photo as an image mesh, then a per-vertex color gradient.
+   let (vb, ib) = quad(&mut list, rect(0.0, 48.0, 64.0, 16.0), [0.0, 0.0, 1.0, 1.0], [0xffff_ffff; 4]);
+   list.items.push(DrawCmd::ImageMesh {tex: photo, vb, ib, alpha: 1.0});
+   let left = color(GRADIENT_LEFT, 255).pack_rgba8();
+   let right = color(GRADIENT_RIGHT, 255).pack_rgba8();
+   let (vb, ib) = quad(&mut list, rect(64.0, 48.0, 64.0, 16.0), [0.0; 4], [left, right, left, right]);
+   list.items.push(DrawCmd::Solid {vb, ib, color: color(PAPER, 255)});
+   list
+}
+
+/// One analytic expectation inside the scene, in sRGB-encoded RGBA8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe
+{
+   pub label: &'static str,
+   pub x: u32,
+   pub y: u32,
+   pub expected: [u8; 4],
+   pub tolerance: u8,
+}
+
+fn over(source: [u8; 3], alpha: f32, backdrop: [u8; 3], mode: SdrCompositing) -> [u8; 4]
+{
+   let mut out = [255_u8; 4];
+   for channel in 0 .. 3
+   {
+      out[channel] = match mode
+      {
+         SdrCompositing::SrgbSourceOver =>
+         {
+            let value = f32::from(source[channel]) * alpha + f32::from(backdrop[channel]) * (1.0 - alpha);
+            value.round().clamp(0.0, 255.0) as u8
+         }
+         SdrCompositing::Linear => linear_to_srgb8(
+            srgb8_to_linear(source[channel]) * alpha + srgb8_to_linear(backdrop[channel]) * (1.0 - alpha),
+         ),
+      };
+   }
+   out
+}
+
+fn opaque(srgb: [u8; 3]) -> [u8; 4]
+{
+   [srgb[0], srgb[1], srgb[2], 255]
+}
+
+fn rgb(pixel: [u8; 4]) -> [u8; 3]
+{
+   [pixel[0], pixel[1], pixel[2]]
+}
+
+/// Analytic expectations for one compositing mode. Image and coverage blends
+/// allow one extra level for premultiplied 8-bit storage.
+#[must_use]
+pub fn probes(mode: SdrCompositing) -> Vec<Probe>
+{
+   let exact = MAX_CHANNEL_ERROR;
+   let stored = MAX_CHANNEL_ERROR + 1;
+   let violet = color(VIOLET, 255).pack_rgba8().to_le_bytes();
+   let violet = [0, 1, 2].map(|channel| linear_to_srgb8(f32::from(violet[channel]) / 255.0));
+   let photo = photo_pixel(10, 5);
+   let translucent = photo_pixel(56, 8);
+   let probe = |label, x, y, expected, tolerance| Probe {label, x, y, expected, tolerance};
+   vec![
+      probe("rrect brand pink", 8, 8, opaque(BRAND_PINK), exact),
+      probe("solid brand pink", 24, 8, opaque(BRAND_PINK), exact),
+      probe("solid dark", 40, 8, opaque(DARK), exact),
+      probe("rrect teal", 56, 8, opaque(TEAL), exact),
+      probe("per-vertex linear color", 72, 8, opaque(violet), exact),
+      probe("half-alpha amber over blue", 88, 8, over(AMBER, 128.0 / 255.0, BLUE, mode), exact),
+      probe("half-alpha shadow over pink", 104, 8, over(SHADOW, 128.0 / 255.0, BRAND_PINK, mode), exact),
+      probe("quarter white over dark", 120, 8, over([255; 3], 64.0 / 255.0, DARK, mode), exact),
+      probe("opaque photo texel", 10, 21, photo, exact),
+      probe(
+         "translucent photo texel over paper", 56, 24,
+         over(rgb(translucent), f32::from(translucent[3]) / 255.0, PAPER, mode), stored,
+      ),
+      probe("half-opacity photo over pink", 74, 21, over(rgb(photo), 0.5, BRAND_PINK, mode), stored),
+      probe("full-coverage ink", 16, 40, opaque(INK), exact),
+      probe("half-coverage ink over paper", 19, 40, over(INK, 128.0 / 255.0, PAPER, mode), stored),
+      probe("full-coverage pink on night", 80, 40, opaque(BRAND_PINK), exact),
+      probe("image mesh photo texel", 10, 53, photo, exact),
+   ]
+}

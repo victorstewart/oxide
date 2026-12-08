@@ -12,6 +12,14 @@
 ## Entry points list
 - `Color::pack_rgba8(self) -> u32`
   Clamps finite channels and packs `AABBGGRR`, with red in the least-significant byte.
+- `Color::pack_srgba8(self) -> u32` and `linear_rgba8_to_srgba8(rgba) -> u32`
+  Pack 8-bit GPU vertex colors with sRGB-encoded RGB and linear alpha. WebGPU and native wgpu use this form and decode it in WGSL, so their solid, glyph, spinner, and neon-marker colors match Metal's float colors instead of losing up to two output levels in dark channels.
+- `SdrCompositing::{Linear, SrgbSourceOver}`
+  The one SDR blend-space choice for every backend, fixed at renderer creation. `Linear` (default) blends linear light; `SrgbSourceOver` blends sRGB-encoded values like CSS and UIKit. Metal: `MetalRenderer::new_with_config_and_sdr_compositing`. Browser WebGPU: `BrowserRenderer::from_canvas_webgpu_with_sdr_compositing` or `from_canvas_id_webgpu_with_sdr_compositing`. Native wgpu: `HeadlessWgpuRenderer::new_with_sdr_compositing` or `request_with_adapter_policy_and_sdr_compositing`. Canvas2D always blends encoded values, so it only matches `SrgbSourceOver`.
+- `premultiply_srgba8_in_place(pixels)`
+  The one conversion from straight sRGBA8 bytes to the RGBA image contract: premultiplied linear light stored in an sRGB texture. Metal, WebGPU, and native wgpu all upload through it.
+- `color_conformance`
+  One cross-backend scene (sRGB-authored solids including brand pink 255,57,117, half-alpha blends, a translucent photo, A8 text coverage, an image mesh, and a vertex gradient) with analytic probes and one golden per compositing mode in `goldens/snapshots/color_conformance_{linear,srgb_source_over}.png`. Every backend must stay within `MAX_CHANNEL_ERROR` (1). Runners: `cargo test -p oxide-renderer-metal --features snapshot-tests --test color_conformance_tests` (owns regeneration via `OXIDE_UPDATE_COLOR_CONFORMANCE=1`) and `node scripts/check_webgpu_browser_golden.mjs --target color-conformance [--sdr-compositing linear]`.
 - `Vertex::rgba`
   On solid draws, zero inherits the command color and nonzero is the final interpolated vertex color.
 - `DrawList`

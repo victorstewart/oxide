@@ -14,6 +14,8 @@ Renderer colors are linear RGB. For an SDR canvas, WebGPU uses an sRGB view of t
 
 RGBA images follow Metal's contract: straight sRGBA8 bytes become premultiplied linear light in an `Rgba8UnormSrgb` texture through the shared `api::premultiply_srgba8_in_place` table. Opaque uploads skip the converted copy. Image, nine-slice, RGBA glyph, and `ImageMeshRgba` pipelines unpremultiply after filtering. A8 images are unchanged. `scripts/check_webgpu_browser_golden.mjs --target srgb-compositing --width 256 --height 256 [--sdr-compositing linear]` checks exact brand-pink, blend, image, ramp, and retained-layer bytes in either mode.
 
+The color helpers (`source_to_output`, `output_to_source`, `straight_image_sample`, `oxide_vertex_color`) come from `oxide_renderer_wgpu::COLOR_OUTPUT_WGSL`, the one WGSL definition shared with the native wgpu backend. 8-bit vertex and instance colors are packed with `Color::pack_srgba8` and decoded in the vertex shader. `--target color-conformance` renders the shared `oxide_renderer_api::color_conformance` scene and compares it with the same golden the Metal runner checks, within one level.
+
 The default product build contains ordinary renderer counters but no diagnostic allocator snapshots, CPU submit timing, memory scans, timestamp feature requests, query set, resolve buffer, or 48-slot readback ring. `diagnostic-instrumentation` restores that measurement path without changing rendering semantics.
 
 ## Entry points list

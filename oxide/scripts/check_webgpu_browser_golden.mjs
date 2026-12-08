@@ -17,11 +17,24 @@ const defaultScene3dGolden = join(repoRoot, "goldens", "snapshots", "webgpu_scen
 const defaultGlyphGolden = join(repoRoot, "goldens", "snapshots", "webgpu_glyph_atlas.png");
 const defaultSrgbCompositingGolden = join(repoRoot, "goldens", "snapshots", "webgpu_srgb_compositing.png");
 const defaultLinearCompositingGolden = join(repoRoot, "goldens", "snapshots", "webgpu_linear_compositing.png");
+// One golden per SDR compositing mode, shared by every backend. The Metal runner
+// (crates/renderer-metal/tests/color_conformance_tests.rs) checks the analytic
+// probes in oxide_renderer_api::color_conformance and owns regeneration.
+const colorConformanceGolden = {
+   "linear": join(repoRoot, "goldens", "snapshots", "color_conformance_linear.png"),
+   "srgb-source-over": join(repoRoot, "goldens", "snapshots", "color_conformance_srgb_source_over.png"),
+};
+const COLOR_CONFORMANCE_WIDTH = 128;
+const COLOR_CONFORMANCE_HEIGHT = 64;
+const COLOR_CONFORMANCE_MAX_CHANNEL_ERROR = 1;
 
 function defaultGoldenForTarget(target, sdrCompositing)
 {
    if (target === "srgb-compositing") {
       return sdrCompositing === "linear" ? defaultLinearCompositingGolden : defaultSrgbCompositingGolden;
+   }
+   if (target === "color-conformance") {
+      return colorConformanceGolden[sdrCompositing];
    }
    if (target === "app") {
       return defaultAppGolden;
@@ -279,14 +292,26 @@ function parseArgs(argv)
       }
    }
 
-   if (args.target !== "app" && args.target !== "glyph" && args.target !== "id-mask" && args.target !== "scene3d" && args.target !== "prepared" && args.target !== "local-layers" && args.target !== "rrect" && args.target !== "image" && args.target !== "nine-slice" && args.target !== "spinner" && args.target !== "neon-marker" && args.target !== "srgb-compositing") {
-      throw new Error("--target must be app, glyph, id-mask, scene3d, prepared, local-layers, rrect, image, nine-slice, spinner, neon-marker, or srgb-compositing");
+   if (args.target !== "app" && args.target !== "glyph" && args.target !== "id-mask" && args.target !== "scene3d" && args.target !== "prepared" && args.target !== "local-layers" && args.target !== "rrect" && args.target !== "image" && args.target !== "nine-slice" && args.target !== "spinner" && args.target !== "neon-marker" && args.target !== "srgb-compositing" && args.target !== "color-conformance") {
+      throw new Error("--target must be app, glyph, id-mask, scene3d, prepared, local-layers, rrect, image, nine-slice, spinner, neon-marker, srgb-compositing, or color-conformance");
    }
    if (args.sdrCompositing !== "srgb-source-over" && args.sdrCompositing !== "linear") {
       throw new Error("--sdr-compositing must be srgb-source-over or linear");
    }
    if (args.target === "srgb-compositing" && (args.width < 256 || args.height < 96 || args.dpr !== 1)) {
       throw new Error("--target srgb-compositing needs --width >= 256, --height >= 96, and --dpr 1");
+   }
+   if (args.target === "color-conformance") {
+      if (args.width < COLOR_CONFORMANCE_WIDTH || args.height < COLOR_CONFORMANCE_HEIGHT || args.dpr !== 1) {
+         throw new Error(`--target color-conformance needs --width >= ${COLOR_CONFORMANCE_WIDTH}, --height >= ${COLOR_CONFORMANCE_HEIGHT}, and --dpr 1`);
+      }
+      if (args.update) {
+         throw new Error("--target color-conformance compares with the shared cross-backend golden; regenerate it with the Metal runner");
+      }
+      // The scene is pixel-aligned: every backend must land within one level of the shared golden.
+      args.pixelTolerance = COLOR_CONFORMANCE_WIDTH * COLOR_CONFORMANCE_HEIGHT;
+      args.maxErrTolerance = COLOR_CONFORMANCE_MAX_CHANNEL_ERROR;
+      args.mseTolerance = 1;
    }
    if (!args.golden) {
       args.golden = defaultGoldenForTarget(args.target, args.sdrCompositing);
@@ -749,7 +774,7 @@ function browserUrl(args, baseUrl, reportEndpoint, startupOnly = false, canvasDi
       url.searchParams.set("canvas_quads", String(args.canvasQuads));
    }
    url.searchParams.set("capture_target", args.target);
-   if (args.target === "srgb-compositing") {
+   if (args.target === "srgb-compositing" || args.target === "color-conformance") {
       url.searchParams.set("sdr_compositing", args.sdrCompositing);
    }
    if (args.preparedFlat) {
@@ -1107,6 +1132,16 @@ function loadPngRgba(path)
    return { width, height, rgba };
 }
 
+function cropRgba(image, width, height)
+{
+   let rgba = new Uint8Array(width * height * 4);
+   for (let y = 0; y < height; y++) {
+      let start = y * image.width * 4;
+      rgba.set(image.rgba.subarray(start, start + width * 4), y * width * 4);
+   }
+   return { width, height, rgba };
+}
+
 function comparePngs(capture, golden)
 {
    if (capture.width !== golden.width || capture.height !== golden.height) {
@@ -1156,6 +1191,8 @@ function assertRendered(image, target, sdrCompositing)
       assertBackdropRegionRendered(image);
    } else if (target === "image" || target === "nine-slice") {
       assertImageRendered(image);
+   } else if (target === "color-conformance") {
+      // The shared golden comparison is the assertion; its probes run in the Metal runner.
    } else {
       assertAppRendered(image);
    }
@@ -5989,7 +6026,10 @@ async function captureAndCompare(args, captureUrl, out)
             console.log(`updated ${args.golden}`);
          }
          let golden = loadPngRgba(args.golden);
-         let diff = comparePngs(capture, golden);
+         let compared = args.target === "color-conformance"
+            ? cropRgba(capture, COLOR_CONFORMANCE_WIDTH, COLOR_CONFORMANCE_HEIGHT)
+            : capture;
+         let diff = comparePngs(compared, golden);
          console.log(`webgpu browser golden diff: pixdiff=${diff.pixdiff} max_err=${diff.maxErr} mse=${diff.mse.toFixed(3)}`);
          if (diff.pixdiff > args.pixelTolerance || diff.maxErr > args.maxErrTolerance || diff.mse > args.mseTolerance) {
             throw new Error(

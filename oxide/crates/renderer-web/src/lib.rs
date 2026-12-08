@@ -764,19 +764,23 @@ pub fn sanitize_scale(scale: f32) -> f32 {
     }
 }
 
-/// Converts an Oxide color to a Canvas2D CSS color string.
+/// Converts a linear Oxide color to a Canvas2D CSS color string.
+///
+/// CSS colors are sRGB-encoded, so RGB is encoded here; alpha stays linear.
+/// Canvas2D blends encoded values, which makes this backend equivalent to
+/// `SdrCompositing::SrgbSourceOver`.
 #[must_use]
 pub fn color_to_css(color: api::Color) -> String {
-    let r = color_channel(color.r);
-    let g = color_channel(color.g);
-    let b = color_channel(color.b);
+    let [r, g, b, _] = color.pack_srgba8().to_le_bytes();
     let a = color.a.clamp(0.0, 1.0);
     format!("rgba({r}, {g}, {b}, {a:.3})")
 }
 
-/// Converts packed Oxide RGBA vertex color to a Canvas2D CSS color string.
+/// Converts a packed linear Oxide vertex color (`Vertex::rgba`) to a Canvas2D
+/// CSS color string, sRGB-encoding RGB like [`color_to_css`].
 #[must_use]
 pub fn packed_rgba_to_css(rgba: u32) -> String {
+    let rgba = api::linear_rgba8_to_srgba8(rgba);
     let r = rgba & 0xFF;
     let g = (rgba >> 8) & 0xFF;
     let b = (rgba >> 16) & 0xFF;
