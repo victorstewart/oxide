@@ -789,9 +789,10 @@ fn build_init_stage<T>(
 
 const DEFAULT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
 
-/// SDR source-over blend space, shared with the WebGPU renderer. `SrgbSourceOver`
-/// requires a BGRA8Unorm drawable on Metal.
-pub use api::SdrCompositing;
+/// Source-over blend space, shared with the WebGPU renderer. On Metal,
+/// `SrgbSourceOver` renders to BGRA8Unorm for SDR and to BGRA10_XR holding
+/// extended sRGB encoding for HDR; see [`MetalRenderer::output_color_space`].
+pub use api::{OutputColorSpace, SdrCompositing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalRendererConfig {
@@ -1164,6 +1165,7 @@ pub struct MetalRenderer {
     sampler: Option<SamplerState>,
     nearest_sampler: Option<SamplerState>,
     color_format: MTLPixelFormat,
+    sdr_compositing: SdrCompositing,
     config: MetalRendererConfig,
     sample_count: u32,
     hdr_enabled: bool,
@@ -1718,10 +1720,6 @@ impl MetalRenderer {
     }
 
     fn new_with_config_impl(config: MetalRendererConfig, compositing: SdrCompositing) -> Result<Self, MetalInitError> {
-        if config.wants_hdr && compositing == SdrCompositing::SrgbSourceOver
-        {
-           return Err(MetalInitError::Configuration(String::from("sRGB source-over requires SDR output")));
-        }
         let simulator = running_on_ios_simulator();
         let frame_resource_depth = config.frame_resource_depth.clamp(1, MAX_FRAME_RESOURCE_DEPTH);
         ios_log(&format!(
@@ -1766,11 +1764,14 @@ impl MetalRenderer {
             sample_count = 1;
         }
 
+        // BGRA10_XR stores what the shaders write: linear light for `Linear`, or
+        // the sign-symmetric sRGB encoding for `SrgbSourceOver`, whose 1/510 steps
+        // hold every 8-bit sRGB level exactly and whose range keeps EDR headroom.
+        let sdr_format =
+            if compositing == SdrCompositing::SrgbSourceOver {MTLPixelFormat::BGRA8Unorm}
+            else {MTLPixelFormat::BGRA8Unorm_sRGB};
         let mut hdr_enabled = apply_simulator_hdr(simulator, config.wants_hdr);
-        let mut color_format =
-            if hdr_enabled { MTLPixelFormat::BGRA10_XR }
-            else if compositing == SdrCompositing::SrgbSourceOver {MTLPixelFormat::BGRA8Unorm}
-            else { MTLPixelFormat::BGRA8Unorm_sRGB };
+        let mut color_format = if hdr_enabled {MTLPixelFormat::BGRA10_XR} else {sdr_format};
 
         let direct_preview_only = config.direct_preview_only;
         let build_pipelines = |fmt: MTLPixelFormat| -> Result<_, MetalInitError> {
@@ -1927,7 +1928,7 @@ impl MetalRenderer {
                 Err(err) => {
                     if hdr_enabled {
                         hdr_enabled = false;
-                        color_format = MTLPixelFormat::BGRA8Unorm_sRGB;
+                        color_format = sdr_format;
                         continue;
                     }
                     return Err(err);
@@ -2440,6 +2441,7 @@ impl MetalRenderer {
             sampler,
             nearest_sampler,
             color_format,
+            sdr_compositing: compositing,
             config: applied_config,
             sample_count,
             hdr_enabled,
@@ -2658,12 +2660,33 @@ impl MetalRenderer {
         Self::new_with_config_impl(config, SdrCompositing::Linear)
     }
 
-   /// Select the SDR blend space at initialization. Shader libraries and pipelines
-   /// are prepared once; the warm frame loop does not compile or switch libraries.
-   /// `SrgbSourceOver` hosts must supply a BGRA8Unorm drawable tagged as sRGB.
+   /// Select the source-over blend space at initialization, with `wants_hdr` on or
+   /// off. Shader libraries and pipelines are prepared once; the warm frame loop
+   /// does not compile or switch libraries. Hosts tag the drawable with
+   /// [`Self::output_color_space`] and size it with the renderer's color format.
    pub fn new_with_config_and_sdr_compositing(config: MetalRendererConfig, compositing: SdrCompositing) -> Result<Self, MetalInitError>
    {
       Self::new_with_config_impl(config, compositing)
+   }
+
+   /// The blend space selected at initialization.
+   pub fn sdr_compositing(&self) -> SdrCompositing
+   {
+      self.sdr_compositing
+   }
+
+   /// Whether output is BGRA10_XR extended range; false after an SDR fallback.
+   pub fn hdr_enabled(&self) -> bool
+   {
+      self.hdr_enabled
+   }
+
+   /// The color space the host's drawable must be tagged with:
+   /// `kCGColorSpaceSRGB`, `kCGColorSpaceExtendedSRGB`, or
+   /// `kCGColorSpaceExtendedLinearSRGB`.
+   pub fn output_color_space(&self) -> OutputColorSpace
+   {
+      self.sdr_compositing.output_color_space(self.hdr_enabled)
    }
 
     pub fn new_default() -> Result<Self, MetalInitError> {
@@ -5885,7 +5908,7 @@ impl MetalRenderer {
         if self.frame_color_initialized && self.persistent_target_valid {
             ca0.set_load_action(MTLLoadAction::Load);
         } else if let Some(color) = pass.clear_color {
-            let color = color_for_target(color, self.color_format);
+            let color = color_for_target(color, self.sdr_compositing);
             ca0.set_load_action(MTLLoadAction::Clear);
             ca0.set_clear_color(MTLClearColor {
                 red: color.r as f64,
@@ -10976,20 +10999,9 @@ fn yuv_to_rgb_bt709_full_range(y: f32, u: f32, v: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn color_for_target(mut color: api::Color, format: MTLPixelFormat) -> api::Color
+fn color_for_target(mut color: api::Color, compositing: SdrCompositing) -> api::Color
 {
-   if format == MTLPixelFormat::BGRA8Unorm
-   {
-      let encode = |value: f32| {
-         let magnitude = value.abs();
-         let encoded = if magnitude <= 0.003_130_8 {magnitude * 12.92}
-            else {1.055 * magnitude.powf(1.0 / 2.4) - 0.055};
-         encoded.copysign(value)
-      };
-      color.r = encode(color.r);
-      color.g = encode(color.g);
-      color.b = encode(color.b);
-   }
+   [color.r, color.g, color.b] = compositing.output_rgb([color.r, color.g, color.b]);
    color
 }
 

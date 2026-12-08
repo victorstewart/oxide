@@ -216,3 +216,4 @@ Stable assets that are repeatedly sampled below source resolution call `image_cr
 - 2026-05-13: Reused the shared scene3d matrix multiply and collapsed repeated Metal alpha/additive blend-state setup plus duplicate ID-mask halo scans.
 - 2026-05-13: Removed the legacy CPU ID-mask upload path and pooled GPU ID-mask render targets plus raster vertex uploads in the renderer frame ring.
 - 2026-05-13: Moved ID-mask GPU compositor and neon-marker encode internals into focused modules without changing the public renderer API.
+- 2026-12-08: `SrgbSourceOver` with `wants_hdr` renders extended sRGB encoding to BGRA10_XR instead of failing; added `sdr_compositing`, `hdr_enabled`, and `output_color_space` for drawable tagging.

@@ -659,12 +659,8 @@ impl MetalRenderer {
 
         // The compositor's light, seam, and halo arithmetic runs on these values
         // and writes them unconverted, so encode the linear style colors into the
-        // selected SDR blend space once here (BGRA8Unorm is SrgbSourceOver).
-        let compositing = if self.color_format == MTLPixelFormat::BGRA8Unorm {
-            api::SdrCompositing::SrgbSourceOver
-        } else {
-            api::SdrCompositing::Linear
-        };
+        // selected blend space once here.
+        let compositing = self.sdr_compositing;
         let rgba = |rgb: [f32; 3]| {
             let [r, g, b] = compositing.output_rgb(rgb);
             [r, g, b, 1.0]

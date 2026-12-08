@@ -300,3 +300,54 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
       probe("vertex gradient quarter", 80, 56, gradient(16.5 / 64.0, mode), exact),
    ]
 }
+
+/// Height of the extended-range variant: the shared scene, then one headroom row.
+pub const HDR_HEIGHT: u32 = HEIGHT + 16;
+
+/// Linear light above 1.0 in the headroom row; an HDR target must keep it.
+pub const HEADROOM: [f32; 3] = [1.5, 1.0, 0.25];
+
+/// The shared scene for an extended-range target. Rows `0..HEIGHT` are
+/// [`draw_list`] and must match the shared golden; the row below draws
+/// [`HEADROOM`] opaque on the left and at half alpha over paper on the right.
+#[must_use]
+pub fn hdr_draw_list(photo: ImageHandle, coverage: ImageHandle) -> DrawList
+{
+   let mut list = draw_list(photo, coverage);
+   let headroom = Color::rgba(HEADROOM[0], HEADROOM[1], HEADROOM[2], 1.0);
+   let y = HEIGHT as f32;
+   solid(&mut list, rect(0.0, y, WIDTH as f32, 16.0), color(PAPER, 255));
+   rrect(&mut list, rect(0.0, y, 64.0, 16.0), headroom);
+   rrect(&mut list, rect(64.0, y, 64.0, 16.0), Color {a: 0.5, ..headroom});
+   list
+}
+
+/// One expectation in the headroom row, as output-domain values: linear light
+/// for `Linear`, extended sRGB encoding for `SrgbSourceOver`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrProbe
+{
+   pub label: &'static str,
+   pub x: u32,
+   pub y: u32,
+   pub expected: [f32; 3],
+   pub tolerance: f32,
+}
+
+/// Headroom-row expectations. The tolerance is two steps of a 10-bit
+/// extended-range target (1/510 each).
+#[must_use]
+pub fn hdr_probes(mode: SdrCompositing) -> Vec<HdrProbe>
+{
+   let headroom = mode.output_rgb(HEADROOM);
+   let paper = mode.output_rgb(PAPER.map(srgb8_to_linear));
+   let y = HEIGHT + 8;
+   vec![
+      HdrProbe {label: "opaque headroom", x: 32, y, expected: headroom, tolerance: 2.0 / 510.0},
+      HdrProbe {
+         label: "half-alpha headroom over paper", x: 96, y,
+         expected: [0, 1, 2].map(|channel| (headroom[channel] + paper[channel]) * 0.5),
+         tolerance: 2.0 / 510.0,
+      },
+   ]
+}

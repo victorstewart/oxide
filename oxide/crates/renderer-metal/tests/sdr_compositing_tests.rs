@@ -4,7 +4,7 @@
 ))]
 
 use oxide_renderer_api::{self as api, Renderer};
-use oxide_renderer_metal::{MetalInitError, MetalRenderer, MetalRendererConfig, SdrCompositing};
+use oxide_renderer_metal::{MetalRenderer, MetalRendererConfig, OutputColorSpace, SdrCompositing};
 
 fn srgb_to_linear(value: f32) -> f32
 {
@@ -135,13 +135,21 @@ fn sdr_compositing_prepared_snapshot_uses_the_selected_output_domain()
 }
 
 #[test]
-fn sdr_compositing_rejects_hdr()
+fn sdr_compositing_reports_the_drawable_color_space()
 {
-   let config = MetalRendererConfig {wants_hdr: true, ..MetalRendererConfig::default()};
-   assert!(matches!(
-      MetalRenderer::new_with_config_and_sdr_compositing(config, SdrCompositing::SrgbSourceOver),
-      Err(MetalInitError::Configuration(_)),
-   ));
+   let hdr = MetalRendererConfig {wants_hdr: true, ..MetalRendererConfig::default()};
+   let cases = [
+      (MetalRendererConfig::default(), SdrCompositing::Linear, OutputColorSpace::Srgb),
+      (MetalRendererConfig::default(), SdrCompositing::SrgbSourceOver, OutputColorSpace::Srgb),
+      (hdr, SdrCompositing::Linear, OutputColorSpace::ExtendedLinearSrgb),
+      (hdr, SdrCompositing::SrgbSourceOver, OutputColorSpace::ExtendedSrgb),
+   ];
+   for (config, mode, space) in cases
+   {
+      let renderer = MetalRenderer::new_with_config_and_sdr_compositing(config, mode).expect("renderer");
+      assert_eq!(renderer.hdr_enabled(), config.wants_hdr, "test device must expose Metal BGRA10_XR EDR");
+      assert_eq!((renderer.sdr_compositing(), renderer.output_color_space()), (mode, space));
+   }
 }
 
 fn layered_snapshot() -> api::RenderSnapshot

@@ -10,7 +10,9 @@
 use std::path::PathBuf;
 
 use oxide_renderer_api::{self as api, color_conformance as scene, Renderer};
-use oxide_renderer_metal::{MetalRenderer, MetalRendererConfig, SdrCompositing};
+use oxide_renderer_metal::{
+   MetalRenderer, MetalRendererConfig, MetalSnapshotColorFormat, OutputColorSpace, SdrCompositing,
+};
 
 fn golden_path(mode: SdrCompositing) -> PathBuf
 {
@@ -67,10 +69,14 @@ fn write_png(path: &PathBuf, rgba: &[u8])
 
 fn check(mode: SdrCompositing)
 {
-   let rgba = render(mode);
+   check_shared_rows(mode, &render(mode), true);
+}
+
+fn check_shared_rows(mode: SdrCompositing, rgba: &[u8], update: bool)
+{
    for probe in scene::probes(mode)
    {
-      let actual = pixel(&rgba, probe.x, probe.y);
+      let actual = pixel(rgba, probe.x, probe.y);
       for channel in 0 .. 4
       {
          assert!(
@@ -80,13 +86,13 @@ fn check(mode: SdrCompositing)
       }
    }
    let path = golden_path(mode);
-   if std::env::var_os("OXIDE_UPDATE_COLOR_CONFORMANCE").is_some()
+   if update && std::env::var_os("OXIDE_UPDATE_COLOR_CONFORMANCE").is_some()
    {
-      write_png(&path, &rgba);
+      write_png(&path, rgba);
    }
    let golden = read_png(&path);
    let mut worst = (0_u8, 0_u32, 0_u32);
-   for (index, (actual, expected)) in rgba.iter().zip(&golden).enumerate()
+   for (index, (actual, expected)) in rgba[.. golden.len()].iter().zip(&golden).enumerate()
    {
       let error = actual.abs_diff(*expected);
       if error > worst.0
@@ -111,4 +117,84 @@ fn metal_matches_shared_color_conformance_golden_linear()
 fn metal_matches_shared_color_conformance_golden_srgb_source_over()
 {
    check(SdrCompositing::SrgbSourceOver);
+}
+
+/// Renders the extended-range scene to BGRA10_XR and returns output-domain RGB
+/// floats plus straight alpha per pixel, row-major over `WIDTH x HDR_HEIGHT`.
+fn render_hdr(mode: SdrCompositing) -> Vec<[f32; 4]>
+{
+   let config = MetalRendererConfig {wants_hdr: true, ..MetalRendererConfig::default()};
+   let mut renderer = MetalRenderer::new_with_config_and_sdr_compositing(config, mode).expect("renderer");
+   assert!(renderer.hdr_enabled(), "test device must expose Metal BGRA10_XR EDR");
+   assert_eq!(renderer.sdr_compositing(), mode);
+   let space = match mode
+   {
+      SdrCompositing::Linear => OutputColorSpace::ExtendedLinearSrgb,
+      SdrCompositing::SrgbSourceOver => OutputColorSpace::ExtendedSrgb,
+   };
+   assert_eq!(renderer.output_color_space(), space);
+   renderer.resize(scene::WIDTH, scene::HDR_HEIGHT, 1.0).expect("resize");
+   let photo = renderer.image_create_rgba8(scene::PHOTO_WIDTH, scene::PHOTO_HEIGHT, &scene::photo_srgba8(), scene::PHOTO_WIDTH as usize * 4);
+   let coverage = renderer.image_create_a8(scene::COVERAGE_WIDTH, scene::COVERAGE_HEIGHT, &scene::coverage_a8(), scene::COVERAGE_WIDTH as usize);
+   let token = renderer.begin_frame(&api::FrameTarget, None);
+   renderer.encode_pass(&scene::hdr_draw_list(photo, coverage));
+   renderer.submit(token).expect("submit");
+   let readback = renderer.readback_color_snapshot().expect("readback");
+   assert_eq!(readback.format, MetalSnapshotColorFormat::Bgra10Xr);
+   assert_eq!((readback.width, readback.height), (scene::WIDTH, scene::HDR_HEIGHT));
+   // BGRA10_XR: each channel is the top 10 bits of a little-endian u16, and
+   // value = (stored - 384) / 510, so every 8-bit level k is stored as 384 + 2k.
+   readback.bytes.chunks_exact(8).map(|texel| {
+      let channel = |offset: usize| {
+         (f32::from(u16::from_le_bytes([texel[offset], texel[offset + 1]]) >> 6) - 384.0) / 510.0
+      };
+      [channel(4), channel(2), channel(0), channel(6)]
+   }).collect()
+}
+
+fn check_hdr(mode: SdrCompositing)
+{
+   let texels = render_hdr(mode);
+   let at = |x: u32, y: u32| texels[(y * scene::WIDTH + x) as usize];
+   assert!((at(0, 0)[3] - 1.0).abs() < 1e-3, "{mode:?}: opaque alpha decodes to {}", at(0, 0)[3]);
+   // Shared rows: an 8-bit view of the extended values must match the SDR golden.
+   let rgba: Vec<u8> = texels[.. (scene::WIDTH * scene::HEIGHT) as usize].iter().flat_map(|texel| {
+      let encoded = match mode
+      {
+         SdrCompositing::SrgbSourceOver => [texel[0], texel[1], texel[2]],
+         SdrCompositing::Linear => SdrCompositing::SrgbSourceOver.output_rgb([texel[0], texel[1], texel[2]]),
+      };
+      let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+      [byte(encoded[0]), byte(encoded[1]), byte(encoded[2]), byte(texel[3])]
+   }).collect();
+   check_shared_rows(mode, &rgba, false);
+   for probe in scene::hdr_probes(mode)
+   {
+      let actual = at(probe.x, probe.y);
+      for channel in 0 .. 3
+      {
+         assert!(
+            (actual[channel] - probe.expected[channel]).abs() <= probe.tolerance,
+            "{mode:?} {}: {actual:?}, expected {:?} ±{}", probe.label, probe.expected, probe.tolerance,
+         );
+      }
+   }
+   assert!(at(32, scene::HEIGHT + 8)[0] > 1.0, "{mode:?}: headroom above 1.0 was clipped");
+}
+
+#[test]
+fn metal_hdr_srgb_source_over_matches_shared_golden_and_keeps_headroom()
+{
+   check_hdr(SdrCompositing::SrgbSourceOver);
+}
+
+#[test]
+fn metal_hdr_srgb_source_over_stores_brand_pink_on_exact_xr_levels()
+{
+   let texels = render_hdr(SdrCompositing::SrgbSourceOver);
+   let pink = texels[(8 * scene::WIDTH + 8) as usize];
+   for (channel, byte) in scene::BRAND_PINK.into_iter().enumerate()
+   {
+      assert_eq!((pink[channel] * 510.0).round(), f32::from(byte) * 2.0, "brand pink channel {channel}: {pink:?}");
+   }
 }

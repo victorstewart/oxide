@@ -226,10 +226,12 @@ pub fn linear_rgba8_to_srgba8(rgba: u32) -> u32
       | (rgba & 0xff00_0000)
 }
 
-/// SDR source-over blend space, selected once when a renderer is created.
+/// Source-over blend space, selected once when a renderer is created, with SDR
+/// or HDR output alike.
 ///
 /// CPU [`Color`] values and uploaded sRGB images keep their linear contracts in
-/// both modes; alpha is never gamma encoded.
+/// both modes; alpha is never gamma encoded. A host tags its drawable with
+/// [`SdrCompositing::output_color_space`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SdrCompositing
 {
@@ -237,8 +239,23 @@ pub enum SdrCompositing
    #[default]
    Linear,
    /// Encode each source to sRGB before blending, as conventional UIKit UI and
-   /// CSS do. Requires an 8-bit unorm SDR target; incompatible with HDR output.
+   /// CSS do. SDR output uses an 8-bit unorm target. HDR output uses an
+   /// extended-range target holding the sign-symmetric sRGB encoding, so SDR
+   /// content displays as in SDR output and values above 1.0 keep their headroom.
    SrgbSourceOver,
+}
+
+/// Color space a host tags its drawable with, so the compositor reads the
+/// renderer's output values as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputColorSpace
+{
+   /// sRGB in `0.0..=1.0` (`kCGColorSpaceSRGB`, CSS `srgb`).
+   Srgb,
+   /// Sign-symmetric sRGB encoding beyond `0.0..=1.0` (`kCGColorSpaceExtendedSRGB`).
+   ExtendedSrgb,
+   /// Linear-light sRGB primaries beyond `0.0..=1.0` (`kCGColorSpaceExtendedLinearSRGB`).
+   ExtendedLinearSrgb,
 }
 
 impl SdrCompositing
@@ -261,6 +278,19 @@ impl SdrCompositing
                else {1.055 * magnitude.powf(1.0 / 2.4) - 0.055};
             encoded.copysign(value)
          }),
+      }
+   }
+
+   /// The drawable color space for this mode: `Srgb` for SDR output, and for HDR
+   /// output `ExtendedSrgb` (`SrgbSourceOver`) or `ExtendedLinearSrgb` (`Linear`).
+   #[must_use]
+   pub fn output_color_space(self, hdr: bool) -> OutputColorSpace
+   {
+      match (self, hdr)
+      {
+         (_, false) => OutputColorSpace::Srgb,
+         (Self::Linear, true) => OutputColorSpace::ExtendedLinearSrgb,
+         (Self::SrgbSourceOver, true) => OutputColorSpace::ExtendedSrgb,
       }
    }
 }
