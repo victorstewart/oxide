@@ -137,3 +137,17 @@ fn color_conformance_scene_is_complete_and_its_probes_stay_inside_the_frame()
       color_conformance::golden_file_name(SdrCompositing::SrgbSourceOver),
    );
 }
+
+#[test]
+fn sdr_compositing_output_rgb_encodes_only_for_srgb_source_over()
+{
+   let linear = Color::from_srgba8(219, 100, 5, 255);
+   let rgb = [linear.r, linear.g, linear.b];
+   assert_eq!(SdrCompositing::Linear.output_rgb(rgb), rgb);
+   let encoded = SdrCompositing::SrgbSourceOver.output_rgb(rgb);
+   for (channel, expected) in [219_u8, 100, 5].into_iter().enumerate()
+   {
+      assert_close(encoded[channel], f32::from(expected) / 255.0);
+   }
+   assert_close(SdrCompositing::SrgbSourceOver.output_rgb([-0.5, 0.0, 1.0])[0], -0.735_356_9);
+}

@@ -7219,7 +7219,7 @@ impl WebGpuRenderer {
             }
 
             let compositor = align_uniform_bytes(&mut self.id_mask_uniform_bytes, alignment);
-            write_id_mask_compositor_uniform_bytes(&mut self.id_mask_uniform_bytes, draw);
+            write_id_mask_compositor_uniform_bytes(&mut self.id_mask_uniform_bytes, draw, self.sdr_compositing);
             self.id_mask_uniform_offsets.push(IdMaskUniformOffsets {
                 raster,
                 field_first,
@@ -14099,7 +14099,11 @@ fn id_mask_field_uniform_bytes(
     out
 }
 
-fn write_id_mask_compositor_uniform_bytes(out: &mut Vec<u8>, draw: &IdMaskDraw) {
+fn write_id_mask_compositor_uniform_bytes(
+    out: &mut Vec<u8>,
+    draw: &IdMaskDraw,
+    compositing: api::SdrCompositing,
+) {
     let start = out.len();
     out.reserve(ID_MASK_COMPOSITOR_UNIFORM_SIZE_BYTES);
     for value in [draw.viewport.x, draw.viewport.y, draw.viewport.w, draw.viewport.h] {
@@ -14129,29 +14133,26 @@ fn write_id_mask_compositor_uniform_bytes(out: &mut Vec<u8>, draw: &IdMaskDraw) 
     ] {
         push_f32(out, value);
     }
-    for style in draw.city_styles {
-        push_f32(out, style.fill_rgb[0]);
-        push_f32(out, style.fill_rgb[1]);
-        push_f32(out, style.fill_rgb[2]);
+    // The compositor's light, seam, and halo arithmetic runs on these values and
+    // writes them unconverted, so encode the linear style colors into the selected
+    // SDR blend space once here, as Metal does.
+    let push_rgb = |out: &mut Vec<u8>, rgb: [f32; 3]| {
+        for value in compositing.output_rgb(rgb) {
+            push_f32(out, value);
+        }
         push_f32(out, 1.0);
+    };
+    for style in draw.city_styles {
+        push_rgb(out, style.fill_rgb);
     }
     for style in draw.city_styles {
-        push_f32(out, style.edge_rgb[0]);
-        push_f32(out, style.edge_rgb[1]);
-        push_f32(out, style.edge_rgb[2]);
-        push_f32(out, 1.0);
+        push_rgb(out, style.edge_rgb);
     }
     for style in draw.city_styles {
-        push_f32(out, style.seam_rgb[0]);
-        push_f32(out, style.seam_rgb[1]);
-        push_f32(out, style.seam_rgb[2]);
-        push_f32(out, 1.0);
+        push_rgb(out, style.seam_rgb);
     }
     for rgb in draw.neighborhood_colors {
-        push_f32(out, rgb[0]);
-        push_f32(out, rgb[1]);
-        push_f32(out, rgb[2]);
-        push_f32(out, 1.0);
+        push_rgb(out, rgb);
     }
     debug_assert_eq!(out.len() - start, ID_MASK_COMPOSITOR_UNIFORM_SIZE_BYTES);
 }
@@ -15260,11 +15261,13 @@ fn id_mask_compositor_packed_color(input: IdMaskCompositorRaster) -> vec4<f32> {
 // Every compositor color is a linear source color; encode it for the output domain.
 @fragment
 fn fs_id_mask_compositor(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
-   return source_to_output(id_mask_compositor_color(input));
+   // Style colors arrive already in the selected SDR blend space; see
+   // write_id_mask_compositor_uniform_bytes.
+   return id_mask_compositor_color(input);
 }
 
 @fragment
 fn fs_id_mask_compositor_packed(input: IdMaskCompositorRaster) -> @location(0) vec4<f32> {
-   return source_to_output(id_mask_compositor_packed_color(input));
+   return id_mask_compositor_packed_color(input);
 }
 "#;

@@ -499,7 +499,10 @@ inline float4 composite_id_mask(IdMaskCompositorRaster in,
     }
   }
 
-  return source_to_output(float4(fill, 0.96));
+  // Style colors arrive already in the selected SDR blend space (encoded on the
+  // CPU for sRGB compositing), so light, seam, and halo math matches the
+  // sRGB-domain look and the result is written unconverted.
+  return float4(fill, 0.96);
 }
 
 fragment float4 f_id_mask_compositor(IdMaskCompositorRaster in [[stage_in]],

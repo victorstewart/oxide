@@ -657,18 +657,30 @@ impl MetalRenderer {
             ));
         };
 
+        // The compositor's light, seam, and halo arithmetic runs on these values
+        // and writes them unconverted, so encode the linear style colors into the
+        // selected SDR blend space once here (BGRA8Unorm is SrgbSourceOver).
+        let compositing = if self.color_format == MTLPixelFormat::BGRA8Unorm {
+            api::SdrCompositing::SrgbSourceOver
+        } else {
+            api::SdrCompositing::Linear
+        };
+        let rgba = |rgb: [f32; 3]| {
+            let [r, g, b] = compositing.output_rgb(rgb);
+            [r, g, b, 1.0]
+        };
         let mut city_fill_colors = [[0.0_f32; 4]; id_mask_compositor::ID_MASK_MAX_CITY_STYLES];
         let mut city_edge_colors = [[0.0_f32; 4]; id_mask_compositor::ID_MASK_MAX_CITY_STYLES];
         let mut city_seam_colors = [[0.0_f32; 4]; id_mask_compositor::ID_MASK_MAX_CITY_STYLES];
         for (idx, style) in city_styles.iter().enumerate() {
-            city_fill_colors[idx] = [style.fill_rgb[0], style.fill_rgb[1], style.fill_rgb[2], 1.0];
-            city_edge_colors[idx] = [style.edge_rgb[0], style.edge_rgb[1], style.edge_rgb[2], 1.0];
-            city_seam_colors[idx] = [style.seam_rgb[0], style.seam_rgb[1], style.seam_rgb[2], 1.0];
+            city_fill_colors[idx] = rgba(style.fill_rgb);
+            city_edge_colors[idx] = rgba(style.edge_rgb);
+            city_seam_colors[idx] = rgba(style.seam_rgb);
         }
         let mut neighborhood_colors =
             [[0.0_f32; 4]; id_mask_compositor::ID_MASK_MAX_NEIGHBORHOOD_COLORS];
         for (idx, rgb) in neighborhood_colors_src.iter().enumerate() {
-            neighborhood_colors[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+            neighborhood_colors[idx] = rgba(*rgb);
         }
         let params = CompositorGpuParams {
             viewport: [viewport.x, viewport.y, viewport.w, viewport.h],

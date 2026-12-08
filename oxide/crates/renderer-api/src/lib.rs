@@ -241,6 +241,30 @@ pub enum SdrCompositing
    SrgbSourceOver,
 }
 
+impl SdrCompositing
+{
+   /// Maps linear RGB into this mode's blend space: unchanged for `Linear`,
+   /// sRGB-encoded (sign-symmetric, unclamped) for `SrgbSourceOver`.
+   ///
+   /// Use it for CPU-side colors that a shader blends or writes without its own
+   /// output conversion, such as clear colors and the ID-mask compositor's style
+   /// colors, so their per-pixel arithmetic runs in the same space as source-over.
+   #[must_use]
+   pub fn output_rgb(self, rgb: [f32; 3]) -> [f32; 3]
+   {
+      match self
+      {
+         Self::Linear => rgb,
+         Self::SrgbSourceOver => rgb.map(|value| {
+            let magnitude = value.abs();
+            let encoded = if magnitude <= 0.003_130_8 {magnitude * 12.92}
+               else {1.055 * magnitude.powf(1.0 / 2.4) - 0.055};
+            encoded.copysign(value)
+         }),
+      }
+   }
+}
+
 fn srgb8_to_linear(value: u8) -> f32
 {
    let value = value as f32 / 255.0;

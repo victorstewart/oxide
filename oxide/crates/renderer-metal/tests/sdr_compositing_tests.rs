@@ -241,3 +241,88 @@ fn sdr_compositing_encodes_an_srgb_image_before_opacity_blending()
       }
    }
 }
+
+fn id_mask_city_fill(mode: SdrCompositing, fill: api::Color) -> [u8; 4]
+{
+   use oxide_renderer_metal::id_mask_compositor::{
+      IdMaskCityStyle, IdMaskCompositorMode, IdMaskGpuCompositorPass, IdMaskGpuRasterPass, IdMaskPolishConfig,
+      IdMaskRasterChunk, IdMaskRasterProjection, IdMaskRasterVertex, ID_MASK_MAX_CITY_STYLES,
+      ID_MASK_MAX_NEIGHBORHOOD_COLORS,
+   };
+
+   let vertices = [
+      IdMaskRasterVertex::new_world([-1.0, -1.0, 0.0], 1, 2),
+      IdMaskRasterVertex::new_world([1.0, -1.0, 0.0], 1, 2),
+      IdMaskRasterVertex::new_world([-1.0, 1.0, 0.0], 1, 2),
+      IdMaskRasterVertex::new_world([-1.0, 1.0, 0.0], 1, 2),
+      IdMaskRasterVertex::new_world([1.0, -1.0, 0.0], 1, 2),
+      IdMaskRasterVertex::new_world([1.0, 1.0, 0.0], 1, 2),
+   ];
+   let chunks = [IdMaskRasterChunk {content_hash: 0x5352_4742, first_vertex: 0, vertex_count: 6}];
+   let mut projection = IdMaskRasterProjection::world_3d([
+      [1.0, 0.0, 0.0, 0.0],
+      [0.0, 1.0, 0.0, 0.0],
+      [0.0, 0.0, 1.0, 0.0],
+      [0.0, 0.0, 0.0, 1.0],
+   ]);
+   projection.model_to_world[0][0] = 1.0;
+   let mut neighborhood_colors = [[0.0; 3]; ID_MASK_MAX_NEIGHBORHOOD_COLORS];
+   neighborhood_colors[2] = [fill.r, fill.g, fill.b];
+   let pass = IdMaskGpuCompositorPass {
+      raster: IdMaskGpuRasterPass {
+         viewport: api::RectF::new(0.0, 0.0, 16.0, 16.0),
+         mask_width: 16,
+         mask_height: 16,
+         mask_scale: 1.0,
+         vertex_revision: 1,
+         vertices: &vertices,
+         chunks: &chunks,
+         projection,
+      },
+      city_styles: [IdMaskCityStyle::default(); ID_MASK_MAX_CITY_STYLES],
+      neighborhood_colors,
+      mode: IdMaskCompositorMode::Beauty,
+      glow_enabled: false,
+      darken_background_alpha: 0.0,
+      polish: IdMaskPolishConfig::default(),
+   };
+   let mut renderer = MetalRenderer::new_with_config_and_sdr_compositing(MetalRendererConfig::default(), mode).expect("renderer");
+   renderer.resize(16, 16, 1.0).expect("resize");
+   let token = renderer.begin_frame(&api::FrameTarget, None);
+   renderer.encode_pass(&api::DrawList {items: vec![rect(api::Color::from_srgba8(40, 40, 40, 255))], ..api::DrawList::default()});
+   renderer.encode_id_mask_gpu_compositor(&pass).expect("encode id mask");
+   renderer.submit(token).expect("submit id mask");
+   let (_, _, bytes) = renderer.readback_bgra8().expect("id mask readback");
+   pixel(&bytes, 16, 8, 8)
+}
+
+#[test]
+fn sdr_compositing_id_mask_fill_light_runs_in_the_selected_blend_space()
+{
+   // Nametag's London fill, authored in sRGB and passed as a linear color.
+   let source = [219_u8, 100, 5];
+   let fill = api::Color::from_srgba8(source[0], source[1], source[2], 255);
+   // Pixel (8, 8) of a 16 px mask: top-left light 1 - 8.5 / 16, so light = 0.92 + 0.08 * that.
+   let light = 0.92 + 0.08 * (1.0 - 8.5 / 16.0);
+   let alpha = 0.96;
+   for mode in [SdrCompositing::Linear, SdrCompositing::SrgbSourceOver]
+   {
+      let actual = id_mask_city_fill(mode, fill);
+      let background = [40_u8; 3];
+      let expected = rgba8([0, 1, 2].map(|index| {
+         let encoded = f32::from(source[index]) / 255.0;
+         let backdrop = f32::from(background[index]) / 255.0;
+         match mode
+         {
+            SdrCompositing::SrgbSourceOver => encoded * light * alpha + backdrop * (1.0 - alpha),
+            SdrCompositing::Linear => linear_to_srgb(
+               srgb_to_linear(encoded) * light * alpha + srgb_to_linear(backdrop) * (1.0 - alpha),
+            ),
+         }
+      }));
+      for channel in 0 .. 3
+      {
+         assert!(actual[channel].abs_diff(expected[channel]) <= 1, "{mode:?} channel {channel}: {actual:?}, expected {expected:?}");
+      }
+   }
+}
