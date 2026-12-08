@@ -600,8 +600,12 @@ fn wasm_webgpu_solid_vertex_colors_decode_aabbggrr_and_interpolate()
    assert!(solid.matches("color,true").count() >= 3);
    assert!(vertex.contains("ifrgba==0{inherited}else{api::linear_rgba8_to_srgba8(rgba)}"));
    assert!(source.contains("format: wgpu::VertexFormat::Unorm8x4"));
-   assert!(shader.contains("letcolor=oxide_vertex_color(input.color);out.color=vec4<f32>(color.rgb,color.a*viewport.translation_opacity.z)"));
-   assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returnsource_to_output(input.color);"));
+   assert!(shader.contains("out.color=vec4<f32>(color.rgb,color.a*viewport.translation_opacity.z)"));
+   assert!(shader.contains("fnvs_main(input:VertexIn)->VertexOut{returnui_vertex(input,oxide_vertex_color(input.color));"));
+   // Solid gradients interpolate in the selected SDR blend space.
+   assert!(shader.contains("fnvs_solid(input:VertexIn)->VertexOut{returnui_vertex(input,oxide_vertex_color_to_output(input.color));"));
+   assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returninput.color;"));
+   assert!(source.contains("let vertex = if fragment == \"fs_solid\" { \"vs_solid\" } else { \"vs_main\" };"));
 
    // GPU vertex colors carry sRGB-encoded RGB and linear alpha so 8-bit storage
    // keeps the precision Metal gets from float colors.

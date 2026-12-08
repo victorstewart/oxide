@@ -21,6 +21,16 @@ fn oxide_vertex_color(packed: vec4<f32>) -> vec4<f32> {
    );
 }
 
+// Per-vertex colors that vary across a primitive (solid gradients) interpolate in
+// the selected blend space: linear light for Linear, encoded values for
+// SrgbSourceOver, as CSS and UIKit gradients do. The packed form is already sRGB.
+fn oxide_vertex_color_to_output(packed: vec4<f32>) -> vec4<f32> {
+   if (OXIDE_SRGB_COMPOSITING) {
+      return packed;
+   }
+   return oxide_vertex_color(packed);
+}
+
 // RGBA image storage is premultiplied in linear light before filtering.
 fn straight_image_sample(color: vec4<f32>) -> vec4<f32> {
    if (color.a > 1e-6) {

@@ -19,10 +19,14 @@ inline float2 preparedPosition(float2 local, constant PreparedInstance& instance
     );
 }
 
+// Solid colors may vary per vertex, so they enter the rasterizer in the output
+// domain: gradients interpolate linear light for Linear compositing and encoded
+// values for sRGB compositing, as CSS and UIKit gradients do. f_solid writes
+// them unconverted.
 vertex SolidVSOut v_solid(SolidVSIn in [[stage_in]], constant SolidUniform& uni [[buffer(1)]]) {
     SolidVSOut o;
     o.position = float4(in.pos, 0.0, 1.0);
-    o.rgba = all(in.rgba == float4(0.0)) ? uni.color : in.rgba;
+    o.rgba = source_to_output(all(in.rgba == float4(0.0)) ? uni.color : in.rgba);
     return o;
 }
 
@@ -34,11 +38,11 @@ vertex SolidVSOut v_prepared_solid(SolidVSIn in [[stage_in]], constant SolidUnif
     clip.x = (dp.x / max(instance.viewport.x, 1.0)) * 2.0 - 1.0;
     clip.y = 1.0 - (dp.y / max(instance.viewport.y, 1.0)) * 2.0;
     o.position = float4(clip, 0.0, 1.0);
-    o.rgba = all(in.rgba == float4(0.0)) ? uni.color : in.rgba;
+    o.rgba = source_to_output(all(in.rgba == float4(0.0)) ? uni.color : in.rgba);
     o.rgba.a *= instance.opacityAndPadding.x;
     return o;
 }
 
 fragment float4 f_solid(SolidVSOut in [[stage_in]]) {
-    return source_to_output(in.rgba);
+    return in.rgba;
 }

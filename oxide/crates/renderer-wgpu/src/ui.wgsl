@@ -25,8 +25,7 @@ struct VertexOut {
    @location(1) color: vec4<f32>,
 };
 
-@vertex
-fn vs_main(input: VertexIn) -> VertexOut {
+fn ui_vertex(input: VertexIn, color: vec4<f32>) -> VertexOut {
    let size = max(viewport.size_origin.xy, vec2<f32>(1.0, 1.0));
    let origin = viewport.size_origin.zw;
    let transformed = vec2<f32>(
@@ -37,9 +36,21 @@ fn vs_main(input: VertexIn) -> VertexOut {
    var out: VertexOut;
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = input.uv;
-   let color = oxide_vertex_color(input.color);
    out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
    return out;
+}
+
+@vertex
+fn vs_main(input: VertexIn) -> VertexOut {
+   return ui_vertex(input, oxide_vertex_color(input.color));
+}
+
+// Solid colors may vary per vertex, so they enter the rasterizer in the output
+// domain and gradients interpolate in the selected blend space. fs_solid writes
+// them unconverted.
+@vertex
+fn vs_solid(input: VertexIn) -> VertexOut {
+   return ui_vertex(input, oxide_vertex_color_to_output(input.color));
 }
 
 struct GlyphInstanceIn {
@@ -309,7 +320,7 @@ fn fs_rrect(input: RRectOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_solid(input: VertexOut) -> @location(0) vec4<f32> {
-   return source_to_output(input.color);
+   return input.color;
 }
 
 @fragment

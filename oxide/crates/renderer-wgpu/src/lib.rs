@@ -1741,7 +1741,7 @@ mod headless
          source: wgpu::ShaderSource::Wgsl(color_output_wgsl(compositing, UI_WGSL).into()),
       });
       let format = output_format(compositing);
-      let solid = create_pipeline(device, &shader, &solid_layout, &[vertex_layout()], "vs_main", "fs_solid", "oxide-wgpu-solid", format, Some(wgpu::BlendState::ALPHA_BLENDING));
+      let solid = create_pipeline(device, &shader, &solid_layout, &[vertex_layout()], "vs_solid", "fs_solid", "oxide-wgpu-solid", format, Some(wgpu::BlendState::ALPHA_BLENDING));
       let rgba = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba", format, Some(wgpu::BlendState::ALPHA_BLENDING));
       #[cfg(feature = "benchmark-timings")]
       let rgba_opaque = create_pipeline(device, &shader, &texture_pipeline_layout, &[vertex_layout()], "vs_main", "fs_rgba", "oxide-wgpu-rgba-opaque", format, None);

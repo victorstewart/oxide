@@ -231,6 +231,30 @@ fn over(source: [u8; 3], alpha: f32, backdrop: [u8; 3], mode: SdrCompositing) ->
    out
 }
 
+/// Per-vertex gradient value at horizontal fraction `t`. Vertex colors are packed
+/// linear bytes; the gradient interpolates in the selected blend space.
+fn gradient(t: f32, mode: SdrCompositing) -> [u8; 4]
+{
+   let left = color(GRADIENT_LEFT, 255).pack_rgba8().to_le_bytes();
+   let right = color(GRADIENT_RIGHT, 255).pack_rgba8().to_le_bytes();
+   let mut out = [255_u8; 4];
+   for channel in 0 .. 3
+   {
+      let left = f32::from(left[channel]) / 255.0;
+      let right = f32::from(right[channel]) / 255.0;
+      out[channel] = match mode
+      {
+         SdrCompositing::Linear => linear_to_srgb8(left + (right - left) * t),
+         SdrCompositing::SrgbSourceOver =>
+         {
+            let [left, right] = [left, right].map(|value| SdrCompositing::SrgbSourceOver.output_rgb([value; 3])[0]);
+            ((left + (right - left) * t) * 255.0).round().clamp(0.0, 255.0) as u8
+         }
+      };
+   }
+   out
+}
+
 fn opaque(srgb: [u8; 3]) -> [u8; 4]
 {
    [srgb[0], srgb[1], srgb[2], 255]
@@ -272,5 +296,7 @@ pub fn probes(mode: SdrCompositing) -> Vec<Probe>
       probe("half-coverage ink over paper", 19, 40, over(INK, 128.0 / 255.0, PAPER, mode), stored),
       probe("full-coverage pink on night", 80, 40, opaque(BRAND_PINK), exact),
       probe("image mesh photo texel", 10, 53, photo, exact),
+      probe("vertex gradient midpoint", 96, 56, gradient(32.5 / 64.0, mode), exact),
+      probe("vertex gradient quarter", 80, 56, gradient(16.5 / 64.0, mode), exact),
    ]
 }
