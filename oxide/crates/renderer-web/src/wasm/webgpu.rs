@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "diagnostic-instrumentation")]
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -47,6 +47,12 @@ extern "C" {
 
    #[wasm_bindgen(js_name = releaseOxideWebGpuDeviceSession)]
    fn release_webgpu_device_session(lease: &JsValue);
+
+   type BrowserDeviceStatus;
+   #[wasm_bindgen(method, getter)]
+   fn live(this: &BrowserDeviceStatus) -> bool;
+   #[wasm_bindgen(js_name = observeOxideWebGpuDevice)]
+   fn observe_webgpu_device(canvas: &HtmlCanvasElement) -> BrowserDeviceStatus;
 }
 
 const VERTEX_STRIDE: wgpu::BufferAddress = PACKED_VERTEX_BYTES as wgpu::BufferAddress;
@@ -63,6 +69,20 @@ const GLYPH_INSTANCE_BYTES: usize = 36;
 const GLYPH_VERTEX_COUNT: u32 = 4;
 const EFFECT_GRAPH_CACHE_CAPACITY: usize = 8;
 static NEXT_WEBGPU_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+// The initialization lease serializes device requests. Only live renderers
+// keep this bundle alive. The page never pins a device after its last canvas.
+struct BrowserDevice
+{
+   adapter: wgpu::Adapter,
+   device: wgpu::Device,
+   queue: wgpu::Queue,
+   status: std::cell::OnceCell<BrowserDeviceStatus>,
+}
+
+thread_local! {
+   static BROWSER_DEVICE: RefCell<Weak<BrowserDevice>> = const { RefCell::new(Weak::new()) };
+}
 
 thread_local! {
    static BROWSER_WEBGPU_INSTANCE: RefCell<Option<wgpu::Instance>> = const { RefCell::new(None) };
@@ -322,6 +342,17 @@ fn color_for_output(mut color: api::Color, compositing: api::SdrCompositing) -> 
 fn rgba8_pixels_opaque(pixels: &[u8]) -> bool
 {
    pixels.chunks_exact(4).all(|pixel| pixel[3] == 255)
+}
+
+fn tight_opaque_rgba8(width: u32, height: u32, data: &[u8], row_bytes: usize) -> Option<(u32, &[u8])>
+{
+   let row = width.checked_mul(4)?;
+   let len = (row as usize).checked_mul(height as usize)?;
+   if row_bytes != row as usize || data.len() < len || !rgba8_pixels_opaque(&data[..len])
+   {
+      return None;
+   }
+   Some((row, &data[..len]))
 }
 
 fn rgba8_mip_chain(width: u32, height: u32, rgba: Vec<u8>) -> Vec<RgbaMipLevel>
@@ -2105,8 +2136,8 @@ struct GpuPrograms {
     viewport_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     effect_layout: wgpu::BindGroupLayout,
-    scene3d_layout: wgpu::BindGroupLayout,
-    id_mask_raster_layout: wgpu::BindGroupLayout,
+    scene3d_layout: Option<wgpu::BindGroupLayout>,
+    id_mask_raster_layout: Option<wgpu::BindGroupLayout>,
     id_mask: IdMaskPrograms,
     solid_pipeline: PipelineSlot,
     rrect_pipeline: PipelineSlot,
@@ -2196,8 +2227,8 @@ struct PendingIdMaskReadback
 ///
 /// WebGPU device creation is asynchronous in browsers. If WebGPU is unavailable, construction
 /// returns `RenderError::Unsupported` instead of falling back to a CPU/Canvas2D visual path. All
-/// renderers in one JavaScript page realm retain distinct wgpu instances, adapters, devices,
-/// surfaces, and renderer-owned resources. The page coordinator serializes initialization through
+/// compatible canvases in one module reuse the live adapter, device and queue. Each renderer
+/// owns its own surface and resources. The page coordinator serializes initialization through
 /// each renderer's first submitted-work fence so Chromium external objects are never initialized
 /// concurrently.
 pub struct BrowserRenderer {
@@ -2486,6 +2517,40 @@ impl BrowserRenderer {
 
     pub fn advance_prepared_device_generation_for_benchmark(&mut self) {
         self.inner.advance_prepared_device_generation_for_benchmark();
+    }
+
+    /// Upload an opaque browser bitmap without a canvas readback or a WASM
+    /// staging copy. The caller must establish opacity. Images with alpha
+    /// require the linear-light conversion in image_create_rgba8.
+    pub fn image_create_opaque_bitmap(&mut self, bitmap: &web_sys::ImageBitmap) -> Result<api::ImageHandle, api::RenderError>
+    {
+       let width = bitmap.width();
+       let height = bitmap.height();
+       let kind = GpuImageKind::Rgba;
+       let handle = self.inner.push_empty_image_with_format(
+          width, height, kind, kind.format(), wgpu::TextureUsages::RENDER_ATTACHMENT,
+       )?;
+       let image = self.inner.images.get(handle.0)
+          .ok_or(api::RenderError::InvalidOperation("bitmap image slot unavailable"))?;
+       self.inner.queue.copy_external_image_to_texture(
+          &wgpu::CopyExternalImageSourceInfo {
+             source: wgpu::ExternalImageSource::ImageBitmap(bitmap.clone()),
+             origin: wgpu::Origin2d::ZERO,
+             flip_y: false,
+          },
+          wgpu::CopyExternalImageDestInfo {
+             texture: &image.texture,
+             mip_level: 0,
+             origin: wgpu::Origin3d::ZERO,
+             aspect: wgpu::TextureAspect::All,
+             color_space: wgpu::PredefinedColorSpace::Srgb,
+             premultiplied_alpha: false,
+          },
+          wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+       );
+       self.inner.stats.texture_upload_bytes = self.inner.stats.texture_upload_bytes
+          .saturating_add(u64::from(width) * u64::from(height) * 4);
+       Ok(handle)
     }
 
     #[must_use]
@@ -2859,7 +2924,7 @@ pub struct WebGpuRenderer {
     memory_stats_enabled: bool,
     #[cfg(feature = "diagnostic-instrumentation")]
     memory_snapshot: WebGpuMemorySnapshot,
-    _adapter: wgpu::Adapter,
+    _browser_device: Rc<BrowserDevice>,
     _instance: wgpu::Instance,
     _device_session: BrowserWebGpuDeviceSessionLease,
 }
@@ -3186,46 +3251,63 @@ impl WebGpuRenderer {
                     _ => "webgpu surface unavailable",
                 })
             })?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .map_err(|_| api::RenderError::Unsupported("webgpu adapter unavailable"))?;
-        #[cfg(feature = "diagnostic-instrumentation")]
-        let adapter_features = adapter.features();
-        #[cfg(feature = "diagnostic-instrumentation")]
-        let timestamp_query_supported = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
-        #[cfg(feature = "diagnostic-instrumentation")]
-        let timestamp_encoder_writes_supported = timestamp_query_supported
-            && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let existing = BROWSER_DEVICE.with(|slot| slot.borrow().upgrade()).filter(|shared| {
+            shared.status.get().is_some_and(BrowserDeviceStatus::live) && shared.adapter.is_surface_supported(&surface)
+        });
+        let browser_device = if let Some(shared) = existing {
+            shared
+        } else {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                })
+                .await
+                .map_err(|_| api::RenderError::Unsupported("webgpu adapter unavailable"))?;
+            #[cfg(feature = "diagnostic-instrumentation")]
+            let adapter_features = adapter.features();
+            #[cfg(feature = "diagnostic-instrumentation")]
+            let timestamp_query_supported = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+            #[cfg(feature = "diagnostic-instrumentation")]
+            let timestamp_encoder_writes_supported = timestamp_query_supported
+                && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+            #[cfg(feature = "diagnostic-instrumentation")]
+            let required_features = if timestamp_query_supported {
+                wgpu::Features::TIMESTAMP_QUERY
+                    | if timestamp_encoder_writes_supported {
+                        wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                    } else {
+                        wgpu::Features::empty()
+                    }
+            } else {
+                wgpu::Features::empty()
+            };
+            #[cfg(not(feature = "diagnostic-instrumentation"))]
+            let required_features = wgpu::Features::empty();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("oxide-webgpu-renderer-device-v2"),
+                    required_features,
+                    required_limits: wgpu::Limits::default(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| api::RenderError::Io(format!("webgpu device unavailable: {err}")))?;
+            let shared = Rc::new(BrowserDevice { adapter, device, queue, status: std::cell::OnceCell::new() });
+            BROWSER_DEVICE.with(|slot| *slot.borrow_mut() = Rc::downgrade(&shared));
+            shared
+        };
+        let adapter = &browser_device.adapter;
+        let device = browser_device.device.clone();
+        let queue = browser_device.queue.clone();
         let packed_id_mask_fields = id_mask_packed_format_supported(
             adapter.get_texture_format_features(ID_MASK_PACKED_FIELD_FORMAT),
         );
         #[cfg(feature = "diagnostic-instrumentation")]
-        let required_features = if timestamp_query_supported {
-            wgpu::Features::TIMESTAMP_QUERY
-                | if timestamp_encoder_writes_supported {
-                    wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-                } else {
-                    wgpu::Features::empty()
-                }
-        } else {
-            wgpu::Features::empty()
-        };
-        #[cfg(not(feature = "diagnostic-instrumentation"))]
-        let required_features = wgpu::Features::empty();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("oxide-webgpu-renderer-device-v2"),
-                required_features,
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|err| api::RenderError::Io(format!("webgpu device unavailable: {err}")))?;
+        let timestamp_query_supported = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        #[cfg(feature = "diagnostic-instrumentation")]
+        let timestamp_encoder_writes_supported = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         #[cfg(feature = "diagnostic-instrumentation")]
         let timestamp_queries = if timestamp_query_supported {
             Some(WebGpuTimestampQueries::new(
@@ -3239,7 +3321,7 @@ impl WebGpuRenderer {
         let width = canvas.width().max(1);
         let height = canvas.height().max(1);
         let mut config = surface
-            .get_default_config(&adapter, width, height)
+            .get_default_config(adapter, width, height)
             .ok_or(api::RenderError::Unsupported("webgpu surface format unavailable"))?;
         config.width = width;
         config.height = height;
@@ -3261,6 +3343,7 @@ impl WebGpuRenderer {
            config.view_formats.push(color_format);
         }
         surface.configure(&device, &config);
+        browser_device.status.get_or_init(|| observe_webgpu_device(&canvas));
 
         let programs = create_programs(
             &device,
@@ -3467,7 +3550,7 @@ impl WebGpuRenderer {
             memory_stats_enabled: true,
             #[cfg(feature = "diagnostic-instrumentation")]
             memory_snapshot: WebGpuMemorySnapshot::default(),
-            _adapter: adapter,
+            _browser_device: browser_device,
             _instance: instance,
             _device_session: device_session,
         })
@@ -3551,34 +3634,35 @@ impl WebGpuRenderer {
         mipmapped: bool,
     ) -> api::ImageHandle {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let Some(tight_row) = width.checked_mul(4) else {
-            return api::ImageHandle(0);
-        };
-        let Some(tight_len) = (tight_row as usize).checked_mul(height as usize) else {
-            return api::ImageHandle(0);
-        };
-        let result = if !mipmapped
-            && row_bytes == tight_row as usize
-            && data.len() >= tight_len
-            && rgba8_pixels_opaque(&data[..tight_len])
+        let result = match (!mipmapped)
+            .then(|| tight_opaque_rgba8(width, height, data, row_bytes))
+            .flatten()
         {
-            self.push_image_with_format(
+            Some((tight_row, rgba)) => self.push_image_with_format(
                 width,
                 height,
                 GpuImageKind::Rgba,
-                &data[..tight_len],
+                rgba,
                 tight_row,
                 format,
-            )
-        } else {
-            let Some(mut rgba) = copy_rgba_rows(width, height, data, row_bytes) else {
-                return api::ImageHandle(0);
-            };
-            api::premultiply_srgba8_in_place(&mut rgba);
-            if mipmapped {
-                self.push_mipmapped_rgba_image(width, height, rgba, format)
-            } else {
-                self.push_image_with_format(width, height, GpuImageKind::Rgba, &rgba, tight_row, format)
+            ),
+            None => {
+                let Some(mut rgba) = copy_rgba_rows(width, height, data, row_bytes) else {
+                    return api::ImageHandle(0);
+                };
+                api::premultiply_srgba8_in_place(&mut rgba);
+                if mipmapped {
+                    self.push_mipmapped_rgba_image(width, height, rgba, format)
+                } else {
+                    self.push_image_with_format(
+                        width,
+                        height,
+                        GpuImageKind::Rgba,
+                        &rgba,
+                        width.saturating_mul(4),
+                        format,
+                    )
+                }
             }
         };
         result.unwrap_or(api::ImageHandle(0))
@@ -3594,6 +3678,7 @@ impl WebGpuRenderer {
             height,
             GpuImageKind::Rgba,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureUsages::empty(),
         )
         .unwrap_or(api::ImageHandle(0))
     }
@@ -4645,6 +4730,9 @@ impl WebGpuRenderer {
         data: &[u8],
         row_bytes: usize,
     ) -> Result<api::ImageHandle, api::RenderError> {
+        if let Some((tight_row, rgba)) = tight_opaque_rgba8(width, height, data, row_bytes) {
+            return self.push_image(width, height, GpuImageKind::Rgba, rgba, tight_row);
+        }
         let mut rgba = copy_rgba_rows(width, height, data, row_bytes)
             .ok_or(api::RenderError::InvalidOperation("invalid rgba image rows"))?;
         api::premultiply_srgba8_in_place(&mut rgba);
@@ -5286,6 +5374,7 @@ impl WebGpuRenderer {
         height: u32,
         kind: GpuImageKind,
         format: wgpu::TextureFormat,
+        extra_usage: wgpu::TextureUsages,
     ) -> Result<api::ImageHandle, api::RenderError> {
         if !self.images.has_capacity() {
             return Err(api::RenderError::InvalidOperation("gpu image slot capacity exhausted"));
@@ -5300,7 +5389,7 @@ impl WebGpuRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra_usage,
             view_formats: &[],
         });
         self.stats.texture_creates = self.stats.texture_creates.saturating_add(1);
@@ -6889,6 +6978,7 @@ impl WebGpuRenderer {
         if self.scene3d_instance_bytes.is_empty() {
             return;
         }
+        let Some(layout) = self.programs.scene3d_layout.as_ref() else { return };
         let needed = self.scene3d_instance_bytes.len() as u64;
         if self.scene3d_instance_buffer.is_none() || self.scene3d_instance_capacity < needed {
             let next = needed.next_power_of_two().max(SCENE3D_INSTANCE_STRIDE as u64);
@@ -6900,7 +6990,7 @@ impl WebGpuRenderer {
             });
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("oxide-webgpu-scene3d-bind-group"),
-                layout: &self.programs.scene3d_layout,
+                layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: buffer.as_entire_binding(),
@@ -7169,10 +7259,11 @@ impl WebGpuRenderer {
     fn ensure_id_mask_raster_bind_group(&mut self) {
         if self.id_mask_raster_bind_group.is_none() {
             let Some(uniform_buffer) = self.id_mask_uniform_buffer.as_ref() else { return };
+            let Some(layout) = self.programs.id_mask_raster_layout.as_ref() else { return };
             self.id_mask_raster_bind_group = Some(self.device.create_bind_group(
                 &wgpu::BindGroupDescriptor {
                 label: Some("oxide-webgpu-id-mask-raster-bind-group"),
-                layout: &self.programs.id_mask_raster_layout,
+                layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: uniform_binding(uniform_buffer, ID_MASK_RASTER_UNIFORM_SIZE),
@@ -11080,7 +11171,7 @@ fn create_programs(
             count: None,
         }],
     });
-    let scene3d_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let scene3d_layout = profile.has_scene3d_pipelines().then(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("oxide-webgpu-scene3d-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -11092,8 +11183,8 @@ fn create_programs(
             },
             count: None,
         }],
-    });
-    let id_mask_raster_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    }));
+    let id_mask_raster_layout = profile.includes_id_mask_compositor().then(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("oxide-webgpu-id-mask-raster-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -11105,7 +11196,7 @@ fn create_programs(
             },
             count: None,
         }],
-    });
+    }));
     let id_mask_wide_field_layout = (profile.includes_id_mask_compositor()
         && !packed_id_mask_fields).then(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("oxide-webgpu-id-mask-wide-field-layout"),
@@ -11270,17 +11361,20 @@ fn create_programs(
         bind_group_layouts: &[&viewport_layout, &texture_layout, &effect_layout],
         push_constant_ranges: &[],
     });
-    let scene3d_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("oxide-webgpu-scene3d-pipeline-layout"),
-        bind_group_layouts: &[&scene3d_layout],
-        push_constant_ranges: &[],
+    let scene3d_pipeline_layout = scene3d_layout.as_ref().map(|layout| {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oxide-webgpu-scene3d-pipeline-layout"),
+            bind_group_layouts: &[layout],
+            push_constant_ranges: &[],
+        })
     });
-    let id_mask_raster_pipeline_layout =
+    let id_mask_raster_pipeline_layout = id_mask_raster_layout.as_ref().map(|layout| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oxide-webgpu-id-mask-raster-pipeline-layout"),
-            bind_group_layouts: &[&id_mask_raster_layout],
+            bind_group_layouts: &[layout],
             push_constant_ranges: &[],
-        });
+        })
+    });
     let id_mask_wide_field_pipeline_layout = id_mask_wide_field_layout.as_ref().map(|layout| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oxide-webgpu-id-mask-wide-field-pipeline-layout"),
@@ -11553,7 +11647,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AlphaDepthRead,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -11566,7 +11660,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AlphaDepthWrite,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -11579,7 +11673,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AlphaNoTestDepthWrite,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -11592,7 +11686,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AlphaNoDepth,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -11605,7 +11699,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AdditiveDepthRead,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(additive_blend_state()),
@@ -11618,7 +11712,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AdditiveDepthWrite,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(additive_blend_state()),
@@ -11631,7 +11725,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AdditiveNoTestDepthWrite,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(additive_blend_state()),
@@ -11644,7 +11738,7 @@ fn create_programs(
         scene3d_shader.as_ref(),
         profile,
         BrowserScene3dPipeline::AdditiveNoDepth,
-        &scene3d_pipeline_layout,
+        scene3d_pipeline_layout.as_ref(),
         &scene3d_vertex_layout,
         format,
         Some(additive_blend_state()),
@@ -11655,12 +11749,13 @@ fn create_programs(
     let id_mask_raster_pipeline = match (
         profile.includes_id_mask_compositor(),
         id_mask_shader.as_ref(),
+        id_mask_raster_pipeline_layout.as_ref(),
     )
     {
-        (true, Some(shader)) => PipelineSlot::Enabled(create_id_mask_raster_pipeline(
+        (true, Some(shader), Some(layout)) => PipelineSlot::Enabled(create_id_mask_raster_pipeline(
             device,
             shader,
-            &id_mask_raster_pipeline_layout,
+            layout,
             &id_mask_raster_vertex_layout(),
         )),
         _ => PipelineSlot::Disabled,
@@ -11904,7 +11999,7 @@ fn create_scene3d_pipeline_variants(
     shader: Option<&wgpu::ShaderModule>,
     profile: BrowserRendererPipelineProfile,
     pipeline: BrowserScene3dPipeline,
-    layout: &wgpu::PipelineLayout,
+    layout: Option<&wgpu::PipelineLayout>,
     vertex_layout: &wgpu::VertexBufferLayout<'_>,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
@@ -11912,7 +12007,7 @@ fn create_scene3d_pipeline_variants(
     depth_write: bool,
     label: &'static str,
 ) -> [PipelineSlot; 3] {
-    let Some(shader) = shader else {
+    let (Some(shader), Some(layout)) = (shader, layout) else {
         return core::array::from_fn(|_| PipelineSlot::Disabled);
     };
     core::array::from_fn(|index| {

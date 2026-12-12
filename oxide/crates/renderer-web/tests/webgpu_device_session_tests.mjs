@@ -21,6 +21,17 @@ test("page owner serializes renderer initialization and closes terminal work", a
    const foreign = await importCopy("foreign compiled module");
    const readSnapshot = globalThis[SNAPSHOT_SYMBOL];
 
+   let lose;
+   const lost = new Promise((resolve) => { lose = resolve; });
+   const status = owner.observeOxideWebGpuDevice({
+      getContext: () => ({ getConfiguration: () => ({ device: { lost } }) }),
+   });
+   assert.equal(status.live, true);
+   lose();
+   await lost;
+   assert.equal(status.live, false);
+   assert.equal(owner.observeOxideWebGpuDevice({ getContext: () => ({}) }).live, false);
+
    const first = owner.acquireOxideWebGpuDeviceSession();
    const second = owner.acquireOxideWebGpuDeviceSession();
    assert.throws(

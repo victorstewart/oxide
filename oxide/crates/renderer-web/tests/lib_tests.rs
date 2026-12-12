@@ -84,7 +84,7 @@ fn diagnostic_instrumentation_is_explicit_and_snapshot_tests_stay_independent()
    assert!(manifest.contains("oxide-wasm-alloc-counter = { path = \"../wasm-alloc-counter\", optional = true }"));
    assert!(manifest.contains("snapshot-tests = []"));
    assert!(source.contains("#[cfg(feature = \"diagnostic-instrumentation\")]\nstruct WebGpuTimestampQueries"));
-   assert!(source.contains("#[cfg(not(feature = \"diagnostic-instrumentation\"))]\n        let required_features = wgpu::Features::empty();"));
+   assert!(source.contains("#[cfg(not(feature = \"diagnostic-instrumentation\"))]\n            let required_features = wgpu::Features::empty();"));
    assert!(source.contains("pub fn collect_timestamp_readbacks(&mut self) -> WebRendererStats"));
    assert!(source.contains("WebGpuCpuSubmitTimingSample::default()"));
 }
@@ -254,7 +254,7 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
    assert!(compact_rust.contains(
       "pubstructBrowserRenderer{inner:WebGpuRenderer,}"
    ));
-   assert!(compact_rust.contains("_adapter:wgpu::Adapter,_instance:wgpu::Instance,"));
+   assert!(compact_rust.contains("_browser_device:Rc<BrowserDevice>,_instance:wgpu::Instance,"));
    assert!(compact_rust.contains("_device_session:BrowserWebGpuDeviceSessionLease,"));
    assert!(compact_rust.contains(
       "pubasyncfnfrom_canvas_with_profile_and_sdr_compositing(canvas:HtmlCanvasElement,pipeline_profile:BrowserRendererPipelineProfile,sdr_compositing:api::SdrCompositing,)->Result<Self,api::RenderError>{letdevice_session=BrowserWebGpuDeviceSessionLease::acquire().await?;letinstance=browser_webgpu_instance()"
@@ -269,9 +269,12 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
       "structBrowserWebGpuDeviceSessionLease{lease:JsValue,initialization_completed:Rc<Cell<bool>>,}"
    ));
    assert!(compact_rust.contains(
-      "memory_snapshot:WebGpuMemorySnapshot::default(),_adapter:adapter,_instance:instance,_device_session:device_session,})"
+      "memory_snapshot:WebGpuMemorySnapshot::default(),_browser_device:browser_device,_instance:instance,_device_session:device_session,})"
    ));
    assert!(rust.contains("label: Some(\"oxide-webgpu-renderer-device-v2\")"));
+   assert!(compact_rust.contains("Rc::downgrade(&shared)"));
+   assert!(compact_rust.contains("shared.status.get().is_some_and(BrowserDeviceStatus::live)&&shared.adapter.is_surface_supported(&surface)"));
+   assert!(compact_rust.contains("observe_webgpu_device(&canvas)"));
    assert!(!rust.contains("impl Drop for BrowserRenderer"));
    assert!(compact_rust.contains(
       "pubasyncfnsubmitted_work_done(&self){self.inner.submitted_work_done().await;}"
@@ -1666,6 +1669,8 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         "scene3d_color_tri_add_pipelines: [PipelineSlot; 3]",
         "id_mask_raster_pipeline: PipelineSlot",
         "id_mask: IdMaskPrograms",
+        "scene3d_layout: Option<wgpu::BindGroupLayout>",
+        "id_mask_raster_layout: Option<wgpu::BindGroupLayout>",
         "field_seed_pipeline: wgpu::RenderPipeline",
         "field_jump_pipeline: wgpu::RenderPipeline",
         "compositor_pipeline: wgpu::RenderPipeline",
@@ -1727,6 +1732,8 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
     assert!(create_programs.contains("profile.has_draw_pipelines().then(||"));
     assert!(create_programs.contains("profile.has_scene3d_pipelines().then(||"));
     assert!(create_programs.contains("profile.includes_id_mask_compositor().then(||"));
+    assert!(create_programs.contains("let scene3d_pipeline_layout = scene3d_layout.as_ref().map(|layout|"));
+    assert!(create_programs.contains("let id_mask_raster_pipeline_layout = id_mask_raster_layout.as_ref().map(|layout|"));
     assert!(create_programs.contains("&& !packed_id_mask_fields).then(||"));
     assert_eq!(source.matches("create_programs(").count(), 2);
     assert_eq!(source.matches("self.frame.push_gpu_draw(").count(), 1);
@@ -1844,6 +1851,11 @@ fn wasm_webgpu_image_store_uses_append_only_srgb_pages_and_complete_mips()
 {
    let source = include_str!("../src/wasm/webgpu.rs");
    let compact = source_without_whitespace(source);
+   let create = source_block(
+      source,
+      "pub fn try_image_create_rgba8",
+      "pub fn try_image_create_a8",
+   );
    let append = source_block(
       source,
       "pub fn try_image_append_rgba8",
@@ -1868,4 +1880,6 @@ fn wasm_webgpu_image_store_uses_append_only_srgb_pages_and_complete_mips()
    assert!(compact.contains("mipmap_filter:wgpu::FilterMode::Linear"));
    assert!(compact.contains("srgb_channel_to_linear(source.rgba[index+channel])"));
    assert!(compact.contains("NEXT_WEBGPU_DEVICE_GENERATION.fetch_add(1,Ordering::Relaxed)"));
+   assert!(source.contains("fn tight_opaque_rgba8"));
+   assert!(create.contains("tight_opaque_rgba8(width, height, data, row_bytes)"));
 }

@@ -155,3 +155,16 @@ export function releaseOxideWebGpuDeviceSession(lease)
    MODULE_STATE.leases.delete(lease);
    MODULE_STATE.rendererLeaseCount = Math.max(0, MODULE_STATE.rendererLeaseCount - 1);
 }
+
+// Observe only the device wgpu configured on this canvas. The browser keeps
+// the promise reaction alive through loss. Its token owns no GPU resources.
+export function observeOxideWebGpuDevice(canvas)
+{
+   const status = { live: false };
+   const lost = canvas.getContext("webgpu")?.getConfiguration?.()?.device?.lost;
+   if (lost) {
+      status.live = true;
+      lost.then(() => { status.live = false; });
+   }
+   return status;
+}
