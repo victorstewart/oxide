@@ -62,10 +62,11 @@ fn browser_pipeline_profiles_count_exact_eager_pipeline_sets() {
         )
         .with_id_mask_compositor();
 
-    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 44);
-    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 44);
+    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 51);
+    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 51);
     assert_eq!(minimal.declared_pipeline_count(), 2);
     assert_eq!(mixed.declared_pipeline_count(), 9);
+    assert_eq!(minimal.with_globe_relief().declared_pipeline_count(), 9);
     assert!(minimal.contains_draw(BrowserDrawPipeline::Solid));
     assert!(!minimal.contains_draw(BrowserDrawPipeline::Effect));
     assert!(mixed.includes_id_mask_compositor());
@@ -1684,8 +1685,9 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         "pub const fn with_draw",
         "pub const fn with_scene3d",
         "pub const fn with_id_mask_compositor",
+        "pub const fn with_globe_relief",
         "pub const fn declared_pipeline_count",
-        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 44",
+        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 51",
         ".declared_pipeline_count() == 2",
         ".declared_pipeline_count() == 9",
     ] {
@@ -1702,6 +1704,7 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         "draw pipeline was not declared at renderer construction",
         "scene3d pipeline was not declared at renderer construction",
         "ID-mask compositor pipelines were not declared at renderer construction",
+        "globe-relief pipelines were not declared at renderer construction",
     ] {
         assert!(source.contains(contract), "missing WebGPU profile contract {contract}");
     }

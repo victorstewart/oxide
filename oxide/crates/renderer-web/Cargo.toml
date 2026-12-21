@@ -20,6 +20,7 @@ oxide-renderer-api = { path = "../renderer-api" }
 oxide-renderer-wgpu = { path = "../renderer-wgpu", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+oxide-renderer-wgpu = { path = "../renderer-wgpu", default-features = false, features = ["globe-relief"] }
 js-sys = "0.3.98"
 oxide-wasm-alloc-counter = { path = "../wasm-alloc-counter", optional = true }
 wasm-bindgen = "0.2.121"

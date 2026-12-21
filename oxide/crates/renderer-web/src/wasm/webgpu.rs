@@ -18,6 +18,7 @@ use crate::{
 use crate::{NormalizedIndexMode, WebGpuCpuSubmitTimingSample, WebGpuTimestampSample, WebRendererStats};
 use js_sys::Reflect;
 use oxide_renderer_api as api;
+use oxide_renderer_wgpu::globe_relief::GlobeReliefRenderer;
 #[cfg(feature = "diagnostic-instrumentation")]
 use oxide_wasm_alloc_counter::AllocationSnapshot;
 use std::cell::{Cell, RefCell};
@@ -2642,6 +2643,18 @@ impl BrowserRenderer {
         self.inner.encode_id_mask_gpu_compositor(pass)
     }
 
+   /// Draws a lit globe with raised regions at this point in the frame.
+   pub fn encode_globe_relief(&mut self, pass: &api::globe_relief::GlobeReliefPass<'_>) -> Result<(), api::RenderError>
+   {
+      self.inner.encode_globe_relief(pass)
+   }
+
+   /// Releases every baked globe surface; the next globe pass bakes again.
+   pub fn purge_globe_relief_surfaces(&mut self)
+   {
+      self.inner.purge_globe_relief_surfaces();
+   }
+
     pub fn encode_neon_markers(
         &mut self,
         pass: &neon_marker::NeonMarkerPass<'_>,
@@ -2840,6 +2853,7 @@ pub struct WebGpuRenderer {
     active_effect_graph: usize,
     scene3d_draws: Vec<Scene3dDraw>,
     scene3d_overlay_draws: Vec<Scene3dDraw>,
+    globe_relief: Option<GlobeReliefRenderer>,
     id_mask_draws: Vec<IdMaskDraw>,
     id_mask_draw_chunk_indices: Vec<usize>,
     id_mask_draw_chunk_keys: Vec<IdMaskChunkKey>,
@@ -3091,6 +3105,7 @@ impl WebGpuRenderer {
         let id_mask_texture_bytes = self.id_mask_field_cache.iter().fold(0_u64, |total, entry| {
             total.saturating_add(entry.bytes)
         });
+        let globe_relief_bytes = self.globe_relief.as_ref().map_or(0, GlobeReliefRenderer::texture_bytes);
         let id_mask_vertex_bytes = self.id_mask_vertex_caches.iter().fold(0_u64, |total, cache| {
             total.saturating_add(cache.buffer.as_ref().map_or(0, wgpu::Buffer::size))
         });
@@ -3162,6 +3177,7 @@ impl WebGpuRenderer {
             .saturating_add(image_texture_bytes)
             .saturating_add(id_mask_vertex_bytes)
             .saturating_add(id_mask_texture_bytes)
+            .saturating_add(globe_relief_bytes)
             .saturating_add(self.prepared_chunks.resident_bytes);
         let logical_total_bytes = vertex_buffer_bytes
             .saturating_add(index_buffer_bytes)
@@ -3171,6 +3187,7 @@ impl WebGpuRenderer {
             .saturating_add(depth_target_bytes)
             .saturating_add(layer_texture_bytes)
             .saturating_add(id_mask_texture_bytes)
+            .saturating_add(globe_relief_bytes)
             .saturating_add(atlas_texture_bytes)
             .saturating_add(image_texture_bytes)
             .saturating_add(scene3d_mesh_bytes)
@@ -3381,6 +3398,8 @@ impl WebGpuRenderer {
         )
         .saturating_mul(8)
         .clamp(LAYER_CACHE_MIN_BUDGET_BYTES, LAYER_CACHE_MAX_BUDGET_BYTES);
+        let globe_relief = pipeline_profile.includes_globe_relief()
+            .then(|| GlobeReliefRenderer::new(&device, color_format));
         let id_mask_cache_budget_bytes = if pipeline_profile.includes_id_mask_compositor() {
             saturating_texture_bytes(
                 u64::from(width),
@@ -3451,6 +3470,7 @@ impl WebGpuRenderer {
             active_effect_graph: usize::MAX,
             scene3d_draws: Vec::new(),
             scene3d_overlay_draws: Vec::new(),
+            globe_relief,
             id_mask_draws: Vec::new(),
             id_mask_draw_chunk_indices: Vec::new(),
             id_mask_draw_chunk_keys: Vec::new(),
@@ -5155,7 +5175,7 @@ impl WebGpuRenderer {
                     && instance.depth_test
                     && instance.depth_write,
             };
-            let appended = if self.id_mask_draws.is_empty() {
+            let appended = if self.id_mask_draws.is_empty() && !self.has_globe_relief() {
                 append_scene3d_draw(&mut self.scene3d_draws, draw)
             } else {
                 append_scene3d_draw(&mut self.scene3d_overlay_draws, draw)
@@ -5166,6 +5186,43 @@ impl WebGpuRenderer {
         }
         Ok(())
     }
+
+   fn has_globe_relief(&self) -> bool
+   {
+      self.globe_relief.as_ref().is_some_and(|globe| !globe.is_empty())
+   }
+
+   pub fn encode_globe_relief(&mut self, pass: &api::globe_relief::GlobeReliefPass<'_>) -> Result<(), api::RenderError>
+   {
+      let Some(globe) = &mut self.globe_relief else
+      {
+         let violation = "globe-relief pipelines were not declared at renderer construction";
+         self.record_pipeline_profile_violation(violation);
+         return Err(api::RenderError::InvalidOperation(violation));
+      };
+      let work = globe.encode(&self.device, &self.queue, pass, self.scale, self.sdr_compositing)?;
+      self.stats.render_passes = self.stats.render_passes.saturating_add(work.render_passes);
+      self.stats.draws = self.stats.draws.saturating_add(work.render_passes);
+      self.stats.buffer_upload_bytes = self.stats.buffer_upload_bytes.saturating_add(work.upload_bytes);
+      Ok(())
+   }
+
+   pub fn purge_globe_relief_surfaces(&mut self)
+   {
+      if let Some(globe) = &mut self.globe_relief { globe.purge(); }
+   }
+
+   fn render_globe_relief(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>)
+   {
+      if !self.has_globe_relief() { return; }
+      let timestamp_writes = diagnostic_timestamp_writes!(self, TimestampPassFamily::Draw);
+      let Some(globe) = &self.globe_relief else { return };
+      let draws = globe.render(encoder, target, load, timestamp_writes, |pass, viewport| {
+         set_viewport_and_scissor_rect(pass, viewport, self.scale, self.width, self.height);
+      });
+      self.stats.render_passes = self.stats.render_passes.saturating_add(1);
+      self.stats.draws = self.stats.draws.saturating_add(draws);
+   }
 
     pub fn encode_id_mask_gpu_compositor(
         &mut self,
@@ -7552,6 +7609,7 @@ impl WebGpuRenderer
       let mut supported = self.frame.draws.is_empty()
          && self.frame.layer_passes.is_empty()
          && !self.scene3d_active
+         && !self.has_globe_relief()
          && self.id_mask_draws.is_empty();
       let viewport = [
          logical_dimension(self.width, self.scale).max(1.0),
@@ -7754,6 +7812,7 @@ impl WebGpuRenderer
       let mut supported = self.frame.draws.is_empty()
          && self.frame.layer_passes.is_empty()
          && !self.scene3d_active
+         && !self.has_globe_relief()
          && self.id_mask_draws.is_empty()
          && snapshot.instance_count() != 0;
       let mut snapshot_commands = 0_u64;
@@ -8813,6 +8872,7 @@ impl api::Renderer for WebGpuRenderer {
         self.scene3d_instance_bytes.clear();
         self.scene3d_draws.clear();
         self.scene3d_overlay_draws.clear();
+        if let Some(globe) = &mut self.globe_relief { globe.begin_frame(); }
         self.id_mask_draws.clear();
         self.id_mask_draw_chunk_indices.clear();
         self.id_mask_draw_chunk_keys.clear();
@@ -9500,6 +9560,15 @@ impl WebGpuRenderer {
                 },
             );
         }
+        self.render_globe_relief(
+            encoder,
+            surface_view,
+            if self.scene3d_active || !self.id_mask_draws.is_empty() {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            },
+        );
         if !self.scene3d_overlay_draws.is_empty() {
             self.render_scene3d_overlay(encoder, surface_view);
         }
@@ -9511,6 +9580,7 @@ impl WebGpuRenderer {
             None,
             if self.scene3d_active
                 || !self.id_mask_draws.is_empty()
+                || self.has_globe_relief()
                 || !self.scene3d_overlay_draws.is_empty()
             {
                 wgpu::LoadOp::Load
@@ -9956,6 +10026,7 @@ impl WebGpuRenderer {
         let scene_texture = scene_target.texture.clone();
         let scene_view = scene_target.view.clone();
         let auxiliary_draws = !self.id_mask_draws.is_empty()
+            || self.has_globe_relief()
             || !self.scene3d_overlay_draws.is_empty();
         let mut clear_pending = !self.scene3d_active;
         if self.scene3d_active {
@@ -9968,6 +10039,7 @@ impl WebGpuRenderer {
         if !self.id_mask_draws.is_empty() {
             self.render_id_mask_compositors(encoder, &scene_view, wgpu::LoadOp::Load);
         }
+        self.render_globe_relief(encoder, &scene_view, wgpu::LoadOp::Load);
         if !self.scene3d_overlay_draws.is_empty() {
             self.render_scene3d_overlay(encoder, &scene_view);
         }

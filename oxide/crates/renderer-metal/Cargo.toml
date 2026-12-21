@@ -21,6 +21,8 @@ crate-type = ["rlib"]
 
 [build-dependencies]
 anyhow = "1.0"
+naga = { version = "=26.0.0", default-features = false, features = ["msl-out", "wgsl-in"] }
+oxide-renderer-api = { path = "../renderer-api" }
 
 [features]
 ios-edr = []

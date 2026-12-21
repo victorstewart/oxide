@@ -54,10 +54,16 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let mut air_files: Vec<PathBuf> = Vec::new();
+    // Shaders shared with the other backends are written once, in WGSL.
+    let globe_relief = out_dir.join("globe_relief.metal");
+    fs::write(&globe_relief, metal_from_wgsl(&oxide_renderer_api::globe_relief::wgsl_source())?)?;
+
+    let mut paths = vec![globe_relief];
     for entry in fs::read_dir(shader_dir)? {
-        let entry = entry?;
-        let path = entry.path();
+        paths.push(entry?.path());
+    }
+    let mut air_files: Vec<PathBuf> = Vec::new();
+    for path in paths {
         if path.extension().and_then(|s| s.to_str()) == Some("metal") {
             let stem = path.file_stem().unwrap().to_string_lossy().to_string();
             let air = out_dir.join(format!("{stem}.air"));
@@ -88,6 +94,48 @@ fn main() -> anyhow::Result<()> {
     }
     println!("cargo:warning=Generated default.metallib");
     Ok(())
+}
+
+/// Translates a WGSL module whose resources are all in group 0. Each buffer,
+/// texture and sampler keeps its WGSL binding number as its Metal index.
+fn metal_from_wgsl(source: &str) -> anyhow::Result<String> {
+    use naga::back::msl;
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let mut resources = msl::EntryPointResources::default();
+    for (_, variable) in module.global_variables.iter() {
+        let Some(binding) = &variable.binding else { continue };
+        let slot = u8::try_from(binding.binding)?;
+        let mut target = msl::BindTarget::default();
+        match module.types[variable.ty].inner {
+            naga::TypeInner::Image { .. } => target.texture = Some(slot),
+            naga::TypeInner::Sampler { .. } => target.sampler = Some(msl::BindSamplerTarget::Resource(slot)),
+            _ => target.buffer = Some(slot),
+        }
+        resources.resources.insert(binding.clone(), target);
+    }
+    let options = msl::Options {
+        lang_version: (2, 4),
+        per_entry_point_map: module.entry_points.iter()
+            .map(|entry| (entry.name.clone(), resources.clone()))
+            .collect(),
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        // Every loop in these shaders has a fixed bound.
+        force_loop_bounding: false,
+        ..msl::Options::default()
+    };
+    let (metal, translated) = msl::write_string(&module, &info, &options, &msl::PipelineOptions::default())?;
+    for name in translated.entry_point_names {
+        name?;
+    }
+    Ok(metal)
 }
 
 fn target_is_apple(target: &str) -> bool {

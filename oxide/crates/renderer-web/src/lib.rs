@@ -101,6 +101,9 @@ const fn browser_scene3d_cull_index(cull: scene3d::CullMode3d) -> u32
    }
 }
 
+/// Render pipelines of the raised-region globe: six bake steps and the globe itself.
+const GLOBE_RELIEF_PIPELINES: u32 = 7;
+
 /// Construction-time declaration of every static WebGPU pipeline a renderer may use.
 ///
 /// Declared pipelines are created eagerly by the constructor. Undeclared pipelines are never
@@ -111,6 +114,7 @@ pub struct BrowserRendererPipelineProfile
    draw: u32,
    scene3d: u32,
    id_mask_compositor: bool,
+   globe_relief: bool,
 }
 
 impl BrowserRendererPipelineProfile
@@ -119,7 +123,7 @@ impl BrowserRendererPipelineProfile
    #[must_use]
    pub const fn empty() -> Self
    {
-      Self { draw: 0, scene3d: 0, id_mask_compositor: false }
+      Self { draw: 0, scene3d: 0, id_mask_compositor: false, globe_relief: false }
    }
 
    /// Declares every renderer pipeline while selecting only one supported ID-mask backend.
@@ -130,6 +134,7 @@ impl BrowserRendererPipelineProfile
          draw: BROWSER_DRAW_PIPELINES_ALL,
          scene3d: BROWSER_SCENE3D_PIPELINES_ALL,
          id_mask_compositor: true,
+         globe_relief: true,
       }
    }
 
@@ -160,6 +165,20 @@ impl BrowserRendererPipelineProfile
    {
       self.id_mask_compositor = true;
       self
+   }
+
+   /// Adds the raised-region globe pipelines.
+   #[must_use]
+   pub const fn with_globe_relief(mut self) -> Self
+   {
+      self.globe_relief = true;
+      self
+   }
+
+   #[must_use]
+   pub const fn includes_globe_relief(self) -> bool
+   {
+      self.globe_relief
    }
 
    #[must_use]
@@ -198,6 +217,7 @@ impl BrowserRendererPipelineProfile
       self.draw.count_ones()
          + self.scene3d.count_ones()
          + if self.id_mask_compositor { 4 } else { 0 }
+         + if self.globe_relief { GLOBE_RELIEF_PIPELINES } else { 0 }
    }
 
    #[cfg(target_arch = "wasm32")]
@@ -217,7 +237,7 @@ impl Default for BrowserRendererPipelineProfile
 
 const _: () =
 {
-   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 44);
+   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 51);
    assert!(BrowserRendererPipelineProfile::empty()
       .with_draw(BrowserDrawPipeline::Solid)
       .with_draw(BrowserDrawPipeline::RRect)

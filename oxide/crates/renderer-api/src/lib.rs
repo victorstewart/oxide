@@ -14,6 +14,7 @@ use core::fmt;
 
 pub mod color_conformance;
 mod effect_graph;
+pub mod globe_relief;
 mod retained;
 pub mod scene3d;
 

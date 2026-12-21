@@ -17,8 +17,9 @@ naga = { version = "=26.0.0", default-features = false, features = ["wgsl-in"] }
 
 [features]
 default = ["headless-vulkan"]
-headless-vulkan = ["dep:pollster", "dep:wgpu", "wgpu/vulkan"]
+headless-vulkan = ["globe-relief", "dep:pollster", "dep:wgpu", "wgpu/vulkan"]
 shader-source = []
+globe-relief = ["dep:wgpu"]
 benchmark-timings = []
 
 [lib]

@@ -41,6 +41,7 @@ pub mod id_mask_compositor;
 pub mod neon_marker;
 pub mod scene3d;
 
+mod globe_relief_gpu;
 mod id_mask_gpu;
 mod neon_marker_gpu;
 mod prepared;
@@ -1125,6 +1126,8 @@ pub struct MetalRenderer {
     pso_id_mask_compositor: RenderPipelineState,
     pso_id_mask_compositor_wide: RenderPipelineState,
     pso_neon_marker: RenderPipelineState,
+    globe_relief_pipelines: globe_relief_gpu::Pipelines,
+    globe_relief_surfaces: alloc::vec::Vec<globe_relief_gpu::BakedSurface>,
     depth_state_3d_disabled: DepthStencilState,
     depth_state_3d_read: DepthStencilState,
     depth_state_3d_write: DepthStencilState,
@@ -2159,6 +2162,9 @@ impl MetalRenderer {
         let pso_neon_marker = build_init_stage("pso.neon_marker", || {
             neon_marker_gpu::build_pso(&device, &library, color_format)
         })?;
+        let globe_relief_pipelines = build_init_stage("pso.globe_relief", || {
+            globe_relief_gpu::build_pipelines(&device, &library, color_format)
+        })?;
         let prepared_pipelines = if direct_preview_only {
             None
         } else {
@@ -2395,6 +2401,8 @@ impl MetalRenderer {
             pso_id_mask_compositor,
             pso_id_mask_compositor_wide,
             pso_neon_marker,
+            globe_relief_pipelines,
+            globe_relief_surfaces: alloc::vec::Vec::new(),
             depth_state_3d_disabled,
             depth_state_3d_read,
             depth_state_3d_write,
@@ -3399,6 +3407,7 @@ impl MetalRenderer {
       self.purge_prepared_chunks();
       self.purge_layer_cache_for_memory_warning();
       self.purge_id_mask_field_cache();
+      self.purge_globe_relief_surfaces();
    }
 
    /// Returns the hard byte budget for immutable ID-mask raster and JFA fields.
@@ -12359,6 +12368,7 @@ pub struct PerfMemoryStats {
     pub depth_target_bytes: u64,
     pub bloom_targets_bytes: u64,
     pub id_mask_target_bytes: u64,
+    pub globe_relief_bytes: u64,
     pub live_camera_bytes: u64,
     pub camera_cache_bytes: u64,
     pub camera_blur_cache_bytes: u64,
@@ -12745,6 +12755,10 @@ impl MetalRenderer {
         );
         let id_mask_target_bytes = retained_id_mask_target_bytes
             .max(self.id_mask_target_storage().2);
+        let globe_relief_bytes = Self::unique_texture_category_bytes(
+            &mut seen,
+            self.globe_relief_surfaces.iter().flat_map(|baked| [baked.fields.as_ref(), baked.areas.as_ref()]),
+        );
         let camera_blur_cache_bytes = Self::unique_texture_category_bytes(
             &mut seen,
             self.cam_blur_tex.iter().map(|tex| tex.as_ref()),
@@ -12832,6 +12846,7 @@ impl MetalRenderer {
             .saturating_add(depth_target_bytes)
             .saturating_add(bloom_targets_bytes)
             .saturating_add(id_mask_target_bytes)
+            .saturating_add(globe_relief_bytes)
             .saturating_add(live_camera_bytes)
             .saturating_add(camera_cache_bytes)
             .saturating_add(benchmark_camera_bytes)
@@ -12892,6 +12907,15 @@ impl MetalRenderer {
             .chain(entry.targets.field_texture_refs())
             .flatten()
             {
+                Self::push_unique_texture_logical_bytes(
+                    &mut logical_seen,
+                    &mut logical_total_bytes,
+                    texture,
+                );
+            }
+        }
+        for baked in &self.globe_relief_surfaces {
+            for texture in [&baked.fields, &baked.areas] {
                 Self::push_unique_texture_logical_bytes(
                     &mut logical_seen,
                     &mut logical_total_bytes,
@@ -12981,6 +13005,7 @@ impl MetalRenderer {
             depth_target_bytes,
             bloom_targets_bytes,
             id_mask_target_bytes,
+            globe_relief_bytes,
             live_camera_bytes,
             camera_cache_bytes,
             camera_blur_cache_bytes,

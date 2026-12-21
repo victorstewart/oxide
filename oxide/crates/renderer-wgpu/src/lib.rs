@@ -24,6 +24,9 @@ pub fn color_output_wgsl(compositing: api::SdrCompositing, body: &str) -> String
    format!("const OXIDE_SRGB_COMPOSITING: bool = {srgb};\n{COLOR_OUTPUT_WGSL}{body}")
 }
 
+#[cfg(feature = "globe-relief")]
+pub mod globe_relief;
+
 /// Browser and native image-ingest rules shared by the wgpu backends.
 pub mod image
 {
@@ -298,6 +301,7 @@ mod headless
    use bytemuck::{Pod, Zeroable};
    use oxide_image_store::ImageResidencyBackend;
    use oxide_renderer_api as api;
+   use crate::globe_relief::GlobeReliefRenderer;
    use crate::{color_output_wgsl, image, UI_WGSL};
 
    // RGBA images follow the renderer-api contract shared with Metal and browser
@@ -615,6 +619,8 @@ mod headless
       index_capacity: u64,
       rrect_buffer: wgpu::Buffer,
       rrect_capacity: u64,
+      /// Created by the first globe pass; most headless frames have none.
+      globe_relief: Option<GlobeReliefRenderer>,
       images: Vec<Option<GpuImage>>,
       vertices: Vec<PackedVertex>,
       indices: Vec<u32>,
@@ -767,6 +773,7 @@ mod headless
             index_capacity: INITIAL_INDEX_BYTES,
             rrect_buffer,
             rrect_capacity: INITIAL_RRECT_BYTES,
+            globe_relief: None,
             images: vec![None],
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -1457,12 +1464,38 @@ mod headless
          }
       }
 
+      /// Draws a lit globe with raised regions beneath the frame's 2D content.
+      pub fn encode_globe_relief(&mut self, pass: &api::globe_relief::GlobeReliefPass<'_>) -> Result<(), api::RenderError>
+      {
+         if self.active_token.is_none()
+         {
+            return Err(api::RenderError::InvalidOperation("globe relief encoded outside a frame"));
+         }
+         let format = output_format(self.sdr_compositing);
+         let globe = self.globe_relief.get_or_insert_with(|| GlobeReliefRenderer::new(&self.device, format));
+         globe.encode(&self.device, &self.queue, pass, self.scale, self.sdr_compositing).map(|_| ())
+      }
+
       fn render(&mut self)
       {
          self.ensure_buffers();
          let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("oxide-headless-wgpu-frame-encoder"),
          });
+         let mut load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+         if let Some(globe) = self.globe_relief.as_ref().filter(|globe| !globe.is_empty())
+         {
+            let (scale, width, height) = (self.scale, self.width as f32, self.height as f32);
+            globe.render(&mut encoder, &self.target_view, load, None, |pass, rect| {
+               let x = (rect.x * scale).floor().clamp(0.0, width - 1.0);
+               let y = (rect.y * scale).floor().clamp(0.0, height - 1.0);
+               let w = (rect.w * scale).ceil().min(width - x).max(1.0);
+               let h = (rect.h * scale).ceil().min(height - y).max(1.0);
+               pass.set_viewport(x, y, w, h, 0.0, 1.0);
+               pass.set_scissor_rect(x as u32, y as u32, w as u32, h as u32);
+            });
+            load = wgpu::LoadOp::Load;
+         }
          {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                label: Some("oxide-headless-wgpu-frame"),
@@ -1471,7 +1504,7 @@ mod headless
                   depth_slice: None,
                   resolve_target: None,
                   ops: wgpu::Operations {
-                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                     load,
                      store: wgpu::StoreOp::Store,
                   },
                })],
@@ -1541,6 +1574,7 @@ mod headless
          self.next_frame = self.next_frame.saturating_add(1);
          self.active_token = Some(token);
          self.pending_error = None;
+         if let Some(globe) = &mut self.globe_relief { globe.begin_frame(); }
          self.vertices.clear();
          self.indices.clear();
          self.rrects.clear();
