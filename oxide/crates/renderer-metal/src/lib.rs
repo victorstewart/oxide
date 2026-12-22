@@ -783,8 +783,8 @@ fn build_init_stage<T>(
 const DEFAULT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
 
 /// Source-over blend space, shared with the WebGPU renderer. On Metal,
-/// `SrgbSourceOver` renders to BGRA8Unorm for SDR and to BGRA10_XR holding
-/// extended sRGB encoding for HDR; see [`MetalRenderer::output_color_space`].
+/// `SrgbSourceOver` renders to BGRA8Unorm for SDR and to an [`HdrPixelFormat`]
+/// holding extended sRGB encoding for HDR; see [`MetalRenderer::output_color_space`].
 pub use api::{OutputColorSpace, SdrCompositing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,6 +802,7 @@ pub enum MetalSnapshotColorFormat
 {
    Bgra8Srgb,
    Bgra10Xr,
+   Bgr10Xr,
 }
 
 #[cfg(feature = "snapshot-tests")]
@@ -812,6 +813,19 @@ pub struct MetalSnapshotColorReadback
    pub height: u32,
    pub format: MetalSnapshotColorFormat,
    pub bytes: alloc::vec::Vec<u8>,
+}
+
+/// Pixel format of HDR output. Both hold the same 10-bit extended-range steps per
+/// color channel, `(stored - 384) / 510`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrPixelFormat
+{
+   /// BGR10_XR, 4 bytes per pixel and no alpha, for drawables that never show
+   /// what is behind them. Cached layers keep BGRA10_XR for their alpha.
+   #[default]
+   Bgr10Xr,
+   /// BGRA10_XR, 8 bytes per pixel, for drawables that show what is behind them.
+   Bgra10Xr,
 }
 
 impl Default for MetalRendererConfig {
@@ -1088,6 +1102,8 @@ pub struct MetalRenderer {
     pso_visual_effect: RenderPipelineState,
     pso_rrect: RenderPipelineState,
     pso_layer_rrect: RenderPipelineState,
+    pso_rrect_interior: RenderPipelineState,
+    pso_layer_rrect_interior: RenderPipelineState,
     pso_nine_slice: RenderPipelineState,
     pso_layer_nine_slice: RenderPipelineState,
     pso_layer_composite: RenderPipelineState,
@@ -1158,6 +1174,8 @@ pub struct MetalRenderer {
     sampler: Option<SamplerState>,
     nearest_sampler: Option<SamplerState>,
     color_format: MTLPixelFormat,
+    /// Format of cached layers, which need alpha when `color_format` has none.
+    layer_format: MTLPixelFormat,
     sdr_compositing: SdrCompositing,
     config: MetalRendererConfig,
     sample_count: u32,
@@ -1184,6 +1202,8 @@ pub struct MetalRenderer {
     rrect_hoist_indices: alloc::vec::Vec<usize>,
     /// Bounds of the draws a rounded-rect hoist scan has stepped over.
     rrect_hoist_passed: alloc::vec::Vec<[f32; 4]>,
+    /// Coverage of each rounded rect in the current batch.
+    rrect_batch: alloc::vec::Vec<api::BatchedRRect>,
     target_w: u32,
     target_h: u32,
     target_scale: f32,
@@ -1240,6 +1260,8 @@ pub struct MetalRenderer {
     layer_cache_last_purge_reason: u8,
     layer_cache_enabled: bool,
     encoding_layer: bool,
+    #[cfg(feature = "snapshot-tests")]
+    snapshot_spinner_ms: Option<u64>,
     inline_layer_counter_active: bool,
     last_stats: PerfStats,
     acc_draws: u32,
@@ -1712,7 +1734,7 @@ impl MetalRenderer {
         ]
     }
 
-    fn new_with_config_impl(config: MetalRendererConfig, compositing: SdrCompositing) -> Result<Self, MetalInitError> {
+    fn new_with_config_impl(config: MetalRendererConfig, compositing: SdrCompositing, hdr_pixel_format: HdrPixelFormat) -> Result<Self, MetalInitError> {
         let simulator = running_on_ios_simulator();
         let frame_resource_depth = config.frame_resource_depth.clamp(1, MAX_FRAME_RESOURCE_DEPTH);
         ios_log(&format!(
@@ -1751,14 +1773,17 @@ impl MetalRenderer {
         // Every backend draws single-sample so edges match across platforms.
         let sample_count = api::FRAME_SAMPLE_COUNT;
 
-        // BGRA10_XR stores what the shaders write: linear light for `Linear`, or
+        // The XR formats store what the shaders write: linear light for `Linear`, or
         // the sign-symmetric sRGB encoding for `SrgbSourceOver`, whose 1/510 steps
         // hold every 8-bit sRGB level exactly and whose range keeps EDR headroom.
         let sdr_format =
             if compositing == SdrCompositing::SrgbSourceOver {MTLPixelFormat::BGRA8Unorm}
             else {MTLPixelFormat::BGRA8Unorm_sRGB};
         let mut hdr_enabled = apply_simulator_hdr(simulator, config.wants_hdr);
-        let mut color_format = if hdr_enabled {MTLPixelFormat::BGRA10_XR} else {sdr_format};
+        let hdr_format =
+            if hdr_pixel_format == HdrPixelFormat::Bgr10Xr && !transparent_drawable_clear_enabled() {MTLPixelFormat::BGR10_XR}
+            else {MTLPixelFormat::BGRA10_XR};
+        let mut color_format = if hdr_enabled {hdr_format} else {sdr_format};
 
         let direct_preview_only = config.direct_preview_only;
         let build_pipelines = |fmt: MTLPixelFormat| -> Result<_, MetalInitError> {
@@ -1922,6 +1947,7 @@ impl MetalRenderer {
                 }
             }
         };
+        let layer_format = if hdr_enabled {MTLPixelFormat::BGRA10_XR} else {color_format};
         let pso_layer_composite = if direct_preview_only {
             pso_nine.to_owned()
         } else {
@@ -1940,7 +1966,21 @@ impl MetalRenderer {
             pso_rrect.to_owned()
         } else {
             build_init_stage("pso.layer_rrect", || {
-                build_layer_rrect_pso(&device, &library, color_format, sample_count)
+                build_layer_rrect_pso(&device, &library, layer_format, sample_count)
+            })?
+        };
+        let pso_rrect_interior = if direct_preview_only {
+            pso_rrect.to_owned()
+        } else {
+            build_init_stage("pso.rrect_interior", || {
+                build_rrect_interior_pso(&device, &library, color_format, sample_count)
+            })?
+        };
+        let pso_layer_rrect_interior = if layer_format == color_format {
+            pso_rrect_interior.to_owned()
+        } else {
+            build_init_stage("pso.layer_rrect_interior", || {
+                build_rrect_interior_pso(&device, &library, layer_format, sample_count)
             })?
         };
         let (
@@ -1964,25 +2004,25 @@ impl MetalRenderer {
         } else {
             (
                 build_init_stage("pso.layer_image", || {
-                    build_image_pso(&device, &library, color_format, sample_count, true)
+                    build_image_pso(&device, &library, layer_format, sample_count, true)
                 })?,
                 build_init_stage("pso.layer_image_single", || {
-                    build_image_single_pso(&device, &library, color_format, sample_count, true)
+                    build_image_single_pso(&device, &library, layer_format, sample_count, true)
                 })?,
                 build_init_stage("pso.layer_image_mesh", || {
-                    build_image_mesh_pso(&device, &library, color_format, sample_count, true)
+                    build_image_mesh_pso(&device, &library, layer_format, sample_count, true)
                 })?,
                 build_init_stage("pso.layer_nine_slice", || {
-                    build_nine_slice_pso(&device, &library, color_format, sample_count, true)
+                    build_nine_slice_pso(&device, &library, layer_format, sample_count, true)
                 })?,
                 build_init_stage("pso.layer_spinner", || {
-                    build_spinner_pso(&device, &library, color_format, sample_count, true)
+                    build_spinner_pso(&device, &library, layer_format, sample_count, true)
                 })?,
                 build_init_stage("pso.layer_text", || {
                     build_text_pso(
                         &device,
                         &library,
-                        color_format,
+                        layer_format,
                         sample_count,
                         true,
                     )
@@ -1991,7 +2031,7 @@ impl MetalRenderer {
                     build_text_sdf_pso(
                         &device,
                         &library,
-                        color_format,
+                        layer_format,
                         sample_count,
                         true,
                     )
@@ -2184,7 +2224,7 @@ impl MetalRenderer {
                 prepared::PreparedPipelines::new(
                     &device,
                     &library,
-                    color_format,
+                    layer_format,
                     1,
                 )
             })?)
@@ -2363,6 +2403,8 @@ impl MetalRenderer {
             pso_visual_effect,
             pso_rrect,
             pso_layer_rrect,
+            pso_rrect_interior,
+            pso_layer_rrect_interior,
             pso_nine_slice: pso_nine,
             pso_layer_nine_slice,
             pso_layer_composite,
@@ -2432,6 +2474,7 @@ impl MetalRenderer {
             sampler,
             nearest_sampler,
             color_format,
+            layer_format,
             sdr_compositing: compositing,
             config: applied_config,
             sample_count,
@@ -2456,6 +2499,7 @@ impl MetalRenderer {
             clip_stack_pool: alloc::vec::Vec::new(),
             rrect_hoist_indices: alloc::vec::Vec::new(),
             rrect_hoist_passed: alloc::vec::Vec::new(),
+            rrect_batch: alloc::vec::Vec::new(),
             target_w: 0,
             target_h: 0,
             target_scale: 1.0,
@@ -2514,6 +2558,8 @@ impl MetalRenderer {
             layer_cache_last_purge_reason: LAYER_PURGE_NONE,
             layer_cache_enabled,
             encoding_layer: false,
+            #[cfg(feature = "snapshot-tests")]
+            snapshot_spinner_ms: None,
             inline_layer_counter_active: false,
             last_stats: PerfStats::default(),
             acc_draws: 0,
@@ -2648,16 +2694,30 @@ impl MetalRenderer {
     }
 
     pub fn new_with_config(config: MetalRendererConfig) -> Result<Self, MetalInitError> {
-        Self::new_with_config_impl(config, SdrCompositing::Linear)
+        Self::new_with_config_impl(config, SdrCompositing::Linear, HdrPixelFormat::default())
     }
 
    /// Select the source-over blend space at initialization, with `wants_hdr` on or
    /// off. Shader libraries and pipelines are prepared once; the warm frame loop
    /// does not compile or switch libraries. Hosts tag the drawable with
-   /// [`Self::output_color_space`] and size it with the renderer's color format.
+   /// [`Self::output_color_space`] and give it [`Self::color_pixel_format`].
    pub fn new_with_config_and_sdr_compositing(config: MetalRendererConfig, compositing: SdrCompositing) -> Result<Self, MetalInitError>
    {
-      Self::new_with_config_impl(config, compositing)
+      Self::new_with_config_impl(config, compositing, HdrPixelFormat::default())
+   }
+
+   /// As [`Self::new_with_config_and_sdr_compositing`], choosing the format of HDR
+   /// output. A transparent drawable needs alpha and keeps BGRA10_XR. Hosts give
+   /// their drawable [`Self::color_pixel_format`].
+   pub fn new_with_config_and_hdr_pixel_format(config: MetalRendererConfig, compositing: SdrCompositing, hdr_pixel_format: HdrPixelFormat) -> Result<Self, MetalInitError>
+   {
+      Self::new_with_config_impl(config, compositing, hdr_pixel_format)
+   }
+
+   /// The pixel format of the frame target and of a matching drawable.
+   pub fn color_pixel_format(&self) -> MTLPixelFormat
+   {
+      self.color_format
    }
 
    /// The blend space selected at initialization.
@@ -2666,7 +2726,7 @@ impl MetalRenderer {
       self.sdr_compositing
    }
 
-   /// Whether output is BGRA10_XR extended range; false after an SDR fallback.
+   /// Whether output is extended range; false after an SDR fallback.
    pub fn hdr_enabled(&self) -> bool
    {
       self.hdr_enabled
@@ -4879,6 +4939,14 @@ impl MetalRenderer {
                 "drawable did not provide a destination texture",
             ));
         }
+        // The present copy cannot convert between an XR format and any other.
+        let format = unsafe { TextureRef::from_ptr(raw_dst_tex) }.pixel_format();
+        let is_xr = |format| matches!(format, MTLPixelFormat::BGRA10_XR | MTLPixelFormat::BGR10_XR);
+        if format != self.color_format && (is_xr(format) || is_xr(self.color_format)) {
+            return Err(api::RenderError::InvalidOperation(
+                "drawable pixel format differs from MetalRenderer::color_pixel_format",
+            ));
+        }
         self.pending_present_drawable = drawable_ptr as usize;
         self.pending_present_texture = raw_dst_tex as usize;
         Ok(())
@@ -4900,6 +4968,13 @@ impl MetalRenderer {
         desc.set_storage_mode(MTLStorageMode::Private);
         desc.set_usage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         self.device.new_texture(&desc)
+    }
+
+    /// Holds spinners at one moment so separate renders can be compared.
+    #[cfg(feature = "snapshot-tests")]
+    pub fn set_spinner_time_for_snapshot(&mut self, now_ms: u64)
+    {
+        self.snapshot_spinner_ms = Some(now_ms);
     }
 
     #[cfg(feature = "snapshot-tests")]
@@ -5690,6 +5765,7 @@ impl MetalRenderer {
         let (format, bytes_per_pixel) = match self.color_format {
             MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm => (MetalSnapshotColorFormat::Bgra8Srgb, 4),
             MTLPixelFormat::BGRA10_XR => (MetalSnapshotColorFormat::Bgra10Xr, 8),
+            MTLPixelFormat::BGR10_XR => (MetalSnapshotColorFormat::Bgr10Xr, 4),
             _ => return None,
         };
         let (width, height, bytes) =
@@ -7460,7 +7536,7 @@ impl MetalRenderer {
                         .map(|entry| {
                             entry.w == w
                                 && entry.h == h
-                                && entry.tex.pixel_format() == self.color_format
+                                && entry.tex.pixel_format() == self.layer_format
                                 && entry.prepared_key.is_none()
                         })
                         .unwrap_or(false);
@@ -7513,6 +7589,12 @@ impl MetalRenderer {
                         pending.unsupported = true;
                     }
                 }
+                // Camera pipelines exist only in the frame target's format.
+                api::DrawCmd::CameraBg { .. } if self.layer_format != self.color_format => {
+                    for pending in &mut self.layer_plan_stack {
+                        pending.unsupported = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -7531,10 +7613,10 @@ impl MetalRenderer {
                .filter(|entry| {
                   entry.w == width
                      && entry.h == height
-                     && entry.tex.pixel_format() == self.color_format
+                     && entry.tex.pixel_format() == self.layer_format
                })
                .map_or_else(
-                  || self.layer_texture_required_bytes(self.color_format, width, height),
+                  || self.layer_texture_required_bytes(self.layer_format, width, height),
                   |entry| entry.budget_bytes,
                );
             required_bytes = required_bytes.saturating_add(bytes);
@@ -8241,7 +8323,7 @@ impl api::Renderer for MetalRenderer {
                 .filter(|entry| {
                     entry.w == w
                         && entry.h == h
-                        && entry.tex.pixel_format() == self.color_format
+                        && entry.tex.pixel_format() == self.layer_format
                 })
                 .map(|entry| (entry.tex.to_owned(), entry.bytes));
             let (texture, texture_bytes) = if let Some(texture) = existing_texture
@@ -8255,7 +8337,7 @@ impl api::Renderer for MetalRenderer {
                     self.layer_cache_recreations = self.layer_cache_recreations.saturating_add(1);
                     self.recycle_layer_entry(entry);
                 }
-                let Some(texture) = self.acquire_layer_texture(self.color_format, w, h) else
+                let Some(texture) = self.acquire_layer_texture(self.layer_format, w, h) else
                 {
                     self.layer_plans[plan_index].action = LayerPlanAction::Inline;
                     self.layer_plans[plan_index].refresh = false;
@@ -8313,7 +8395,7 @@ impl api::Renderer for MetalRenderer {
                 .filter(|entry| {
                     entry.w == w
                         && entry.h == h
-                        && entry.tex.pixel_format() == self.color_format
+                        && entry.tex.pixel_format() == self.layer_format
                 })
             {
                 entry.generation = plan.generation;
@@ -8331,7 +8413,7 @@ impl api::Renderer for MetalRenderer {
                         prepared_key: None,
                         resources: alloc::vec::Vec::new(),
                         bytes: texture_bytes,
-                        budget_bytes: self.layer_texture_required_bytes(self.color_format, w, h),
+                        budget_bytes: self.layer_texture_required_bytes(self.layer_format, w, h),
                         last_used_frame: self.frame_id,
                     },
                 );
@@ -9417,14 +9499,14 @@ fn encode_cached_layer(
     viewport: [f32; 2],
 ) {
     r.layer_frame_ids.insert(plan.id);
-    let color_format = r.color_format;
+    let layer_format = r.layer_format;
     let frame_id = r.frame_id;
     let Some(layer) = r
         .layers
         .get_mut(&plan.id)
         .filter(|entry| {
             entry.generation == plan.generation
-                && entry.tex.pixel_format() == color_format
+                && entry.tex.pixel_format() == layer_format
                 && entry.prepared_key.is_none()
         })
     else {
@@ -9659,6 +9741,7 @@ fn encode_draws_range(
                         core::mem::size_of_val(&vparams) as u64,
                         vparams.as_ptr() as *const _,
                     );
+                    binds.rrect_inset(enc, api::OPAQUE_RRECT_EDGE_INSET_PX / r.target_scale.max(1.0));
                     enc.set_fragment_bytes(
                         1,
                         core::mem::size_of_val(&fparams) as u64,
@@ -9932,8 +10015,6 @@ fn encode_draws_range(
                 i += 1;
             }
             api::DrawCmd::RRect { .. } => {
-                let pipeline = if r.encoding_layer { &r.pso_layer_rrect } else { &r.pso_rrect };
-                binds.pipeline(enc, pipeline);
                 let mut j = i;
                 while j < item_end && matches!(list.items[j], api::DrawCmd::RRect { .. }) {
                     j += 1;
@@ -9951,24 +10032,30 @@ fn encode_draws_range(
                     reserve_analytic_instance_slice::<RRectGpuParams>(pf, r, count);
                 let base = r.ub.contents_ptr(slot);
                 let hoisted = r.rrect_hoist_indices[hoist_start..].iter().map(|k| &list.items[*k]);
+                let edge_inset = api::OPAQUE_RRECT_EDGE_INSET_PX / r.target_scale.max(1.0);
+                r.rrect_batch.clear();
                 for (index, item) in list.items[i..j].iter().chain(hoisted).enumerate() {
                     let api::DrawCmd::RRect { rect, radii, color } = item else { unreachable!() };
+                    let rect = if r.encoding_layer { *rect } else { api::bleed_rrect_past_target(*rect, *radii, vp_dp, edge_inset) };
+                    let split = api::opaque_rrect_splits(rect, *radii, color.a, edge_inset);
+                    r.rrect_batch.push(api::BatchedRRect::new(rect, *radii, split, vp_dp, edge_inset));
+                    let color = api::Color { a: if split { api::OPAQUE_RRECT_SPLIT_ALPHA } else { color.a.min(1.0) }, ..*color };
                     unsafe {
                         write_ring_value(
                             base,
                             instance_offset,
                             index,
-                            pack_rrect_params(*rect, *radii, *color),
+                            pack_rrect_params(rect, *radii, color),
                         );
                     }
                 }
                 enc.set_vertex_buffer(0, Some(r.ub.buffer(slot)), instance_offset as u64);
                 binds.viewport(enc, &vp_dp);
                 enc.set_fragment_buffer(1, Some(r.ub.buffer(slot)), instance_offset as u64);
-                enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 6, count as u64);
+                let draws = encode_rrect_batch(enc, r, &mut binds, count, edge_inset);
                 r.acc_analytic_instance_buffer_binds =
                     r.acc_analytic_instance_buffer_binds.saturating_add(2);
-                r.acc_flat_instanced_draws = r.acc_flat_instanced_draws.saturating_add(1);
+                r.acc_flat_instanced_draws = r.acc_flat_instanced_draws.saturating_add(draws);
                 r.acc_instanced = r.acc_instanced.saturating_add(count as u32);
                 i = j;
                 continue;
@@ -10523,7 +10610,11 @@ fn encode_draws_range(
                 let pipeline =
                     if r.encoding_layer { &r.pso_layer_spinner } else { &r.pso_spinner };
                 enc.set_render_pipeline_state(pipeline);
-                let phase = legacy_spinner_phase(spinner_now_ms());
+                #[cfg(feature = "snapshot-tests")]
+                let now_ms = r.snapshot_spinner_ms.unwrap_or_else(spinner_now_ms);
+                #[cfg(not(feature = "snapshot-tests"))]
+                let now_ms = spinner_now_ms();
+                let phase = legacy_spinner_phase(now_ms);
                 let mut j = i;
                 while j < item_end && matches!(&list.items[j], api::DrawCmd::Spinner { .. }) {
                     j += 1;
@@ -10691,6 +10782,7 @@ struct FlatEncoderBinds {
     fragment_sampler: usize,
     fragment_texture: usize,
     viewport: bool,
+    rrect_inset: bool,
 }
 
 impl FlatEncoderBinds {
@@ -10733,6 +10825,54 @@ impl FlatEncoderBinds {
             self.viewport = true;
         }
     }
+
+    /// Vertex slot 2 holds the split inset, which one encode range never changes.
+    #[inline]
+    fn rrect_inset(&mut self, enc: &RenderCommandEncoderRef, inset: f32) {
+        if !self.rrect_inset {
+            enc.set_vertex_bytes(2, core::mem::size_of_val(&inset) as u64, (&inset as *const f32).cast());
+            self.rrect_inset = true;
+        }
+    }
+}
+
+/// Draws the `count` rounded rects already written to the bound instance slice and returns the draw
+/// count. Each run draws the interiors of its split rects without blending, then its rings and
+/// whole rects in paint order. A split rect joins a run only if no earlier member blends under it.
+fn encode_rrect_batch(enc: &RenderCommandEncoderRef, r: &MetalRenderer, binds: &mut FlatEncoderBinds, count: usize, edge_inset: f32) -> u32
+{
+   let whole = if r.encoding_layer {&r.pso_layer_rrect} else {&r.pso_rrect};
+   let batch = &r.rrect_batch[..count];
+   let mut draws = 0_u32;
+   let mut draw = |binds: &mut FlatEncoderBinds, pipeline: &RenderPipelineStateRef, vertices: u64, first: usize, end: usize|
+   {
+      if first < end
+      {
+         binds.pipeline(enc, pipeline);
+         enc.draw_primitives_instanced_base_instance(MTLPrimitiveType::Triangle, 0, vertices, (end - first) as u64, first as u64);
+         draws += 1;
+      }
+   };
+   let joins = |start: usize, index: usize| index - start <= api::OPAQUE_RRECT_RUN_MAX && batch[start..index].iter().all(|earlier| earlier.lets_interior_pass(&batch[index]));
+   let next_split = |from: usize| batch[from..].iter().position(|rect| rect.splits()).map(|offset| from + offset);
+   binds.rrect_inset(enc, edge_inset);
+   let mut next = 0_usize;
+   while let Some(first_split) = next_split(next)
+   {
+      let start = if joins(next, first_split) {next}
+      else
+      {
+         draw(binds, whole, 6, next, first_split);
+         first_split
+      };
+      let mut end = first_split + 1;
+      while let Some(index) = next_split(end).filter(|index| joins(start, *index)) {end = index + 1;}
+      draw(binds, if r.encoding_layer {&r.pso_layer_rrect_interior} else {&r.pso_rrect_interior}, 18, first_split, end);
+      if end - start > 1 || !batch[start].covers_target() {draw(binds, whole, 54, start, end);}
+      next = end;
+   }
+   draw(binds, whole, 6, next, count);
+   draws
 }
 
 /// Most draw items one rounded-rect batch scans ahead for hoistable rounded rects.
@@ -11771,6 +11911,21 @@ fn build_layer_rrect_pso(
     pipeline_state(device, "pso.layer_rrect.create", &descriptor)
 }
 
+/// Builds the blend-free interior of a split opaque rounded rect. The main pass and layers share it.
+fn build_rrect_interior_pso(device: &Device, lib: &ShaderLibrary, fmt: MTLPixelFormat, sample_count: u32) -> Result<RenderPipelineState, MetalInitError>
+{
+   let vertex = pipeline_function(lib, "rrect_interior.vertex", "v_inst_rrect_interior")?;
+   let fragment = pipeline_function(lib, "rrect_interior.fragment", "f_rrect_interior")?;
+   let descriptor = RenderPipelineDescriptor::new();
+   descriptor.set_vertex_function(Some(&vertex));
+   descriptor.set_fragment_function(Some(&fragment));
+   descriptor.set_sample_count(sample_count as u64);
+   let attachment = descriptor.color_attachments().object_at(0).unwrap();
+   attachment.set_pixel_format(fmt);
+   attachment.set_blending_enabled(false);
+   pipeline_state(device, "pso.rrect_interior.create", &descriptor)
+}
+
 fn build_nine_slice_pso(
     device: &Device,
     lib: &ShaderLibrary,
@@ -12633,9 +12788,9 @@ impl MetalRenderer {
             MTLPixelFormat::R8Unorm | MTLPixelFormat::R8Uint => 1,
             MTLPixelFormat::RG8Unorm => 2,
             MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGBA8Unorm_sRGB
-                | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA10_XR
+                | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGR10_XR
                 | MTLPixelFormat::Depth32Float => 4,
-            MTLPixelFormat::RGBA16Float | MTLPixelFormat::RGBA16Uint => 8,
+            MTLPixelFormat::RGBA16Float | MTLPixelFormat::RGBA16Uint | MTLPixelFormat::BGRA10_XR => 8,
             MTLPixelFormat::RGBA32Float => 16,
             _ => return Self::texture_allocated_bytes(tex),
         };

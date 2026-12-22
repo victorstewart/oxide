@@ -216,6 +216,7 @@ Stable assets that are repeatedly sampled below source resolution call `image_cr
 - 2026-05-13: Reused the shared scene3d matrix multiply and collapsed repeated Metal alpha/additive blend-state setup plus duplicate ID-mask halo scans.
 - 2026-05-13: Removed the legacy CPU ID-mask upload path and pooled GPU ID-mask render targets plus raster vertex uploads in the renderer frame ring.
 - 2026-05-13: Moved ID-mask GPU compositor and neon-marker encode internals into focused modules without changing the public renderer API.
+- 2026-12-22: HDR output defaults to 4-byte BGR10_XR, with the same 10-bit color steps as BGRA10_XR. `new_with_config_and_hdr_pixel_format` selects BGRA10_XR for transparent drawables, and the transparent-drawable environment flags force it. Hosts must give their drawable `color_pixel_format()`; `prepare_present_drawable` rejects an XR mismatch.
 - 2026-12-08: `SrgbSourceOver` with `wants_hdr` renders extended sRGB encoding to BGRA10_XR instead of failing; added `sdr_compositing`, `hdr_enabled`, and `output_color_space` for drawable tagging.
 - 2026-12-08: solid shaders decode `Vertex::rgba` as sRGB-encoded RGB with linear alpha (`vertex_color_to_output`).
 - 2026-12-08: removed `MetalRendererConfig::sample_count`; Metal draws at `oxide_renderer_api::FRAME_SAMPLE_COUNT` (single-sample) like every other backend.

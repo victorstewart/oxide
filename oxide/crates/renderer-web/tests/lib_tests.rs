@@ -62,8 +62,8 @@ fn browser_pipeline_profiles_count_exact_eager_pipeline_sets() {
         )
         .with_id_mask_compositor();
 
-    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 51);
-    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 51);
+    assert_eq!(BrowserRendererPipelineProfile::full().declared_pipeline_count(), 52);
+    assert_eq!(BrowserRendererPipelineProfile::default().declared_pipeline_count(), 52);
     assert_eq!(minimal.declared_pipeline_count(), 2);
     assert_eq!(mixed.declared_pipeline_count(), 9);
     assert_eq!(minimal.with_globe_relief().declared_pipeline_count(), 9);
@@ -1034,7 +1034,7 @@ fn wasm_webgpu_backend_packet_vocabulary_is_frozen() {
 
     assert_eq!(
         draw_kind,
-        "enumDrawKind{Solid,RRect{first_instance:u32,instance_count:u32},Image{image:u32,kind:GpuImageKind,first_instance:u32,instance_count:u32},NineSlice{image:u32,kind:GpuImageKind,first_instance:u32,instance_count:u32},Spinner{first_instance:u32,instance_count:u32},NeonMarker{first_instance:u32,instance_count:u32},Glyph{image:u32,kind:GlyphPipelineKind,first_instance:u32,instance_count:u32,},Rgba{image:u32},A8{image:u32},Sdf{image:u32},Layer{id:u32},Backdrop{rect:api::RectF,sigma:f32},}"
+        "enumDrawKind{Solid,RRect{part:RRectPart,first_instance:u32,instance_count:u32},Image{image:u32,kind:GpuImageKind,first_instance:u32,instance_count:u32},NineSlice{image:u32,kind:GpuImageKind,first_instance:u32,instance_count:u32},Spinner{first_instance:u32,instance_count:u32},NeonMarker{first_instance:u32,instance_count:u32},Glyph{image:u32,kind:GlyphPipelineKind,first_instance:u32,instance_count:u32,},Rgba{image:u32},A8{image:u32},Sdf{image:u32},Layer{id:u32},Backdrop{rect:api::RectF,sigma:f32},}"
     );
     assert_eq!(
         gpu_draw,
@@ -1712,7 +1712,7 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         "pub const fn with_id_mask_compositor",
         "pub const fn with_globe_relief",
         "pub const fn declared_pipeline_count",
-        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 51",
+        "BrowserRendererPipelineProfile::full().declared_pipeline_count() == 52",
         ".declared_pipeline_count() == 2",
         ".declared_pipeline_count() == 9",
     ] {

@@ -102,25 +102,23 @@ fn ios_display_link_observes_missed_wakes_and_preserves_lifecycle_pauses() {
 }
 
 #[test]
-fn ios_tick_prepares_frame_before_acquiring_drawable() {
+fn ios_tick_renders_into_the_drawable_the_display_link_offers() {
     let source = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/ios/product_app.m"
     ));
-    let tick = source.split("- (void)onTick:").nth(1).expect("MetalView onTick implementation");
+    let tick = source.split("needsUpdate:(CAMetalDisplayLinkUpdate *)update {").nth(1).expect("display link update implementation");
     let prepare = tick
         .find("oxide_host_app_prepare_frame_timed")
         .expect("timed prepare frame call");
-    let acquire = tick.find("nextDrawable").expect("drawable acquisition");
     let submit = tick
         .find("oxide_host_app_submit_prepared_frame_with_drawable")
         .expect("prepared frame submit call");
 
-    assert!(prepare < acquire, "iOS app host must prepare CPU frame work before nextDrawable");
-    assert!(acquire < submit, "iOS app host must acquire the drawable immediately before submit");
-    assert!(tick.contains("oxide_host_app_cancel_prepared_frame"));
-    assert!(tick.contains("seconds_to_ns(link.timestamp)"));
-    assert!(tick.contains("seconds_to_ns(link.targetTimestamp)"));
+    assert!(prepare < submit, "iOS app host must prepare CPU frame work before submit");
+    assert!(tick.contains("id<CAMetalDrawable> drawable = update.drawable;"));
+    assert!(!source.contains(" nextDrawable]"), "iOS app host must never block in nextDrawable");
+    assert!(source.contains("self.displayLink.preferredFrameLatency = 2;"));
 }
 
 #[test]
@@ -137,7 +135,7 @@ fn injected_shell_is_full_screen_and_bypasses_test_chrome()
 
    assert!(connect.contains("controller.view = metal_view;"));
    assert!(connect.contains("window.rootViewController = controller;"));
-   assert!(connect.contains("CADisplayLink displayLinkWithTarget:self"));
+   assert!(connect.contains("[[CAMetalDisplayLink alloc]"));
    assert!(!source.contains("UISegmentedControl"));
    assert!(!source.contains("UIStackView"));
    assert!(!source.to_ascii_lowercase().contains("accessibility"));
@@ -153,8 +151,8 @@ fn raw_touch_and_display_link_timestamps_preserve_os_samples()
    ));
 
    assert!(source.contains("device, seconds_to_ns(touch.timestamp)"));
-   assert!(source.contains("seconds_to_ns(link.timestamp)"));
-   assert!(source.contains("seconds_to_ns(link.targetTimestamp)"));
+   assert!(source.contains("seconds_to_ns(update.targetTimestamp - interval)"));
+   assert!(source.contains("seconds_to_ns(update.targetPresentationTimestamp)"));
    assert!(!source.contains("device, ts_now_ns());"));
 }
 

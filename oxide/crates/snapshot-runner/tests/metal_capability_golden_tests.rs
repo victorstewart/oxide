@@ -2,10 +2,12 @@
 
 use oxide_renderer_api::{self as api, Renderer};
 use oxide_renderer_metal::{
+   HdrPixelFormat,
    MetalRenderer,
    MetalRendererConfig,
    MetalSnapshotColorFormat,
    MetalSnapshotColorReadback,
+   SdrCompositing,
 };
 use std::fs;
 use std::io::BufWriter;
@@ -73,9 +75,9 @@ fn scene() -> api::DrawList
    list
 }
 
-fn render(config: MetalRendererConfig) -> (api::DeviceCaps, MetalSnapshotColorReadback)
+fn render(config: MetalRendererConfig, hdr_pixel_format: HdrPixelFormat) -> (api::DeviceCaps, MetalSnapshotColorReadback)
 {
-   let mut renderer = MetalRenderer::new_with_config(config).expect("create capability renderer");
+   let mut renderer = MetalRenderer::new_with_config_and_hdr_pixel_format(config, SdrCompositing::Linear, hdr_pixel_format).expect("create capability renderer");
    renderer.resize(96, 72, 1.0).expect("resize capability renderer");
    let token = renderer.begin_frame(&api::FrameTarget, None);
    renderer.encode_pass(&scene());
@@ -93,6 +95,18 @@ fn normalized_rgba(readback: &MetalSnapshotColorReadback) -> Vec<u8>
          .bytes
          .chunks_exact(4)
          .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+         .collect(),
+      MetalSnapshotColorFormat::Bgr10Xr => readback
+         .bytes
+         .chunks_exact(4)
+         .flat_map(|pixel| {
+            let packed = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let xr_to_unorm8 = |shift: u32| {
+               ((((packed >> shift & 0x3ff) as i32 - 384) as f32 * 0.5).round() as i32).clamp(0, 255) as u8
+            };
+            // The format has no alpha; 223 is how the BGRA10_XR golden records opaque.
+            [xr_to_unorm8(20), xr_to_unorm8(10), xr_to_unorm8(0), 223]
+         })
          .collect(),
       MetalSnapshotColorFormat::Bgra10Xr => readback
          .bytes
@@ -125,21 +139,27 @@ fn metal_single_sample_has_exact_capability_golden()
    // Every backend draws single-sample (api::FRAME_SAMPLE_COUNT), so Metal
    // offers no MSAA configuration and this is its only SDR edge image.
    assert_eq!(api::FRAME_SAMPLE_COUNT, 1);
-   let (_, single) = render(MetalRendererConfig::default());
+   let (_, single) = render(MetalRendererConfig::default(), HdrPixelFormat::default());
    assert_eq!(single.format, MetalSnapshotColorFormat::Bgra8Srgb);
    let single_rgba = normalized_rgba(&single);
    assert_golden("metal_single_sample", single.width, single.height, &single_rgba);
 }
 
 #[test]
-fn metal_edr_bgra10xr_has_exact_raw_field_golden()
+fn metal_edr_formats_have_exact_raw_field_golden()
 {
-   let (caps, edr) = render(MetalRendererConfig {
-      wants_hdr: true,
-      ..MetalRendererConfig::default()
-   });
-   assert!(caps.supports_edr, "test device must expose Metal BGRA10_XR EDR");
-   assert_eq!(edr.format, MetalSnapshotColorFormat::Bgra10Xr);
-   let rgba = normalized_rgba(&edr);
-   assert_golden("metal_edr_bgra10xr", edr.width, edr.height, &rgba);
+   for (pixels, format) in [
+      (HdrPixelFormat::Bgra10Xr, MetalSnapshotColorFormat::Bgra10Xr),
+      (HdrPixelFormat::Bgr10Xr, MetalSnapshotColorFormat::Bgr10Xr),
+   ]
+   {
+      let (caps, edr) = render(MetalRendererConfig {
+         wants_hdr: true,
+         ..MetalRendererConfig::default()
+      }, pixels);
+      assert!(caps.supports_edr, "test device must expose Metal XR10 EDR");
+      assert_eq!(edr.format, format);
+      let rgba = normalized_rgba(&edr);
+      assert_golden("metal_edr_bgra10xr", edr.width, edr.height, &rgba);
+   }
 }

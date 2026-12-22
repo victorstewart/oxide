@@ -203,26 +203,19 @@ fn metal_app_host_uses_window_raw_touch_stream_and_low_latency_layer() {
 }
 
 #[test]
-fn metal_app_host_prepares_frame_before_acquiring_drawable() {
+fn metal_app_host_renders_into_the_drawable_the_display_link_offers() {
     let source = include_str!("../src/OxideMetalAppHost.m");
     let tick =
-        source.split("- (void)onTick:").nth(1).expect("standalone Metal host tick implementation");
+        source.split("needsUpdate:(CAMetalDisplayLinkUpdate *)update {").nth(1).expect("standalone Metal host tick implementation");
     let prepare = tick.find("config->prepare_frame").expect("prepare frame call");
-    let acquire = tick.find("nextDrawable").expect("drawable acquisition");
     let submit = tick
         .find("config->submit_prepared_frame((__bridge void *)drawable)")
         .expect("prepared frame submit call");
-    let cancel = tick.find("config->cancel_prepared_frame();").expect("prepared frame cancel call");
 
-    assert!(
-        prepare < acquire,
-        "standalone iOS Metal host must prepare CPU work before nextDrawable"
-    );
-    assert!(
-        acquire < submit,
-        "standalone iOS Metal host must acquire drawable immediately before submit"
-    );
-    assert!(acquire < cancel && cancel < submit, "nil drawable branch must cancel prepared frame");
+    assert!(prepare < submit, "standalone iOS Metal host must prepare CPU work before submit");
+    assert!(tick.contains("id<CAMetalDrawable> drawable = update.drawable;"));
+    assert!(!source.contains(" nextDrawable]"), "standalone iOS Metal host must never block in nextDrawable");
+    assert!(source.contains("self.displayLink.preferredFrameLatency = 2;"));
     assert!(
         !tick.contains("config->frame("),
         "standalone iOS Metal host must not use early-drawable frame callback"

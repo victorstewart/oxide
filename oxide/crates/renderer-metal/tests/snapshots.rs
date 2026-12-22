@@ -1654,6 +1654,7 @@ fn prepared_layer_effect_nested_and_unsupported_content_preserve_flat_fallback_p
    {
       let snapshot = fallback_layer_snapshot(list, 8_200 + index as u64);
       let mut renderer = MetalRenderer::new_default().expect("metal");
+      renderer.set_spinner_time_for_snapshot(125);
       renderer.resize(96, 96, 1.0).expect("resize");
       let frame = renderer.begin_frame(&api::FrameTarget, None);
       renderer.encode_snapshot(&snapshot).unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -1666,6 +1667,7 @@ fn prepared_layer_effect_nested_and_unsupported_content_preserve_flat_fallback_p
       let mut flat = api::DrawList::default();
       snapshot.flatten_into(&mut flat).unwrap_or_else(|error| panic!("{label}: {error}"));
       let mut reference = MetalRenderer::new_default().expect("reference metal");
+      reference.set_spinner_time_for_snapshot(125);
       reference.resize(96, 96, 1.0).expect("reference resize");
       let frame = reference.begin_frame(&api::FrameTarget, None);
       reference.encode_pass(&flat);

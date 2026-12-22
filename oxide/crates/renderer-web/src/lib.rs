@@ -44,6 +44,9 @@ pub enum BrowserDrawPipeline
    Effect,
    /// Draws RGBA images on arbitrary meshes, including the RGBA glyph fallback.
    ImageMeshRgba,
+   /// Draws the fully covered interior of large opaque rounded rects without blending. Without it
+   /// they draw as one blended quad.
+   RRectInterior,
 }
 
 /// Static Scene3D blend/depth pipeline families a browser renderer may construct.
@@ -85,7 +88,7 @@ impl BrowserScene3dPipeline
    }
 }
 
-const BROWSER_DRAW_PIPELINE_COUNT: u32 = BrowserDrawPipeline::ImageMeshRgba as u32 + 1;
+const BROWSER_DRAW_PIPELINE_COUNT: u32 = BrowserDrawPipeline::RRectInterior as u32 + 1;
 const BROWSER_SCENE3D_PIPELINE_COUNT: u32 =
    (BrowserScene3dPipeline::AdditiveNoDepth as u32 + 1) * 3;
 const BROWSER_DRAW_PIPELINES_ALL: u32 = (1_u32 << BROWSER_DRAW_PIPELINE_COUNT) - 1;
@@ -231,7 +234,7 @@ impl Default for BrowserRendererPipelineProfile
 
 const _: () =
 {
-   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 51);
+   assert!(BrowserRendererPipelineProfile::full().declared_pipeline_count() == 52);
    assert!(BrowserRendererPipelineProfile::empty()
       .with_draw(BrowserDrawPipeline::Solid)
       .with_draw(BrowserDrawPipeline::RRect)

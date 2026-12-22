@@ -147,7 +147,7 @@ fn sdr_compositing_reports_the_drawable_color_space()
    for (config, mode, space) in cases
    {
       let renderer = MetalRenderer::new_with_config_and_sdr_compositing(config, mode).expect("renderer");
-      assert_eq!(renderer.hdr_enabled(), config.wants_hdr, "test device must expose Metal BGRA10_XR EDR");
+      assert_eq!(renderer.hdr_enabled(), config.wants_hdr, "test device must expose Metal XR10 EDR");
       assert_eq!((renderer.sdr_compositing(), renderer.output_color_space()), (mode, space));
    }
 }

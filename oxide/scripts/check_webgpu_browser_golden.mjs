@@ -302,9 +302,12 @@ function parseArgs(argv)
       throw new Error("--target srgb-compositing needs --width >= 256, --height >= 96, and --dpr 1");
    }
    if (args.target === "color-conformance") {
-      if (args.width < COLOR_CONFORMANCE_WIDTH || args.height < COLOR_CONFORMANCE_HEIGHT || args.dpr !== 1) {
-         throw new Error(`--target color-conformance needs --width >= ${COLOR_CONFORMANCE_WIDTH}, --height >= ${COLOR_CONFORMANCE_HEIGHT}, and --dpr 1`);
+      if (args.dpr !== 1) {
+         throw new Error("--target color-conformance needs --dpr 1");
       }
+      // Rects that reach the target boundary have no soft edge there, so the target is the scene.
+      args.width = COLOR_CONFORMANCE_WIDTH;
+      args.height = COLOR_CONFORMANCE_HEIGHT;
       if (args.update) {
          throw new Error("--target color-conformance compares with the shared cross-backend golden; regenerate it with the Metal runner");
       }

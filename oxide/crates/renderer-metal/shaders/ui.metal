@@ -64,11 +64,97 @@ vertex UIVSOut v_inst_rect(uint vid [[vertex_id]], uint iid [[instance_id]],
     return instancedRectOutput(vid, iid, inst[iid].rect, vp);
 }
 
+// An opaque rounded rect splits into a solid interior, whose coverage is exactly
+// one, and an antialiased edge ring that together cover the quad.
+// Interior fragments use a pipeline without blending or discard, so the GPU can
+// remove whatever they hide. Batches mix split and whole rects: an instance is split
+// when its alpha is RRECT_SPLIT_ALPHA. The interior draw collapses whole instances. In
+// v_inst_rrect, vertices 0..6 are the whole quad and 6..54 the ring; each instance
+// collapses the part it does not use.
+constant float RRECT_SPLIT_ALPHA = 2.0;
+
+struct RRectInteriorOut { float4 position [[position]]; float4 color [[flat]]; };
+
+// Ring thickness: the largest corner radius, or the straight-edge antialiasing inset.
+inline float rrectRingExtent(const device RRectParams& p, float inset)
+{
+    float r = max(max(p.radii.x, p.radii.y), max(p.radii.z, p.radii.w));
+    return max(min(r, 0.5 * min(p.rect.z, p.rect.w)), inset);
+}
+
+inline float4 rrectSplitPosition(float2 dp, constant UIVPSize& vp)
+{
+    return float4((dp.x / max(vp.size.x, 1e-5)) * 2.0 - 1.0, 1.0 - (dp.y / max(vp.size.y, 1e-5)) * 2.0, 0.0, 1.0);
+}
+
+// Grid lines shared by both halves: outer edge, straight-edge inset, corner extent.
+inline float rrectSplitLine(uint line, float origin, float extent, float inset, float corner)
+{
+    switch (line)
+    {
+        case 0: return origin;
+        case 1: return origin + inset;
+        case 2: return origin + corner;
+        case 3: return origin + extent - corner;
+        case 4: return origin + extent - inset;
+        default: return origin + extent;
+    }
+}
+
+inline float2 rrectSplitPoint(uint vid, uint4 cell, float4 rect, float inset, float corner)
+{
+    const uint2 offs[6] = {uint2(0, 0), uint2(1, 0), uint2(0, 1), uint2(0, 1), uint2(1, 0), uint2(1, 1)};
+    uint2 off = offs[vid % 6];
+    uint x = off.x == 0 ? cell.x : cell.z;
+    uint y = off.y == 0 ? cell.y : cell.w;
+    return float2(rrectSplitLine(x, rect.x, rect.z, inset, corner), rrectSplitLine(y, rect.y, rect.w, inset, corner));
+}
+
+vertex RRectInteriorOut v_inst_rrect_interior(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                              const device RRectParams* inst [[buffer(0)]],
+                                              constant UIVPSize& vp [[buffer(1)]],
+                                              constant float& inset [[buffer(2)]])
+{
+    // Column and row line indices {x0, y0, x1, y1} of the top, middle and bottom bands.
+    const uint4 cells[3] = {uint4(2, 1, 3, 2), uint4(1, 2, 4, 3), uint4(2, 3, 3, 4)};
+    const device RRectParams& p = inst[iid];
+    if (p.color.a != RRECT_SPLIT_ALPHA) return RRectInteriorOut{float4(0.0, 0.0, 0.0, 1.0), float4(0.0)};
+    // Reach 1/32 of the inset under the ring, which repaints that sliver at full
+    // coverage, so rounding differences between the pipelines cannot open a seam.
+    float seam = inset / 32.0;
+    float2 dp = rrectSplitPoint(vid, cells[vid / 6], p.rect, inset - seam, rrectRingExtent(p, inset) - seam);
+    RRectInteriorOut o;
+    o.position = rrectSplitPosition(dp, vp);
+    o.color = source_to_output(float4(p.color.rgb, 1.0));
+    return o;
+}
+
+fragment float4 f_rrect_interior(RRectInteriorOut in [[stage_in]])
+{
+    return in.color;
+}
+
 vertex UIVSOut v_inst_rrect(uint vid [[vertex_id]], uint iid [[instance_id]],
                            const device RRectParams* inst [[buffer(0)]],
-                           constant UIVPSize& vp [[buffer(1)]])
+                           constant UIVPSize& vp [[buffer(1)]],
+                           constant float& inset [[buffer(2)]])
 {
-    return instancedRectOutput(vid, iid, inst[iid].rect, vp);
+    const device RRectParams& p = inst[iid];
+    bool split = p.color.a == RRECT_SPLIT_ALPHA;
+    if (split != (vid >= 6)) return UIVSOut{float4(0.0, 0.0, 0.0, 1.0), float2(0.0), float2(0.0), iid};
+    if (!split) return instancedRectOutput(vid, iid, p.rect, vp);
+    // Four corner squares, then the top, bottom, left and right strips.
+    const uint4 cells[8] = {
+        uint4(0, 0, 2, 2), uint4(3, 0, 5, 2), uint4(0, 3, 2, 5), uint4(3, 3, 5, 5),
+        uint4(2, 0, 3, 1), uint4(2, 4, 3, 5), uint4(0, 2, 1, 3), uint4(4, 2, 5, 3)
+    };
+    float2 dp = rrectSplitPoint(vid, cells[vid / 6 - 1], p.rect, inset, rrectRingExtent(p, inset));
+    UIVSOut o;
+    o.position = rrectSplitPosition(dp, vp);
+    o.pos_px = dp;
+    o.rect_origin = p.rect.xy;
+    o.iid = iid;
+    return o;
 }
 
 vertex UIVSOut v_inst_nine_slice(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -120,8 +206,8 @@ fragment float4 f_rrect(UIVSOut in [[stage_in]], const device RRectParams* parr 
     RRectParams p = parr[in.iid];
     float2 xy = in.pos_px - in.rect_origin;
     float2 sz = p.rect.zw;
-    // Outside rect -> discard
-    if (xy.x < 0.0 || xy.y < 0.0 || xy.x > sz.x || xy.y > sz.y) discard_fragment();
+    // The geometry is exactly the rect, so rasterization alone bounds it: comparing the
+    // interpolated position here would decide edges on pixel centres by rounding error.
 
     // Pick corner radius by quadrant. radii = {tl, tr, br, bl}
     float2 center = sz * 0.5;
@@ -142,7 +228,7 @@ fragment float4 f_rrect(UIVSOut in [[stage_in]], const device RRectParams* parr 
     float aa = max(fwidth(dist), 1e-4);
     float alpha = 1.0 - smoothstep(-aa, aa, dist);
     if (alpha <= 0.0) discard_fragment();
-    return source_to_output(float4(p.color.rgb, p.color.a * alpha));
+    return source_to_output(float4(p.color.rgb, min(p.color.a, 1.0) * alpha));
 }
 
 fragment float4 f_prepared_rrect(UIVSOut in [[stage_in]],
@@ -235,8 +321,8 @@ fragment float4 f_spinner(UIVSOut in [[stage_in]], const device SpinnerParams* s
     // Normalize to [0, 2pi)
     bool inArc = (a0 <= a1) ? (a >= a0 && a <= a1) : (a >= a0 || a <= fmod(a1, 6.28318530718));
     float aa = max(fwidth(r), 1e-4);
-    float ring = 1.0 - smoothstep(sp.radius - sp.thickness*0.5 - aa, sp.radius - sp.thickness*0.5 + aa, r)
-                  - (1.0 - smoothstep(sp.radius + sp.thickness*0.5 - aa, sp.radius + sp.thickness*0.5 + aa, r));
+    float ring = smoothstep(sp.radius - sp.thickness*0.5 - aa, sp.radius - sp.thickness*0.5 + aa, r)
+                  - smoothstep(sp.radius + sp.thickness*0.5 - aa, sp.radius + sp.thickness*0.5 + aa, r);
     float alpha = (inArc ? 1.0 : 0.0) * clamp(ring, 0.0, 1.0) * sp.alpha;
     if (alpha <= 0.01) discard_fragment();
     return source_to_output(float4(236.0 / 255.0, 240.0 / 255.0, 241.0 / 255.0, alpha));

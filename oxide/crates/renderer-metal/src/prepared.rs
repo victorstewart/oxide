@@ -1485,7 +1485,7 @@ impl MetalRenderer
          }
          else
          {
-            self.color_format
+            self.layer_format
          };
          required_layer_bytes = required_layer_bytes.saturating_add(
             self.layer_texture_required_bytes(format, layer.width, layer.height),
@@ -1655,7 +1655,7 @@ impl MetalRenderer
          }
          else
          {
-            self.color_format
+            self.layer_format
          };
          let existing_texture = self.layers.get(&layer.key.id)
             .filter(|entry| {

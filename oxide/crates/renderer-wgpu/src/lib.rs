@@ -1346,6 +1346,9 @@ mod headless
          {
             return;
          }
+         let target = [self.width as f32 / self.scale, self.height as f32 / self.scale];
+         let rect = if self.layer_depth == 0 {api::bleed_rrect_past_target(rect, radii, target, api::OPAQUE_RRECT_EDGE_INSET_PX / self.scale)}
+            else {rect};
          let first = self.rrects.len() as u32;
          self.rrects.push(RRectInstance {
             rect: [rect.x, rect.y, rect.w, rect.h],

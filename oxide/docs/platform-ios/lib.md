@@ -41,7 +41,7 @@
 - `IosTime`
   Monotonic clock bridge for animation/runtime timing.
 - Standalone Metal app host
-  `src/OxideMetalAppHost.m` is the minimal UIKit/CAMetalLayer shell for direct iOS Metal apps. Its app callback ABI is split into prepare, submit, and cancel phases so Rust frame work happens before drawable acquisition and prepared frames can be canceled when `nextDrawable` times out.
+  `src/OxideMetalAppHost.m` is the minimal UIKit/CAMetalLayer shell for direct iOS Metal apps. Its app callback ABI is split into prepare, submit, and cancel phases so Rust frame work happens before the submit into the drawable that `CAMetalDisplayLink` offers.
 
 ## Logic narrative
 - `IosPlatform` is the production service aggregate intended for installation before app initialization. UIKit retains lifecycle and presentation ownership while Rust reaches OS services through narrow host calls.
@@ -69,7 +69,7 @@
 - `IosPushManager` is an alias for the shared Apple push manager; iOS keeps only the native APNs/UserNotifications host ABI behind it.
 - `IosBluetooth` is an alias for the shared Apple Bluetooth manager; iOS compiles the shared CoreBluetooth bridge from `oxide-platform-apple` and keeps the legacy Nametag permission callback only on iOS.
 - Camera stream subscriber state, audio subscriber detection, recording/photo callback fanout, and format recommendation helpers live in `oxide-platform-apple` and are shared with macOS.
-- The standalone Metal app host keeps `CAMetalLayer` drawable acquisition late and timeout-capable. It calls the app's prepare callback before `nextDrawable`, submits immediately after a drawable is acquired, and calls cancel if no drawable is returned.
+- The standalone Metal app host is paced by `CAMetalDisplayLink` with a frame latency of two. Each update brings a free drawable; the host calls the app's prepare callback at that drawable's size, then submits into it, and never blocks in `nextDrawable`.
 
 ## Preconditions and postconditions
 - Host `oxide_*` FFI exports must be installed and ABI-compatible with the Rust declarations in this crate.

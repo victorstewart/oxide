@@ -11,15 +11,15 @@ They render the same asymmetric rounded rectangle through production `MetalRende
 ## Entry points list
 
 - `metal_single_sample_has_exact_capability_golden`
-- `metal_edr_bgra10xr_has_exact_raw_field_golden`
+- `metal_edr_formats_have_exact_raw_field_golden`
 
 ## Logic narrative
 
-The single-sample test freezes the analytic-coverage edge image that every backend must match. The EDR test requires BGRA10_XR, decodes each 64-bit pixel's four padded XR10 components using Apple's `(value - 384) / 510` mapping, and therefore protects the extended-range target path without pretending it is an sRGB screenshot.
+The single-sample test freezes the analytic-coverage edge image that every backend must match. The EDR test renders to BGRA10_XR and to the default BGR10_XR, requires both to match one golden, decodes their XR10 components using Apple's `(value - 384) / 510` mapping, and therefore protects the extended-range target path without pretending it is an sRGB screenshot.
 
 ## Preconditions and postconditions
 
-The macOS Metal device must support BGRA10_XR. Both capability images match exactly.
+The macOS Metal device must support BGRA10_XR and BGR10_XR. Both capability images match exactly.
 
 ## Edge cases and failure modes
 
@@ -47,6 +47,7 @@ Set `UPDATE_GOLDENS=1` only to review an intentional capability-image update.
 
 ## Changelog
 
+- 2026-12-22: the EDR golden covers BGR10_XR as well as BGRA10_XR.
 - 2026-12-08: removed the 4x MSAA case and `metal_msaa4x.png`; every backend now draws single-sample.
 - 2026-08-09: refreshed the exact single-sample, MSAA, and EDR fixtures after the source-over alpha correction.
 - 2026-07-12: added exact single-sample, 4x MSAA, and packed BGRA10_XR EDR goldens.

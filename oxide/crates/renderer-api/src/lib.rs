@@ -15,6 +15,7 @@ use core::fmt;
 pub mod color_conformance;
 mod effect_graph;
 pub mod globe_relief;
+mod opaque_rrect;
 mod retained;
 pub mod scene3d;
 
@@ -25,6 +26,11 @@ pub use effect_graph::{
    EffectGraphPyramid, EffectGraphPyramidSpec, EffectGraphRegion, EffectGraphResource,
    EffectGraphResourceKind, EffectGraphStats, EffectGraphStorage, EffectGraphStoreAction,
    EffectGraphTarget,
+};
+
+pub use opaque_rrect::{
+   bleed_rrect_past_target, opaque_rrect_splits, BatchedRRect, OPAQUE_RRECT_EDGE_INSET_PX,
+   OPAQUE_RRECT_RUN_MAX, OPAQUE_RRECT_SPLIT_ALPHA,
 };
 
 pub use retained::{

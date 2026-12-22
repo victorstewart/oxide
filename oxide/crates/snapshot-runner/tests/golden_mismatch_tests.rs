@@ -165,6 +165,10 @@ fn png_signal_counts(path: &Path) -> (usize, usize) {
 }
 
 fn png_non_white_count(path: &Path) -> usize {
+    png_count_below(path, 245)
+}
+
+fn png_count_below(path: &Path, limit: u8) -> usize {
     let bytes = fs::read(path).expect("read png");
     let decoder = png::Decoder::new(&bytes[..]);
     let mut reader = decoder.read_info().expect("read png info");
@@ -174,11 +178,11 @@ fn png_non_white_count(path: &Path) -> usize {
     match info.color_type {
         png::ColorType::Rgba => bytes
             .chunks_exact(4)
-            .filter(|pixel| pixel[0] < 245 || pixel[1] < 245 || pixel[2] < 245)
+            .filter(|pixel| pixel[0] < limit || pixel[1] < limit || pixel[2] < limit)
             .count(),
         png::ColorType::Rgb => bytes
             .chunks_exact(3)
-            .filter(|pixel| pixel[0] < 245 || pixel[1] < 245 || pixel[2] < 245)
+            .filter(|pixel| pixel[0] < limit || pixel[1] < limit || pixel[2] < limit)
             .count(),
         _ => panic!("unsupported png color type for non-white count"),
     }
@@ -616,7 +620,6 @@ fn committed_renderer_goldens_cover_scene3d_damage_camera_and_id_mask() {
 
     for name in [
         "primitive_progressbar.png",
-        "primitive_spinner.png",
         "primitive_button_a8.png",
         "primitive_toggle.png",
         "primitive_slider.png",
@@ -630,6 +633,10 @@ fn committed_renderer_goldens_cover_scene3d_damage_camera_and_id_mask() {
         let non_white = png_non_white_count(&golden_dir.join(name));
         assert!(non_white > 128, "renderer golden {name} lost visible signal: non_white={non_white}");
     }
+
+    // The spinner is a translucent near-white ring, so its pixels stay above 245 on white.
+    let ring = png_count_below(&golden_dir.join("primitive_spinner.png"), 253);
+    assert!(ring > 100, "renderer golden primitive_spinner.png lost its ring: ring={ring}");
 
     let _ = fs::remove_dir_all(dir);
 }

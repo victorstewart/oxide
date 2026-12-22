@@ -789,7 +789,7 @@ impl RRectInstance
       Some(Self {
          rect: [rect.x, rect.y, rect.w, rect.h],
          radii,
-         rgba: [color.r, color.g, color.b, color.a],
+         rgba: [color.r, color.g, color.b, color.a.min(1.0)],
       })
    }
 }
@@ -959,10 +959,36 @@ impl NeonMarkerInstance
    }
 }
 
+/// Which parts of its rrect instances a draw covers. A split instance, marked by its alpha, draws as
+/// a blend-free interior and an antialiased ring; the shaders collapse the parts a draw skips.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RRectPart
+{
+   /// Whole quads; no instance is split.
+   Whole,
+   /// The interiors of split instances.
+   Interior,
+   /// Whole quads and the rings of split instances, in paint order.
+   Mixed,
+}
+
+impl RRectPart
+{
+   const fn vertices(self) -> core::ops::Range<u32>
+   {
+      match self
+      {
+         Self::Whole => 0..6,
+         Self::Interior => 0..18,
+         Self::Mixed => 0..54,
+      }
+   }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DrawKind {
     Solid,
-    RRect { first_instance: u32, instance_count: u32 },
+    RRect { part: RRectPart, first_instance: u32, instance_count: u32 },
     Image { image: u32, kind: GpuImageKind, first_instance: u32, instance_count: u32 },
     NineSlice { image: u32, kind: GpuImageKind, first_instance: u32, instance_count: u32 },
     Spinner { first_instance: u32, instance_count: u32 },
@@ -2133,6 +2159,7 @@ struct GpuPrograms {
     id_mask: IdMaskPrograms,
     solid_pipeline: PipelineSlot,
     rrect_pipeline: PipelineSlot,
+    rrect_interior_pipeline: PipelineSlot,
     image_rgba_pipeline: PipelineSlot,
     image_a8_pipeline: PipelineSlot,
     image_unit_vertex_buffer: wgpu::Buffer,
@@ -2923,6 +2950,7 @@ pub struct WebGpuRenderer {
     timestamp_queries: Option<WebGpuTimestampQueries>,
     draw_state_cache_enabled: bool,
     draw_item_coalescing_enabled: bool,
+    encoding_flat_frame: bool,
     image_upload_scratch_enabled: bool,
     effect_uniform_batch_enabled: bool,
     backdrop_batch_enabled: bool,
@@ -3563,6 +3591,7 @@ impl WebGpuRenderer {
             timestamp_queries,
             draw_state_cache_enabled: true,
             draw_item_coalescing_enabled: true,
+            encoding_flat_frame: false,
             image_upload_scratch_enabled: true,
             effect_uniform_batch_enabled: true,
             backdrop_batch_enabled: true,
@@ -5816,11 +5845,12 @@ impl WebGpuRenderer {
             {
                 if last.clip == clip && last.target == target
                 {
-                    if let DrawKind::RRect { first_instance: first, instance_count } = last.kind
+                    if let DrawKind::RRect { part: RRectPart::Whole, first_instance: first, instance_count } = last.kind
                     {
                         if first.saturating_add(instance_count) == first_instance
                         {
                             last.kind = DrawKind::RRect {
+                                part: RRectPart::Whole,
                                 first_instance: first,
                                 instance_count: instance_count.saturating_add(1),
                             };
@@ -5832,18 +5862,91 @@ impl WebGpuRenderer {
                 }
             }
         }
-        self.push_profiled_draw(GpuDraw {
-            kind: DrawKind::RRect { first_instance, instance_count: 1 },
-            index_kind: PackedIndexKind::U16,
-            first_index: 0,
-            index_count: 0,
-            base_vertex: 0,
-            clip,
-            effect_uniform_offset: 0,
-            target,
-        });
+        self.push_rrect_draw(RRectPart::Whole, first_instance, 1, clip, target);
         self.stats.commands_copied = self.stats.commands_copied.saturating_add(1);
     }
+
+   fn push_rrect_draw(&mut self, part: RRectPart, first_instance: u32, instance_count: u32, clip: api::RectI, target: Option<u32>)
+   {
+      self.push_profiled_draw(GpuDraw {
+         kind: DrawKind::RRect { part, first_instance, instance_count },
+         index_kind: PackedIndexKind::U16,
+         first_index: 0,
+         index_count: 0,
+         base_vertex: 0,
+         clip,
+         effect_uniform_offset: 0,
+         target,
+      });
+   }
+
+   /// Draws an opaque rrect as a blend-free interior plus a ring. The interior joins the run of rrect
+   /// draws that ends the frame when nothing in the run blends under it.
+   fn push_split_rrect(&mut self, instance: RRectInstance)
+   {
+      let Ok(index) = u32::try_from(self.frame.rrect_instances.len()) else {return;};
+      let clip = self.current_clip();
+      let target = self.current_target();
+      let split = self.batched_rrect(&instance);
+      self.frame.rrect_instances.push(instance);
+      self.stats.geometry_bytes_copied = self.stats.geometry_bytes_copied.saturating_add(RRECT_INSTANCE_BYTES as u64);
+      self.stats.rrect_instances = self.stats.rrect_instances.saturating_add(1);
+      self.stats.rrect_triangles = self.stats.rrect_triangles.saturating_add(22);
+      self.stats.rrect_instance_bytes = self.stats.rrect_instance_bytes.saturating_add(RRECT_INSTANCE_BYTES as u64);
+      let end = index.saturating_add(1);
+      let (tail_draws, interior_first, start) = self.split_rrect_run(&split, index, clip, target).unwrap_or((0, index, index));
+      if tail_draws > 0
+      {
+         self.frame.draws.truncate(self.frame.draws.len() - tail_draws);
+         self.stats.draw_items_coalesced = self.stats.draw_items_coalesced.saturating_add(1);
+      }
+      else
+      {
+         self.stats.commands_copied = self.stats.commands_copied.saturating_add(1);
+      }
+      self.push_rrect_draw(RRectPart::Interior, interior_first, end - interior_first, clip, target);
+      if end - start > 1 || !split.covers_target() {self.push_rrect_draw(RRectPart::Mixed, start, end - start, clip, target);}
+   }
+
+   fn batched_rrect(&self, instance: &RRectInstance) -> api::BatchedRRect
+   {
+      let [x, y, w, h] = instance.rect;
+      let size = [logical_dimension(self.width, self.scale), logical_dimension(self.height, self.scale)];
+      let inset = api::OPAQUE_RRECT_EDGE_INSET_PX / sanitize_scale(self.scale);
+      api::BatchedRRect::new(api::RectF::new(x, y, w, h), instance.radii, instance.rgba[3] >= api::OPAQUE_RRECT_SPLIT_ALPHA, size, inset)
+   }
+
+   /// The trailing draws that split instance `index` can join: how many to replace, the first
+   /// interior instance, and the first instance of the run.
+   fn split_rrect_run(&self, split: &api::BatchedRRect, index: u32, clip: api::RectI, target: Option<u32>) -> Option<(usize, u32, u32)>
+   {
+      if !self.draw_item_coalescing_enabled {return None;}
+      let draws = &self.frame.draws;
+      // The run is an optional interior, then optional mixed and whole draws of adjacent instances.
+      let mut count = 0_usize;
+      let mut start = index;
+      let mut interior_first = index;
+      while let Some(draw) = draws.len().checked_sub(count + 1).map(|position| draws[position])
+      {
+         let DrawKind::RRect { part, first_instance, instance_count } = draw.kind else {break;};
+         let expected = match part {RRectPart::Whole => count == 0, RRectPart::Mixed => count <= 1, RRectPart::Interior => true};
+         if !expected || draw.clip != clip || draw.target != target {break;}
+         if part == RRectPart::Interior
+         {
+            // A mixed draw follows the interior it belongs to; alone, the interior covers the target.
+            count += 1;
+            interior_first = first_instance;
+            start = start.min(first_instance);
+            break;
+         }
+         if first_instance.saturating_add(instance_count) != start {break;}
+         count += 1;
+         start = first_instance;
+      }
+      let joins = |start: u32| (index - start) as usize <= api::OPAQUE_RRECT_RUN_MAX
+         && self.frame.rrect_instances[start as usize..index as usize].iter().all(|earlier| self.batched_rrect(earlier).lets_interior_pass(split));
+      if count > 0 && start < index && joins(start) {Some((count, interior_first, start))} else {None}
+   }
 
     fn push_image_instance(&mut self, image: u32, kind: GpuImageKind, instance: ImageInstance)
     {
@@ -6714,6 +6817,26 @@ impl WebGpuRenderer {
     }
 
     fn encode_rrect(&mut self, rect: api::RectF, radii: [f32; 4], color: api::Color) {
+        // Chunks and layers replay under other transforms and opacities, so only frame content
+        // that draws straight to the main target splits or bleeds.
+        if self.encoding_flat_frame && self.current_target().is_none()
+        {
+            let inset = api::OPAQUE_RRECT_EDGE_INSET_PX / sanitize_scale(self.scale);
+            let target = [logical_dimension(self.width, self.scale), logical_dimension(self.height, self.scale)];
+            let rect = api::bleed_rrect_past_target(rect, radii, target, inset);
+            let Some(mut instance) = RRectInstance::new(rect, radii, color) else { return };
+            if self.pipeline_profile.contains_draw(BrowserDrawPipeline::RRectInterior)
+                && api::opaque_rrect_splits(rect, radii, color.a, inset)
+            {
+                instance.rgba[3] = api::OPAQUE_RRECT_SPLIT_ALPHA + inset;
+                self.push_split_rrect(instance);
+            }
+            else
+            {
+                self.push_rrect(instance);
+            }
+            return;
+        }
         if let Some(instance) = RRectInstance::new(rect, radii, color)
         {
             self.push_rrect(instance);
@@ -8480,7 +8603,7 @@ impl WebGpuRenderer
          if bound_pipeline != Some(state.pipeline)
          {
             encoder.set_pipeline(self.pipeline_for_draw(state.pipeline)?);
-            if state.pipeline == DrawPipelineKey::RRect
+            if matches!(state.pipeline, DrawPipelineKey::RRect | DrawPipelineKey::RRectInterior)
             {
                encoder.set_vertex_buffer(0, rrect_instance_buffer?.slice(..));
             }
@@ -8528,9 +8651,9 @@ impl WebGpuRenderer
             }
             bound_bind = Some(state.bind);
          }
-         if let DrawKind::RRect { first_instance, instance_count } = draw.kind
+         if let DrawKind::RRect { part, first_instance, instance_count } = draw.kind
          {
-            encoder.draw(0..6, first_instance..first_instance.saturating_add(instance_count));
+            encoder.draw(part.vertices(), first_instance..first_instance.saturating_add(instance_count));
          }
          else if let DrawKind::Image { first_instance, instance_count, .. } = draw.kind
          {
@@ -8638,7 +8761,7 @@ impl WebGpuRenderer
                encoder.set_pipeline(self.pipeline_for_draw(state.pipeline)?);
                bound_pipeline = Some(state.pipeline);
             }
-            if state.pipeline == DrawPipelineKey::RRect
+            if matches!(state.pipeline, DrawPipelineKey::RRect | DrawPipelineKey::RRectInterior)
             {
                encoder.set_vertex_buffer(0, chunk.rrect_instance_buffer.as_ref()?.slice(..));
             }
@@ -8684,9 +8807,9 @@ impl WebGpuRenderer
                }
                bound_bind = Some(state.bind);
             }
-            if let DrawKind::RRect { first_instance, instance_count } = draw.kind
+            if let DrawKind::RRect { part, first_instance, instance_count } = draw.kind
             {
-               encoder.draw(0..6, first_instance..first_instance.saturating_add(instance_count));
+               encoder.draw(part.vertices(), first_instance..first_instance.saturating_add(instance_count));
             }
             else if let DrawKind::Image { first_instance, instance_count, .. } = draw.kind
             {
@@ -8769,6 +8892,7 @@ impl WebGpuRenderer
       {
          DrawPipelineKey::Solid => self.programs.solid_pipeline.get(),
          DrawPipelineKey::RRect => self.programs.rrect_pipeline.get(),
+         DrawPipelineKey::RRectInterior => self.programs.rrect_interior_pipeline.get(),
          DrawPipelineKey::ImageRgba => self.programs.image_rgba_pipeline.get(),
          DrawPipelineKey::ImageA8 => self.programs.image_a8_pipeline.get(),
          DrawPipelineKey::NineSliceRgba => self.programs.nine_slice_rgba_pipeline.get(),
@@ -8791,6 +8915,7 @@ impl WebGpuRenderer
       match kind
       {
          DrawKind::Solid => DrawPipelineKey::Solid,
+         DrawKind::RRect { part: RRectPart::Interior, .. } => DrawPipelineKey::RRectInterior,
          DrawKind::RRect { .. } => DrawPipelineKey::RRect,
          DrawKind::Image { kind: GpuImageKind::Rgba, .. } => DrawPipelineKey::ImageRgba,
          DrawKind::Image { kind: GpuImageKind::A8, .. } => DrawPipelineKey::ImageA8,
@@ -8921,7 +9046,9 @@ impl api::Renderer for WebGpuRenderer {
 
     fn encode_pass(&mut self, list: &api::DrawList) {
         let mut index = 0;
+        self.encoding_flat_frame = true;
         self.encode_items(list, &mut index, false);
+        self.encoding_flat_frame = false;
     }
 
     fn submit(&mut self, token: api::FrameToken) -> Result<(), api::RenderError> {
@@ -9948,7 +10075,7 @@ impl WebGpuRenderer {
             if bound_pipeline != Some(state.pipeline) {
                 let Some(pipeline) = self.pipeline_for_draw(state.pipeline) else { continue };
                 pass.set_pipeline(pipeline);
-                if state.pipeline == DrawPipelineKey::RRect
+                if matches!(state.pipeline, DrawPipelineKey::RRect | DrawPipelineKey::RRectInterior)
                 {
                     let Some(buffer) = chunk.rrect_instance_buffer.as_ref() else { continue };
                     pass.set_vertex_buffer(0, buffer.slice(..));
@@ -10004,9 +10131,9 @@ impl WebGpuRenderer {
                 }
                 bound_bind = Some(state.bind);
             }
-            if let DrawKind::RRect { first_instance, instance_count } = draw.kind
+            if let DrawKind::RRect { part, first_instance, instance_count } = draw.kind
             {
-                pass.draw(0..6, first_instance..first_instance.saturating_add(instance_count));
+                pass.draw(part.vertices(), first_instance..first_instance.saturating_add(instance_count));
             }
             else if let DrawKind::Image { first_instance, instance_count, .. } = draw.kind
             {
@@ -10703,6 +10830,7 @@ impl WebGpuRenderer {
     fn draw_state_key(&self, draw: GpuDraw) -> Option<DrawStateKey> {
         let (pipeline, bind) = match draw.kind {
             DrawKind::Solid => (DrawPipelineKey::Solid, DrawBindKey::None),
+            DrawKind::RRect { part: RRectPart::Interior, .. } => (DrawPipelineKey::RRectInterior, DrawBindKey::None),
             DrawKind::RRect { .. } => (DrawPipelineKey::RRect, DrawBindKey::None),
             DrawKind::Image { image, kind, .. } => {
                 self.image(api::ImageHandle(image))?;
@@ -10895,7 +11023,7 @@ impl WebGpuRenderer {
             if force_bind || bound_pipeline != Some(state.pipeline) {
                 let Some(pipeline) = self.pipeline_for_draw(state.pipeline) else { continue };
                 match state.pipeline {
-                    DrawPipelineKey::RRect => {
+                    DrawPipelineKey::RRect | DrawPipelineKey::RRectInterior => {
                         let Some(buffer) = rrect_instance_buffer.as_ref() else { continue };
                         pass.set_pipeline(pipeline);
                         pass.set_vertex_buffer(0, buffer.slice(..));
@@ -11037,9 +11165,9 @@ impl WebGpuRenderer {
             if force_bind && matches!(state.bind, DrawBindKey::None) {
                 bound_bind = None;
             }
-            if let DrawKind::RRect { first_instance, instance_count } = draw.kind {
+            if let DrawKind::RRect { part, first_instance, instance_count } = draw.kind {
                 pass.draw(
-                    0..6,
+                    part.vertices(),
                     first_instance..first_instance.saturating_add(instance_count),
                 );
             } else if let DrawKind::Image { first_instance, instance_count, .. } = draw.kind {
@@ -11563,6 +11691,22 @@ fn create_programs(
             "oxide-webgpu-rrect",
         ),
     );
+    let opaque_color_target = draw_color_target
+        .clone()
+        .map(|target| target.map(|target| wgpu::ColorTargetState { blend: None, ..target }));
+    let rrect_interior_pipeline = draw_slot(
+        BrowserDrawPipeline::RRectInterior,
+        &|shader| create_instanced_pipeline(
+            device,
+            shader,
+            &solid_pipeline_layout,
+            &rrect_vertex_layouts,
+            &opaque_color_target,
+            "vs_rrect_interior",
+            "fs_rrect_interior",
+            "oxide-webgpu-rrect-interior",
+        ),
+    );
     let image_instance_layout = image_instance_layout();
     let image_vertex_layouts = [image_unit_vertex_layout(), image_instance_layout];
     let image_rgba_pipeline = draw_slot(
@@ -11941,6 +12085,7 @@ fn create_programs(
         id_mask,
         solid_pipeline,
         rrect_pipeline,
+        rrect_interior_pipeline,
         image_rgba_pipeline,
         image_a8_pipeline,
         image_unit_vertex_buffer,
@@ -14687,8 +14832,98 @@ fn fs_neon_marker(input: NeonMarkerOut) -> @location(0) vec4<f32> {
    return source_to_output(vec4<f32>(input.ring_color.rgb, clamp(marker_alpha, 0.0, 1.0)));
 }
 
+// An opaque rounded rect splits into a solid interior, whose coverage is exactly one, and an
+// antialiased edge ring that together cover the quad. The interior pipeline neither blends nor
+// discards, so the GPU can remove what it hides. Batches mix split and whole rects: an instance is
+// split when its alpha is at least RRECT_SPLIT_ALPHA; the excess is the interior's inset from
+// straight edges. The interior draw collapses whole instances. In
+// vs_rrect, vertices 0..6 are the whole quad and 6..54 the ring; each instance collapses the part
+// it does not use.
+const RRECT_SPLIT_ALPHA: f32 = 2.0;
+
+fn rrect_ring_extent(input: RRectIn, inset: f32) -> f32 {
+   let radius = max(max(input.radii.x, input.radii.y), max(input.radii.z, input.radii.w));
+   return max(min(radius, 0.5 * min(input.rect.z, input.rect.w)), inset);
+}
+
+// Grid lines shared by both halves: outer edge, straight-edge inset, corner extent.
+fn rrect_split_point(vertex_index: u32, cell: vec4<u32>, rect: vec4<f32>, inset: f32, corner: f32) -> vec2<f32> {
+   let unit = array<vec2<bool>, 6>(
+      vec2<bool>(false, false), vec2<bool>(true, false), vec2<bool>(false, true),
+      vec2<bool>(false, true), vec2<bool>(true, false), vec2<bool>(true, true),
+   )[vertex_index % 6u];
+   let line = select(cell.xy, cell.zw, unit);
+   let end = rect.xy + rect.zw;
+   let x = array<f32, 6>(rect.x, rect.x + inset, rect.x + corner, end.x - corner, end.x - inset, end.x);
+   let y = array<f32, 6>(rect.y, rect.y + inset, rect.y + corner, end.y - corner, end.y - inset, end.y);
+   return vec2<f32>(x[line.x], y[line.y]);
+}
+
+fn rrect_clip_position(dp: vec2<f32>) -> vec4<f32> {
+   let transformed = vec2<f32>(
+      viewport.matrix.x * dp.x + viewport.matrix.z * dp.y + viewport.translation_opacity.x,
+      viewport.matrix.y * dp.x + viewport.matrix.w * dp.y + viewport.translation_opacity.y,
+   );
+   let local = (transformed - viewport.size_origin.zw) / max(viewport.size_origin.xy, vec2<f32>(1.0, 1.0));
+   return vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
+}
+
+struct RRectInteriorOut {
+   @builtin(position) pos: vec4<f32>,
+   @location(0) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_rrect_interior(@builtin(vertex_index) vertex_index: u32, input: RRectIn) -> RRectInteriorOut {
+   // Column and row lines {x0, y0, x1, y1} of the top, middle and bottom bands.
+   let cell = array<vec4<u32>, 3>(
+      vec4<u32>(2u, 1u, 3u, 2u), vec4<u32>(1u, 2u, 4u, 3u), vec4<u32>(2u, 3u, 3u, 4u),
+   )[vertex_index / 6u];
+   let inset = input.color.a - RRECT_SPLIT_ALPHA;
+   // Reach 1/32 of the inset under the ring, which repaints that sliver at full coverage, so
+   // rounding differences between the pipelines cannot open a seam.
+   let seam = inset / 32.0;
+   let dp = rrect_split_point(vertex_index, cell, input.rect, inset - seam, rrect_ring_extent(input, inset) - seam);
+   var out: RRectInteriorOut;
+   if (input.color.a < RRECT_SPLIT_ALPHA) {
+      return out;
+   }
+   out.pos = rrect_clip_position(dp);
+   out.color = source_to_output(vec4<f32>(input.color.rgb, 1.0));
+   return out;
+}
+
+@fragment
+fn fs_rrect_interior(input: RRectInteriorOut) -> @location(0) vec4<f32> {
+   return input.color;
+}
+
+fn rrect_edge_output(vertex_index: u32, input: RRectIn) -> RRectOut {
+   // Four corner squares, then the top, bottom, left and right strips.
+   let cell = array<vec4<u32>, 8>(
+      vec4<u32>(0u, 0u, 2u, 2u), vec4<u32>(3u, 0u, 5u, 2u), vec4<u32>(0u, 3u, 2u, 5u), vec4<u32>(3u, 3u, 5u, 5u),
+      vec4<u32>(2u, 0u, 3u, 1u), vec4<u32>(2u, 4u, 3u, 5u), vec4<u32>(0u, 2u, 1u, 3u), vec4<u32>(4u, 2u, 5u, 3u),
+   )[vertex_index / 6u - 1u];
+   let inset = input.color.a - RRECT_SPLIT_ALPHA;
+   let dp = rrect_split_point(vertex_index, cell, input.rect, inset, rrect_ring_extent(input, inset));
+   var out: RRectOut;
+   out.pos = rrect_clip_position(dp);
+   out.pos_dp = dp;
+   out.rect = input.rect;
+   out.radii = input.radii;
+   out.color = vec4<f32>(input.color.rgb, 1.0);
+   return out;
+}
+
 @vertex
 fn vs_rrect(@builtin(vertex_index) vertex_index: u32, input: RRectIn) -> RRectOut {
+   let split = input.color.a >= RRECT_SPLIT_ALPHA;
+   if (split != (vertex_index >= 6u)) {
+      return RRectOut();
+   }
+   if (split) {
+      return rrect_edge_output(vertex_index, input);
+   }
    let unit = array<vec2<f32>, 6>(
       vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
       vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),

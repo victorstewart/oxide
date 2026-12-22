@@ -246,6 +246,7 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
   self.opaque = YES;
   self.backgroundColor = UIColor.blackColor;
   CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+  layer.device = MTLCreateSystemDefaultDevice();
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
   layer.framebufferOnly = YES;
   layer.presentsWithTransaction = NO;
@@ -291,9 +292,9 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
 
 @end
 
-@interface OxideMetalHostSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@interface OxideMetalHostSceneDelegate : UIResponder <UIWindowSceneDelegate, CAMetalDisplayLinkDelegate>
 @property(nonatomic, strong) UIWindow *window;
-@property(nonatomic, strong) CADisplayLink *displayLink;
+@property(nonatomic, strong) CAMetalDisplayLink *displayLink;
 @property(nonatomic, weak) OxideMetalHostView *metalView;
 @property(nonatomic) BOOL initialized;
 @end
@@ -315,10 +316,15 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
   self.metalView = view;
   [window makeKeyAndVisible];
 
-  self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
-  if (@available(iOS 15.0, *)) {
-    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
-  }
+  [view updateDrawableSize];
+
+  // The link hands each update a drawable that is already free, so a tick never blocks the main
+  // thread in nextDrawable. A frame latency of two keeps that true while the previous frame is
+  // still on the GPU.
+  self.displayLink = [[CAMetalDisplayLink alloc] initWithMetalLayer:(CAMetalLayer *)view.layer];
+  self.displayLink.preferredFrameLatency = 2;
+  self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+  self.displayLink.delegate = self;
   [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
@@ -342,8 +348,8 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
   }
 }
 
-- (void)onTick:(CADisplayLink *)displayLink {
-  (void)displayLink;
+- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
+  (void)link;
   OxideMetalHostView *view = self.metalView;
   if (!view.window) {
     return;
@@ -354,12 +360,11 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
     OxideMetalHostLog(@"missing app callbacks");
     return;
   }
-  CAMetalLayer *layer = (CAMetalLayer *)view.layer;
-  [view updateDrawableSize];
-  CGSize size = layer.drawableSize;
+  // The drawable may predate a resize, so its own size describes the frame.
+  id<CAMetalDrawable> drawable = update.drawable;
   CGFloat scale = view.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
-  uint32_t width = (uint32_t)lrint((double)size.width);
-  uint32_t height = (uint32_t)lrint((double)size.height);
+  uint32_t width = (uint32_t)drawable.texture.width;
+  uint32_t height = (uint32_t)drawable.texture.height;
   if (!self.initialized) {
     if (config->init(width, height, (float)scale) != 0) {
       OxideMetalHostLog(@"app init failed");
@@ -370,11 +375,6 @@ static __weak OxideMetalHostView *gOxideMetalHostView = nil;
   int32_t rc_prepare = config->prepare_frame(width, height, (float)scale);
   if (rc_prepare != 0) {
     OxideMetalHostLog([NSString stringWithFormat:@"prepare frame failed rc=%d", rc_prepare]);
-    return;
-  }
-  id<CAMetalDrawable> drawable = [layer nextDrawable];
-  if (!drawable) {
-    config->cancel_prepared_frame();
     return;
   }
   int32_t rc = config->submit_prepared_frame((__bridge void *)drawable);

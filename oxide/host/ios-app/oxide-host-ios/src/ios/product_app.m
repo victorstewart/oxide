@@ -36,7 +36,6 @@ int32_t oxide_host_app_prepare_frame_timed(uint32_t width, uint32_t height,
                                            float scale, uint64_t timestamp_ns,
                                            uint64_t target_timestamp_ns);
 int32_t oxide_host_app_submit_prepared_frame_with_drawable(void *drawable);
-void oxide_host_app_cancel_prepared_frame(void);
 void oxide_host_app_did_enter_background(void);
 void oxide_host_app_will_enter_foreground(void);
 void oxide_host_app_will_terminate(void);
@@ -463,9 +462,10 @@ static void camera_preview_did_advance(uint64_t generation,
 
 @end
 
-@interface OxideProductSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@interface OxideProductSceneDelegate
+    : UIResponder <UIWindowSceneDelegate, CAMetalDisplayLinkDelegate>
 @property(nonatomic, strong) UIWindow *window;
-@property(nonatomic, strong) CADisplayLink *displayLink;
+@property(nonatomic, strong) CAMetalDisplayLink *displayLink;
 @property(nonatomic) BOOL foregroundActive;
 - (void)requestDisplayLinkWake:(uint64_t)generation;
 - (void)updateDisplayLinkRange;
@@ -554,8 +554,13 @@ static void camera_preview_did_advance(uint64_t generation,
   [metal_view setNeedsLayout];
   [metal_view layoutIfNeeded];
 
-  self.displayLink = [CADisplayLink displayLinkWithTarget:self
-                                                 selector:@selector(onTick:)];
+  // The link hands each update a drawable that is already free, so a tick never
+  // blocks the main thread in nextDrawable. A frame latency of two keeps that
+  // true while the previous frame is still on the GPU.
+  self.displayLink = [[CAMetalDisplayLink alloc]
+      initWithMetalLayer:(CAMetalLayer *)metal_view.layer];
+  self.displayLink.preferredFrameLatency = 2;
+  self.displayLink.delegate = self;
   [self updateDisplayLinkRange];
   [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop
                          forMode:NSRunLoopCommonModes];
@@ -574,7 +579,8 @@ static void camera_preview_did_advance(uint64_t generation,
                        object:nil];
 }
 
-- (void)onTick:(CADisplayLink *)link {
+- (void)metalDisplayLink:(CAMetalDisplayLink *)link
+             needsUpdate:(CAMetalDisplayLinkUpdate *)update {
   if (!self.foregroundActive) {
     link.paused = YES;
     return;
@@ -585,24 +591,20 @@ static void camera_preview_did_advance(uint64_t generation,
     [self updateDisplayLinkState];
     return;
   }
-  CAMetalLayer *layer = (CAMetalLayer *)view.layer;
-  CGSize size = layer.drawableSize;
+  id<CAMetalDrawable> drawable = update.drawable;
+  // Both targets are display refreshes, one interval apart; the refresh before them
+  // started this update.
+  CFTimeInterval interval =
+      update.targetPresentationTimestamp - update.targetTimestamp;
+  // The drawable may predate a resize, so its own size describes the frame.
   int32_t prepared = oxide_host_app_prepare_frame_timed(
-      (uint32_t)llround(size.width), (uint32_t)llround(size.height),
-      (float)view_scale(view), seconds_to_ns(link.timestamp),
-      seconds_to_ns(link.targetTimestamp));
-  if (prepared != 0) {
-    [self updateDisplayLinkState];
-    return;
+      (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height,
+      (float)view_scale(view), seconds_to_ns(update.targetTimestamp - interval),
+      seconds_to_ns(update.targetPresentationTimestamp));
+  if (prepared == 0) {
+    (void)oxide_host_app_submit_prepared_frame_with_drawable(
+        (__bridge void *)drawable);
   }
-  id<CAMetalDrawable> drawable = [layer nextDrawable];
-  if (drawable == nil) {
-    oxide_host_app_cancel_prepared_frame();
-    [self updateDisplayLinkState];
-    return;
-  }
-  (void)oxide_host_app_submit_prepared_frame_with_drawable(
-      (__bridge void *)drawable);
   [self updateDisplayLinkState];
 }
 
