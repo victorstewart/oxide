@@ -18,15 +18,25 @@ struct GlobeReliefAreaRaster {
 };
 
 // Seeds store outline positions in eighths of an outline subpixel.
-const RELIEF_NO_SEED: u32 = 0xffffu;
+const RELIEF_NO_SEED: u32 = 0xffffffffu;
 const RELIEF_SEED_UNITS: f32 = 8.0;
 const RELIEF_OUTLINE_SCALE: i32 = 2;
 
 // Bake steps bind their inputs here; the globe pass binds its own set below.
+//
+// After the outline is rasterized, every bake step is a compute shader over
+// storage buffers. Safari spends about 0.23 s compiling each shader that reads
+// or writes a texture, and about 0.01 s on one that does not.
+//
+// `cells` hold one byte per outline subpixel or area texel, and `field` holds
+// four half floats per texel. Both use the row padding a texture copy needs.
 @group(0) @binding(0) var<uniform> bake: GlobeReliefBake;
-@group(0) @binding(1) var outline: texture_2d<u32>;
-@group(0) @binding(2) var seeds: texture_2d<u32>;
-@group(0) @binding(3) var field: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> cells_in: array<u32>;
+@group(0) @binding(2) var<storage, read_write> cells_out: array<u32>;
+@group(0) @binding(3) var<storage, read> seeds_in: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> seeds_out: array<vec2u>;
+@group(0) @binding(5) var<storage, read> field_in: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> field_out: array<vec2u>;
 
 fn relief_quad(vertex: u32) -> vec2f {
    return vec2f(f32((vertex << 1u) & 2u), f32(vertex & 2u)) * 2.0 - 1.0;
@@ -51,21 +61,28 @@ fn fs_globe_relief_area(in: GlobeReliefAreaRaster) -> @location(0) u32 {
    return in.area;
 }
 
-@vertex
-fn vs_globe_relief_field(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
-   return vec4f(relief_quad(vertex), 0.0, 1.0);
+fn relief_field_size() -> i32 {
+   return i32(bake.east_size.w);
+}
+
+// Bytes in one row of `size` cells.
+fn relief_cell_stride(size: i32) -> i32 {
+   return (size + 255) / 256 * 256;
+}
+
+fn relief_field_index(p: vec2i) -> i32 {
+   return p.y * ((relief_field_size() + 31) / 32 * 32) + p.x;
 }
 
 fn relief_area_at(p: vec2i) -> u32 {
-   let size = i32(bake.east_size.w) * RELIEF_OUTLINE_SCALE;
+   let size = relief_field_size() * RELIEF_OUTLINE_SCALE;
    if (any(p < vec2i(0)) || any(p >= vec2i(size))) { return 0u; }
-   return textureLoad(outline, p, 0).r;
+   let cell = p.y * relief_cell_stride(size) + p.x;
+   return (cells_in[cell / 4] >> (u32(cell % 4) * 8u)) & 0xffu;
 }
 
 // Closes the hairline cracks that unmatched triangle edges leave in an outline.
-@fragment
-fn fs_globe_relief_close(@builtin(position) position: vec4f) -> @location(0) u32 {
-   let p = vec2i(position.xy);
+fn relief_closed(p: vec2i) -> u32 {
    let own = relief_area_at(p);
    if (own != 0u) { return own; }
    var nearby = 0u;
@@ -85,15 +102,35 @@ fn fs_globe_relief_close(@builtin(position) position: vec4f) -> @location(0) u32
    return nearby;
 }
 
-fn relief_seed(sum: vec3f) -> vec2u {
-   if (sum.z == 0.0) { return vec2u(RELIEF_NO_SEED); }
-   return vec2u(round(sum.xy / sum.z * RELIEF_SEED_UNITS));
+// Each invocation writes the four cells of one word.
+@compute @workgroup_size(8, 8)
+fn cs_globe_relief_close(@builtin(global_invocation_id) id: vec3u) {
+   let size = relief_field_size() * RELIEF_OUTLINE_SCALE;
+   let first = vec2i(i32(id.x) * 4, i32(id.y));
+   if (first.x >= size || first.y >= size) { return; }
+   var word = 0u;
+   for (var i = 0; i < 4; i++) { word |= relief_closed(first + vec2i(i, 0)) << (u32(i) * 8u); }
+   cells_out[(first.y * relief_cell_stride(size) + first.x) / 4] = word;
+}
+
+// A seed packs its two 16-bit coordinates into one word.
+fn relief_seed(sum: vec3f) -> u32 {
+   if (sum.z == 0.0) { return RELIEF_NO_SEED; }
+   let at = vec2u(round(sum.xy / sum.z * RELIEF_SEED_UNITS));
+   return at.x | (at.y << 16u);
+}
+
+fn relief_seed_position(seed: u32) -> vec2f {
+   return vec2f(f32(seed & 0xffffu), f32(seed >> 16u));
 }
 
 // Seeds each texel with the mean outline and seam position inside it.
-@fragment
-fn fs_globe_relief_seed(@builtin(position) position: vec4f) -> @location(0) vec4u {
-   let base = vec2i(position.xy) * RELIEF_OUTLINE_SCALE;
+@compute @workgroup_size(8, 8)
+fn cs_globe_relief_seed(@builtin(global_invocation_id) id: vec3u) {
+   let texel = vec2i(id.xy);
+   let size = relief_field_size();
+   if (any(texel >= vec2i(size))) { return; }
+   let base = texel * RELIEF_OUTLINE_SCALE;
    var coast = vec3f(0.0);
    var seam = vec3f(0.0);
    for (var y = 0; y < RELIEF_OUTLINE_SCALE; y++) {
@@ -111,41 +148,41 @@ fn fs_globe_relief_seed(@builtin(position) position: vec4f) -> @location(0) vec4
          }
       }
    }
-   return vec4u(relief_seed(coast), relief_seed(seam));
+   seeds_out[texel.y * size + texel.x] = vec2u(relief_seed(coast), relief_seed(seam));
 }
 
-fn relief_seed_distance(seed: vec2u, at: vec2f) -> f32 {
-   if (seed.x == RELIEF_NO_SEED) { return 1.0e30; }
-   let delta = vec2f(seed) - at;
+fn relief_seed_distance(seed: u32, at: vec2f) -> f32 {
+   if (seed == RELIEF_NO_SEED) { return 1.0e30; }
+   let delta = relief_seed_position(seed) - at;
    return dot(delta, delta);
 }
 
-@fragment
-fn fs_globe_relief_jump(@builtin(position) position: vec4f) -> @location(0) vec4u {
-   let p = vec2i(position.xy);
-   let size = i32(bake.east_size.w);
+// Center of a field texel in seed units.
+fn relief_seed_center(p: vec2i) -> vec2f {
+   return (vec2f(p) + 0.5) * f32(RELIEF_OUTLINE_SCALE) * RELIEF_SEED_UNITS;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_globe_relief_jump(@builtin(global_invocation_id) id: vec3u) {
+   let p = vec2i(id.xy);
+   let size = relief_field_size();
+   if (any(p >= vec2i(size))) { return; }
    let jump = i32(bake.step.x);
-   let at = position.xy * f32(RELIEF_OUTLINE_SCALE) * RELIEF_SEED_UNITS;
-   var coast = vec2u(RELIEF_NO_SEED);
-   var seam = vec2u(RELIEF_NO_SEED);
+   let at = relief_seed_center(p);
+   var seeds = vec2u(RELIEF_NO_SEED);
    var nearest = vec2f(1.0e30);
    for (var y = -1; y <= 1; y++) {
       for (var x = -1; x <= 1; x++) {
          let q = p + vec2i(x, y) * jump;
          if (any(q < vec2i(0)) || any(q >= vec2i(size))) { continue; }
-         let seed = textureLoad(seeds, q, 0);
-         let gaps = vec2f(relief_seed_distance(seed.xy, at), relief_seed_distance(seed.zw, at));
-         if (gaps.x < nearest.x) { nearest.x = gaps.x; coast = seed.xy; }
-         if (gaps.y < nearest.y) { nearest.y = gaps.y; seam = seed.zw; }
+         let seed = seeds_in[q.y * size + q.x];
+         let gaps = vec2f(relief_seed_distance(seed.x, at), relief_seed_distance(seed.y, at));
+         if (gaps.x < nearest.x) { nearest.x = gaps.x; seeds.x = seed.x; }
+         if (gaps.y < nearest.y) { nearest.y = gaps.y; seeds.y = seed.y; }
       }
    }
-   return vec4u(coast, seam);
+   seeds_out[p.y * size + p.x] = seeds;
 }
-
-struct GlobeReliefResolved {
-   @location(0) field: vec4f,
-   @location(1) area: u32,
-};
 
 // Position on the unit sphere in the region's own frame.
 fn relief_unproject(plane: vec2f) -> vec3f {
@@ -153,22 +190,22 @@ fn relief_unproject(plane: vec2f) -> vec3f {
    return vec3f(plane * sqrt(max(1.0 - r2 * 0.25, 0.0)), 1.0 - r2 * 0.5);
 }
 
-fn relief_angle(seed: vec2u, at: vec2f, unit: f32, half_side: f32) -> f32 {
-   if (seed.x == RELIEF_NO_SEED) { return 4.0; }
-   let chord = distance(relief_unproject(at * unit - half_side), relief_unproject(vec2f(seed) * unit - half_side));
+fn relief_angle(seed: u32, at: vec2f, unit: f32, half_side: f32) -> f32 {
+   if (seed == RELIEF_NO_SEED) { return 4.0; }
+   let chord = distance(relief_unproject(at * unit - half_side), relief_unproject(relief_seed_position(seed) * unit - half_side));
    return chord * (1.0 + chord * chord / 24.0);
 }
 
 // Field channels: signed coast distance (positive on land), seam distance, and a
-// copy of the first for smoothing, all in radians along the surface.
-@fragment
-fn fs_globe_relief_resolve(@builtin(position) position: vec4f) -> GlobeReliefResolved {
-   let base = vec2i(position.xy) * RELIEF_OUTLINE_SCALE;
+// copy of the first for smoothing, all in radians along the surface. Returns the
+// texel's area.
+fn relief_resolve(p: vec2i) -> u32 {
+   let base = p * RELIEF_OUTLINE_SCALE;
    let half_side = bake.center_half.w;
-   let at = position.xy * f32(RELIEF_OUTLINE_SCALE) * RELIEF_SEED_UNITS;
+   let at = relief_seed_center(p);
    let texel = 2.0 * half_side / bake.east_size.w;
    let unit = texel / (f32(RELIEF_OUTLINE_SCALE) * RELIEF_SEED_UNITS);
-   let seed = textureLoad(seeds, vec2i(position.xy), 0);
+   let seed = seeds_in[p.y * relief_field_size() + p.x];
    var covered = 0.0;
    var area = 0u;
    var fallback = 0u;
@@ -181,20 +218,30 @@ fn fs_globe_relief_resolve(@builtin(position) position: vec4f) -> GlobeReliefRes
          if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { area = max(area, value); }
       }
    }
-   var coast = relief_angle(seed.xy, at, unit, half_side);
+   var coast = relief_angle(seed.x, at, unit, half_side);
    if (covered == 0.0) { coast = -coast; }
    // Coverage places an outline inside its texel more finely than one seed can.
    else if (covered < 1.0) { coast = (covered - 0.5) * 2.0 * texel; }
-   var out: GlobeReliefResolved;
-   out.field = vec4f(coast, relief_angle(seed.zw, at, unit, half_side), coast, 0.0);
-   out.area = select(fallback, area, area != 0u);
-   return out;
+   field_out[relief_field_index(p)] = vec2u(
+      pack2x16float(vec2f(coast, relief_angle(seed.y, at, unit, half_side))), pack2x16float(vec2f(coast, 0.0)));
+   return select(fallback, area, area != 0u);
 }
 
-@fragment
-fn fs_globe_relief_smooth(@builtin(position) position: vec4f) -> @location(0) vec4f {
-   let p = vec2i(position.xy);
-   let last = vec2i(i32(bake.east_size.w) - 1);
+@compute @workgroup_size(8, 8)
+fn cs_globe_relief_resolve(@builtin(global_invocation_id) id: vec3u) {
+   let size = relief_field_size();
+   let first = vec2i(i32(id.x) * 4, i32(id.y));
+   if (first.x >= size || first.y >= size) { return; }
+   var word = 0u;
+   for (var i = 0; i < 4 && first.x + i < size; i++) { word |= relief_resolve(first + vec2i(i, 0)) << (u32(i) * 8u); }
+   cells_out[(first.y * relief_cell_stride(size) + first.x) / 4] = word;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_globe_relief_smooth(@builtin(global_invocation_id) id: vec3u) {
+   let p = vec2i(id.xy);
+   let last = vec2i(relief_field_size() - 1);
+   if (any(p > last)) { return; }
    let direction = vec2i(bake.step.yz);
    let sigma = max(bake.north_sigma.w, 0.25);
    let reach = min(i32(ceil(sigma * 2.6)), 32);
@@ -202,11 +249,11 @@ fn fs_globe_relief_smooth(@builtin(position) position: vec4f) -> @location(0) ve
    var weight = 0.0;
    for (var i = -reach; i <= reach; i++) {
       let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
-      sum += w * textureLoad(field, clamp(p + direction * i, vec2i(0), last), 0).b;
+      sum += w * unpack2x16float(field_in[relief_field_index(clamp(p + direction * i, vec2i(0), last))].y).x;
       weight += w;
    }
-   let value = textureLoad(field, p, 0);
-   return vec4f(value.rg, sum / weight, 0.0);
+   let index = relief_field_index(p);
+   field_out[index] = vec2u(field_in[index].x, pack2x16float(vec2f(sum / weight, 0.0)));
 }
 
 struct GlobeReliefRegion {
@@ -237,10 +284,10 @@ struct GlobeReliefRaster {
    @location(0) ndc: vec2f,
 };
 
-@group(0) @binding(4) var<uniform> g: GlobeReliefParams;
-@group(0) @binding(5) var fields: texture_2d_array<f32>;
-@group(0) @binding(6) var area_layers: texture_2d_array<u32>;
-@group(0) @binding(7) var field_sampler: sampler;
+@group(0) @binding(7) var<uniform> g: GlobeReliefParams;
+@group(0) @binding(8) var fields: texture_2d_array<f32>;
+@group(0) @binding(9) var area_layers: texture_2d_array<u32>;
+@group(0) @binding(10) var field_sampler: sampler;
 
 const RELIEF_FAR: f32 = 0.38;
 

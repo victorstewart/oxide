@@ -108,7 +108,12 @@ fn metal_from_wgsl(source: &str) -> anyhow::Result<String> {
     )
     .validate(&module)
     .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
-    let mut resources = msl::EntryPointResources::default();
+    let mut resources = msl::EntryPointResources {
+        // Naga declares this for storage buffers. Nothing here reads a buffer's
+        // length, so the compiler drops it and renderers bind nothing to it.
+        sizes_buffer: Some(30),
+        ..msl::EntryPointResources::default()
+    };
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else { continue };
         let slot = u8::try_from(binding.binding)?;

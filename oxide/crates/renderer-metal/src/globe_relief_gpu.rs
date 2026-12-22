@@ -1,24 +1,28 @@
 use super::*;
 use api::globe_relief::{
-   globe_relief_jumps, GlobeReliefBakeUniform, GlobeReliefPass, GlobeReliefRegion, GlobeReliefSurface,
-   GlobeReliefUniform, GlobeReliefVertex, GLOBE_RELIEF_OUTLINE_SCALE,
+   globe_relief_cell_stride, globe_relief_field_stride, globe_relief_jumps, GlobeReliefBakeUniform, GlobeReliefPass,
+   GlobeReliefRegion, GlobeReliefSurface, GlobeReliefUniform, GlobeReliefVertex, GLOBE_RELIEF_OUTLINE_SCALE,
+   GLOBE_RELIEF_WORKGROUP,
 };
 
 const FIELD_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 const AREA_FORMAT: MTLPixelFormat = MTLPixelFormat::R8Uint;
-const SEED_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Uint;
 // Enough for a globe split over two passes to swap surfaces without rebaking.
 const MAX_BAKED_SURFACES: usize = 4;
 // Binding numbers in the shared shader; the build keeps them as Metal indices.
 const BAKE: u64 = 0;
+const CELLS_IN: u64 = 1;
+const CELLS_OUT: u64 = 2;
+const SEEDS_IN: u64 = 3;
+const SEEDS_OUT: u64 = 4;
+const FIELD_IN: u64 = 5;
+const FIELD_OUT: u64 = 6;
+const GLOBE: u64 = 7;
+const FIELDS: u64 = 8;
+const AREAS: u64 = 9;
+const FIELD_SAMPLER: u64 = 10;
+// The outline's vertex shader binds only the bake input beside its vertices.
 const VERTICES: u64 = 1;
-const OUTLINE: u64 = 1;
-const SEEDS: u64 = 2;
-const FIELD: u64 = 3;
-const GLOBE: u64 = 4;
-const FIELDS: u64 = 5;
-const AREAS: u64 = 6;
-const FIELD_SAMPLER: u64 = 7;
 
 const _: () = {
    assert!(core::mem::size_of::<GlobeReliefVertex>() == 16);
@@ -30,11 +34,11 @@ const _: () = {
 pub(super) struct Pipelines
 {
    area: RenderPipelineState,
-   close: RenderPipelineState,
-   seed: RenderPipelineState,
-   jump: RenderPipelineState,
-   resolve: RenderPipelineState,
-   smooth: RenderPipelineState,
+   close: ComputePipelineState,
+   seed: ComputePipelineState,
+   jump: ComputePipelineState,
+   resolve: ComputePipelineState,
+   smooth: ComputePipelineState,
    globe: RenderPipelineState,
    sampler: SamplerState,
 }
@@ -48,11 +52,16 @@ pub(super) struct BakedSurface
    last_used_frame: u64,
 }
 
-struct BakeTargets
+/// Working storage of a bake, reused for each region.
+struct BakeStorage
 {
-   outline: [Texture; 2],
-   seeds: [Texture; 2],
-   field: [Texture; 2],
+   outline_texture: Texture,
+   outline: Buffer,
+   closed: Buffer,
+   seeds: [Buffer; 2],
+   area: Buffer,
+   field: Buffer,
+   half_smoothed: Buffer,
 }
 
 pub(super) fn build_pipelines(device: &Device, lib: &ShaderLibrary, fmt: MTLPixelFormat) -> Result<Pipelines, MetalInitError>
@@ -66,18 +75,17 @@ pub(super) fn build_pipelines(device: &Device, lib: &ShaderLibrary, fmt: MTLPixe
       attribute.set_buffer_index(VERTICES);
    }
    corners.layouts().object_at(VERTICES).unwrap().set_stride(core::mem::size_of::<GlobeReliefVertex>() as u64);
-   let bake = |vertex: &str, fragment: &str, formats: &[MTLPixelFormat]| {
-      let v = pipeline_function(lib, "globe_relief.vertex", vertex)?;
-      let f = pipeline_function(lib, "globe_relief.fragment", fragment)?;
-      let desc = RenderPipelineDescriptor::new();
-      desc.set_vertex_function(Some(&v));
-      desc.set_fragment_function(Some(&f));
-      if vertex == "vs_globe_relief_area" { desc.set_vertex_descriptor(Some(corners)); }
-      for (index, &format) in formats.iter().enumerate()
-      {
-         desc.color_attachments().object_at(index as u64).unwrap().set_pixel_format(format);
-      }
-      pipeline_state(device, fragment, &desc)
+   let area = RenderPipelineDescriptor::new();
+   let v = pipeline_function(lib, "globe_relief.vertex", "vs_globe_relief_area")?;
+   let f = pipeline_function(lib, "globe_relief.fragment", "fs_globe_relief_area")?;
+   area.set_vertex_function(Some(&v));
+   area.set_fragment_function(Some(&f));
+   area.set_vertex_descriptor(Some(corners));
+   area.color_attachments().object_at(0).unwrap().set_pixel_format(AREA_FORMAT);
+   let step = |name: &str| {
+      let function = pipeline_function(lib, "globe_relief.compute", name)?;
+      device.new_compute_pipeline_state_with_function(&function)
+         .map_err(|error| pipeline_error(name, error))
    };
    let v = pipeline_function(lib, "globe_relief.vertex", "vs_globe_relief")?;
    let f = pipeline_function(lib, "globe_relief.fragment", "fs_globe_relief")?;
@@ -93,47 +101,40 @@ pub(super) fn build_pipelines(device: &Device, lib: &ShaderLibrary, fmt: MTLPixe
    filter.set_address_mode_s(MTLSamplerAddressMode::ClampToEdge);
    filter.set_address_mode_t(MTLSamplerAddressMode::ClampToEdge);
    Ok(Pipelines {
-      area: bake("vs_globe_relief_area", "fs_globe_relief_area", &[AREA_FORMAT])?,
-      close: bake("vs_globe_relief_field", "fs_globe_relief_close", &[AREA_FORMAT])?,
-      seed: bake("vs_globe_relief_field", "fs_globe_relief_seed", &[SEED_FORMAT])?,
-      jump: bake("vs_globe_relief_field", "fs_globe_relief_jump", &[SEED_FORMAT])?,
-      resolve: bake("vs_globe_relief_field", "fs_globe_relief_resolve", &[FIELD_FORMAT, AREA_FORMAT])?,
-      smooth: bake("vs_globe_relief_field", "fs_globe_relief_smooth", &[FIELD_FORMAT])?,
+      area: pipeline_state(device, "pso.globe_relief.area", &area)?,
+      close: step("cs_globe_relief_close")?,
+      seed: step("cs_globe_relief_seed")?,
+      jump: step("cs_globe_relief_jump")?,
+      resolve: step("cs_globe_relief_resolve")?,
+      smooth: step("cs_globe_relief_smooth")?,
       globe: pipeline_state(device, "pso.globe_relief.create", &desc)?,
       sampler: device.new_sampler(&filter),
    })
 }
 
-/// Runs one full-target bake step.
+/// Runs one bake step over `columns` by `lines` invocations.
 fn bake_step(
-   cmd: &CommandBufferRef,
-   pipeline: &RenderPipelineState,
-   targets: &[(&TextureRef, u64)],
-   inputs: &[(u64, &TextureRef)],
+   enc: &ComputeCommandEncoderRef,
+   pipeline: &ComputePipelineState,
    uniform: &GlobeReliefBakeUniform,
+   [columns, lines]: [u32; 2],
+   buffers: &[(u64, &BufferRef)],
 )
 {
-   let enc = cmd.new_render_command_encoder(&bake_pass(targets));
-   enc.set_render_pipeline_state(pipeline);
-   for &(index, texture) in inputs { enc.set_fragment_texture(index, Some(texture)); }
-   enc.set_fragment_bytes(BAKE, core::mem::size_of_val(uniform) as u64, core::ptr::from_ref(uniform).cast());
-   enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
-   enc.end_encoding();
+   enc.set_compute_pipeline_state(pipeline);
+   enc.set_bytes(BAKE, core::mem::size_of_val(uniform) as u64, core::ptr::from_ref(uniform).cast());
+   for &(index, buffer) in buffers { enc.set_buffer(index, Some(buffer), 0); }
+   let group = u64::from(GLOBE_RELIEF_WORKGROUP);
+   let groups = |items: u32| u64::from(items.div_ceil(GLOBE_RELIEF_WORKGROUP));
+   enc.dispatch_thread_groups(
+      MTLSize { width: groups(columns), height: groups(lines), depth: 1 },
+      MTLSize { width: group, height: group, depth: 1 },
+   );
 }
 
-fn bake_pass(targets: &[(&TextureRef, u64)]) -> RenderPassDescriptor
+fn square(side: u32) -> MTLSize
 {
-   let rpd = RenderPassDescriptor::new().to_owned();
-   for (index, &(texture, slice)) in targets.iter().enumerate()
-   {
-      let ca = rpd.color_attachments().object_at(index as u64).unwrap();
-      ca.set_texture(Some(texture));
-      ca.set_slice(slice);
-      ca.set_load_action(MTLLoadAction::Clear);
-      ca.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-      ca.set_store_action(MTLStoreAction::Store);
-   }
-   rpd
+   MTLSize { width: u64::from(side), height: u64::from(side), depth: 1 }
 }
 
 impl MetalRenderer
@@ -215,62 +216,99 @@ impl MetalRenderer
       let layers = surface.regions.len() as u64;
       let baked = BakedSurface {
          key,
-         fields: self.globe_relief_texture(FIELD_FORMAT, size, Some(layers)),
-         areas: self.globe_relief_texture(AREA_FORMAT, size, Some(layers)),
+         fields: self.globe_relief_texture(FIELD_FORMAT, size, Some(layers), MTLTextureUsage::ShaderRead),
+         areas: self.globe_relief_texture(AREA_FORMAT, size, Some(layers), MTLTextureUsage::ShaderRead),
          last_used_frame: frame,
       };
-      let pair = |format, side| [self.globe_relief_texture(format, side, None), self.globe_relief_texture(format, side, None)];
-      let targets = BakeTargets {
-         outline: pair(AREA_FORMAT, size * GLOBE_RELIEF_OUTLINE_SCALE),
-         seeds: pair(SEED_FORMAT, size),
-         field: pair(FIELD_FORMAT, size),
+      let outline_size = size * GLOBE_RELIEF_OUTLINE_SCALE;
+      let buffer = |bytes: u32| self.device.new_buffer(u64::from(bytes), MTLResourceOptions::StorageModePrivate);
+      let cells = |side: u32| buffer(globe_relief_cell_stride(side) * side);
+      let storage = BakeStorage {
+         outline_texture: self.globe_relief_texture(AREA_FORMAT, outline_size, None, MTLTextureUsage::RenderTarget),
+         outline: cells(outline_size),
+         closed: cells(outline_size),
+         seeds: [buffer(size * size * 8), buffer(size * size * 8)],
+         area: cells(size),
+         field: buffer(globe_relief_field_stride(size) * size),
+         half_smoothed: buffer(globe_relief_field_stride(size) * size),
       };
       let vertices = self.device.new_buffer_with_data(
          surface.vertices.as_ptr().cast(),
          core::mem::size_of_val(surface.vertices) as u64,
          MTLResourceOptions::StorageModeShared,
       );
-      let mut passes = 0_u32;
       for (layer, region) in surface.regions.iter().enumerate()
       {
-         passes += self.bake_globe_region(cmd, region, size, layer as u64, &vertices, &targets, &baked);
+         self.bake_globe_region(cmd, region, size, layer as u64, &vertices, &storage, &baked);
       }
+      let passes = surface.regions.len() as u32;
       self.acc_render_passes = self.acc_render_passes.saturating_add(passes);
       self.acc_draws = self.acc_draws.saturating_add(passes);
-      self.acc_resource_creates = self.acc_resource_creates.saturating_add(9);
+      self.acc_resource_creates = self.acc_resource_creates.saturating_add(11);
       self.globe_relief_surfaces.push(baked);
       self.globe_relief_surfaces.len() - 1
    }
 
-   fn bake_globe_region(&self, cmd: &CommandBufferRef, region: &GlobeReliefRegion, size: u32, layer: u64, vertices: &BufferRef, targets: &BakeTargets, baked: &BakedSurface) -> u32
+   fn bake_globe_region(&self, cmd: &CommandBufferRef, region: &GlobeReliefRegion, size: u32, layer: u64, vertices: &BufferRef, storage: &BakeStorage, baked: &BakedSurface)
    {
       let pipelines = &self.globe_relief_pipelines;
       let uniform = GlobeReliefBakeUniform::new(region, size);
-      let [outline, closed] = &targets.outline;
-      let enc = cmd.new_render_command_encoder(&bake_pass(&[(outline, 0)]));
+      let outline_size = size * GLOBE_RELIEF_OUTLINE_SCALE;
+      let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+      let rpd = RenderPassDescriptor::new();
+      let ca = rpd.color_attachments().object_at(0).unwrap();
+      ca.set_texture(Some(&storage.outline_texture));
+      ca.set_load_action(MTLLoadAction::Clear);
+      ca.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+      ca.set_store_action(MTLStoreAction::Store);
+      let enc = cmd.new_render_command_encoder(rpd);
       enc.set_render_pipeline_state(&pipelines.area);
       enc.set_vertex_buffer(VERTICES, Some(vertices), 0);
       enc.set_vertex_bytes(BAKE, core::mem::size_of_val(&uniform) as u64, core::ptr::from_ref(&uniform).cast());
       enc.draw_primitives(MTLPrimitiveType::Triangle, u64::from(region.first_vertex), u64::from(region.vertex_count));
       enc.end_encoding();
 
-      bake_step(cmd, &pipelines.close, &[(closed, 0)], &[(OUTLINE, outline)], &uniform);
-      bake_step(cmd, &pipelines.seed, &[(&targets.seeds[0], 0)], &[(OUTLINE, closed)], &uniform);
+      let stride = u64::from(globe_relief_cell_stride(outline_size));
+      let blit = cmd.new_blit_command_encoder();
+      blit.copy_from_texture_to_buffer(
+         &storage.outline_texture, 0, 0, origin, square(outline_size),
+         &storage.outline, 0, stride, stride * u64::from(outline_size), MTLBlitOption::empty(),
+      );
+      blit.end_encoding();
+
+      let enc = cmd.new_compute_command_encoder();
+      let texels = [size, size];
+      // Steps that write cells handle four of them per invocation.
+      bake_step(enc, &pipelines.close, &uniform, [outline_size.div_ceil(4), outline_size], &[(CELLS_IN, &storage.outline), (CELLS_OUT, &storage.closed)]);
+      bake_step(enc, &pipelines.seed, &uniform, texels, &[(CELLS_IN, &storage.closed), (SEEDS_OUT, &storage.seeds[0])]);
       let mut current = 0;
-      let mut passes = 6;
       for jump in globe_relief_jumps(size)
       {
-         bake_step(cmd, &pipelines.jump, &[(&targets.seeds[1 - current], 0)], &[(SEEDS, &targets.seeds[current])], &uniform.with_jump(jump));
+         bake_step(enc, &pipelines.jump, &uniform.with_jump(jump), texels, &[(SEEDS_IN, &storage.seeds[current]), (SEEDS_OUT, &storage.seeds[1 - current])]);
          current = 1 - current;
-         passes += 1;
       }
-      bake_step(cmd, &pipelines.resolve, &[(&targets.field[0], 0), (&baked.areas, layer)], &[(OUTLINE, closed), (SEEDS, &targets.seeds[current])], &uniform);
-      bake_step(cmd, &pipelines.smooth, &[(&targets.field[1], 0)], &[(FIELD, &targets.field[0])], &uniform.with_blur(1.0, 0.0));
-      bake_step(cmd, &pipelines.smooth, &[(&baked.fields, layer)], &[(FIELD, &targets.field[1])], &uniform.with_blur(0.0, 1.0));
-      passes
+      bake_step(enc, &pipelines.resolve, &uniform, [size.div_ceil(4), size], &[
+         (CELLS_IN, &storage.closed), (CELLS_OUT, &storage.area), (SEEDS_IN, &storage.seeds[current]), (FIELD_OUT, &storage.field),
+      ]);
+      bake_step(enc, &pipelines.smooth, &uniform.with_blur(1.0, 0.0), texels, &[(FIELD_IN, &storage.field), (FIELD_OUT, &storage.half_smoothed)]);
+      bake_step(enc, &pipelines.smooth, &uniform.with_blur(0.0, 1.0), texels, &[(FIELD_IN, &storage.half_smoothed), (FIELD_OUT, &storage.field)]);
+      enc.end_encoding();
+
+      let blit = cmd.new_blit_command_encoder();
+      for (buffer, stride, texture) in [
+         (&storage.field, globe_relief_field_stride(size), &baked.fields),
+         (&storage.area, globe_relief_cell_stride(size), &baked.areas),
+      ]
+      {
+         let stride = u64::from(stride);
+         blit.copy_from_buffer_to_texture(
+            buffer, 0, stride, stride * u64::from(size), square(size), texture, layer, 0, origin, MTLBlitOption::empty(),
+         );
+      }
+      blit.end_encoding();
    }
 
-   fn globe_relief_texture(&self, format: MTLPixelFormat, side: u32, layers: Option<u64>) -> Texture
+   fn globe_relief_texture(&self, format: MTLPixelFormat, side: u32, layers: Option<u64>, usage: MTLTextureUsage) -> Texture
    {
       let desc = TextureDescriptor::new();
       desc.set_pixel_format(format);
@@ -279,7 +317,7 @@ impl MetalRenderer
       desc.set_height(u64::from(side));
       desc.set_array_length(layers.unwrap_or(1));
       desc.set_storage_mode(MTLStorageMode::Private);
-      desc.set_usage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+      desc.set_usage(usage);
       self.device.new_texture(&desc)
    }
 }

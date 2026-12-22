@@ -11546,7 +11546,8 @@ fn configure_frame_color_attachment(
         ca.set_load_action(MTLLoadAction::Load);
     } else {
         ca.set_load_action(MTLLoadAction::Clear);
-        ca.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+        let clear_alpha = if transparent_drawable_clear_enabled() { 0.0 } else { 1.0 };
+        ca.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: clear_alpha });
     }
 }
 

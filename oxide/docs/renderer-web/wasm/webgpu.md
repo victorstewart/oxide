@@ -128,6 +128,7 @@ Packed `0xFFFF_0000` uploads as opaque blue; packed zero uploads the draw unifor
 
 ## Changelog
 
+- 2026-12-22: startup awaits pipeline creation through an error scope before it maps any buffer, so the page keeps running while the browser compiles. Plain textured 2D draws share the `fs_textured` fragment shader and their vertex shaders select the sampling mode; the globe-relief bake runs in compute over storage buffers. Safari compiles each shader that reads a texture separately, at about 240 ms each on a first visit.
 - 2026-12-08: removed the direct-2D 4x MSAA path from 1fb4e6aa; every pipeline and target uses `oxide_renderer_api::FRAME_SAMPLE_COUNT` (single-sample), matching Metal edge for edge.
 - 2026-08-06: kept custom-profile clean retained and prepared layers body-free while preserving undeclared-pipeline failure before cache or target mutation.
 - 2026-08-05: removed diagnostic timestamp resources, allocator snapshots, submit timers, and memory scans from default product builds behind `diagnostic-instrumentation`.

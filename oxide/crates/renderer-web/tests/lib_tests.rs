@@ -558,7 +558,7 @@ fn wasm_webgpu_solid_vertex_colors_decode_aabbggrr_and_interpolate()
    let source = include_str!("../src/wasm/webgpu.rs");
    let solid = compact_source_block(source, "fn encode_solid(", "fn encode_image(");
    let vertex = compact_source_block(source, "fn gpu_vertex(", "fn append_gpu_vertices(");
-   let shader = compact_source_block(source, "struct VertexIn", "@fragment\nfn fs_rgba");
+   let shader = compact_source_block(source, "struct VertexIn", "@fragment\nfn fs_textured");
 
    assert!(solid.contains("letinherited=color.pack_srgba8();"));
    assert!(solid.contains("vertex.rgba,inherited"));
@@ -570,7 +570,7 @@ fn wasm_webgpu_solid_vertex_colors_decode_aabbggrr_and_interpolate()
    // Solid gradients interpolate in the selected SDR blend space.
    assert!(shader.contains("fnvs_solid(input:VertexIn)->VertexOut{returnui_vertex(input,oxide_vertex_color_to_output(input.color));"));
    assert!(shader.contains("fnfs_solid(input:VertexOut)->@location(0)vec4<f32>{returninput.color;"));
-   assert!(source.contains("let vertex = if fragment == \"fs_solid\" { \"vs_solid\" } else { \"vs_main\" };"));
+   assert!(source_without_whitespace(source).contains("\"vs_solid\",\"fs_solid\","));
 
    // Vertex::rgba carries sRGB-encoded RGB and linear alpha, passed through as is.
    assert_eq!(api::Color::from_srgba8(255, 57, 117, 128).pack_srgba8(), 0x8075_39FF);
@@ -819,6 +819,30 @@ fn wasm_webgpu_draw_encoding_reuses_scratch_storage() {
 }
 
 #[test]
+fn plain_textured_draws_share_one_fragment_shader()
+{
+   let source = include_str!("../src/wasm/webgpu.rs");
+   let shader = source_block(source, "const WGSL: &str", "\"#;");
+   let entries = shader.split("@fragment\nfn ").skip(1)
+      .filter(|entry| entry.split("\n}\n").next().unwrap().contains("textureSample("))
+      .map(|entry| entry.split('(').next().unwrap()).collect::<Vec<_>>();
+   // Safari compiles each one separately, for about a quarter second apiece.
+   assert_eq!(entries, ["fs_textured", "fs_sdf"]);
+}
+
+#[test]
+fn startup_waits_for_pipelines_without_blocking_the_page()
+{
+   let source = include_str!("../src/wasm/webgpu.rs");
+   let startup = source_block(source, "device.push_error_scope(", "let prepared_property_ring");
+   assert!(startup.contains("create_programs(") && startup.contains("GlobeReliefRenderer::new("));
+   assert!(startup.contains("device.pop_error_scope().await"));
+   // Mapped buffers wait for queued work, so none may follow a pipeline here.
+   let programs = source_block(source, "fn create_programs(", "\n}\n");
+   assert!(programs.rfind("create_buffer_init(").unwrap() < programs.find("create_shader_module(").unwrap());
+}
+
+#[test]
 fn webgpu_glyphs_use_compact_ordered_instances_in_dynamic_and_prepared_paths()
 {
    let source = include_str!("../src/wasm/webgpu.rs");
@@ -827,7 +851,9 @@ fn webgpu_glyphs_use_compact_ordered_instances_in_dynamic_and_prepared_paths()
    assert!(source.contains("struct GlyphInstance"));
    assert!(source.contains("rgba: u32"));
    assert!(source.contains("format: wgpu::VertexFormat::Unorm8x4"));
-   assert!(source.contains("entry_point: Some(\"vs_glyph_instance\")"));
+   let compact_source = source_without_whitespace(source);
+   assert!(compact_source.contains("\"vs_glyph_instance\",\"fs_textured\",\"oxide-webgpu-glyph-rgba\""));
+   assert!(compact_source.contains("\"vs_glyph_coverage_instance\",\"fs_textured\",\"oxide-webgpu-glyph-a8\""));
    assert!(source.contains("topology: wgpu::PrimitiveTopology::TriangleStrip"));
    assert!(source.contains("[0, 1, 2, 2, 1, 3] => (third, fourth)"));
    assert!(source.contains("[0, 1, 2, 0, 2, 3] => (fourth, third)"));
@@ -1403,7 +1429,8 @@ fn wasm_webgpu_resource_counters_cover_uploads_and_passes() {
     ));
     assert!(compact_source.contains("ifrow_bytes==width{returnself.push_image"));
     assert!(compact_source.contains("copy_a8_rows_into(&mutself.image_upload_scratch"));
-    assert!(compact_source.contains("letcoverage=textureSample(source_tex,source_sampler,input.uv).r"));
+    assert!(compact_source.contains("letsampled=textureSample(source_tex,source_sampler,input.uv);"));
+    assert!(compact_source.contains("input.color.a*sampled.r"));
     assert!(compact_source.contains("letdistance=textureSample(source_tex,source_sampler,input.uv).r"));
     assert!(compact_source.contains("copy_rgba_rows_into(&mutself.image_upload_scratch"));
     assert!(!source.contains("core::mem::take(&mut self.image_upload_scratch)"));

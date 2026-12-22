@@ -3362,6 +3362,7 @@ impl WebGpuRenderer {
         surface.configure(&device, &config);
         browser_device.status.get_or_init(|| observe_webgpu_device(&canvas));
 
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let programs = create_programs(
             &device,
             color_format,
@@ -3369,6 +3370,14 @@ impl WebGpuRenderer {
             packed_id_mask_fields,
             pipeline_profile,
         );
+        let globe_relief = pipeline_profile.includes_globe_relief()
+            .then(|| GlobeReliefRenderer::new(&device, color_format));
+        // Browsers compile the pipelines after these calls return, and the next
+        // call that needs a reply would block the page until they finish. Wait
+        // for them here instead, while the page keeps running.
+        if let Some(error) = device.pop_error_scope().await {
+            return Err(api::RenderError::ShaderCompile(format!("webgpu pipelines: {error}")));
+        }
         let (viewport_buffer, viewport_bind_group) = create_viewport_bind_group(&device, &programs);
         let prepared_property_ring = PreparedPropertyRing::new(&device, &programs);
         write_viewport_uniform(&queue, &viewport_buffer, width, height, 1.0, 0.0);
@@ -3398,8 +3407,6 @@ impl WebGpuRenderer {
         )
         .saturating_mul(8)
         .clamp(LAYER_CACHE_MIN_BUDGET_BYTES, LAYER_CACHE_MAX_BUDGET_BYTES);
-        let globe_relief = pipeline_profile.includes_globe_relief()
-            .then(|| GlobeReliefRenderer::new(&device, color_format));
         let id_mask_cache_budget_bytes = if pipeline_profile.includes_id_mask_compositor() {
             saturating_texture_bytes(
                 u64::from(width),
@@ -11196,6 +11203,35 @@ fn create_programs(
     packed_id_mask_fields: bool,
     profile: BrowserRendererPipelineProfile,
 ) -> GpuPrograms {
+    // Filling a new buffer waits for all work queued before it, so these come
+    // ahead of the shaders rather than stalling the page until those compile.
+    let image_unit_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("oxide-webgpu-image-unit-vertices"),
+        contents: bytemuck::cast_slice(&[
+            [0.0_f32, 0.0_f32],
+            [1.0_f32, 0.0_f32],
+            [0.0_f32, 1.0_f32],
+            [1.0_f32, 1.0_f32],
+        ]),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let image_unit_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("oxide-webgpu-image-unit-indices"),
+        contents: bytemuck::cast_slice(&[0_u16, 1, 2, 2, 1, 3]),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let nine_slice_unit_vertex_buffer =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("oxide-webgpu-nine-slice-unit-vertices"),
+            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+    let nine_slice_unit_index_buffer =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("oxide-webgpu-nine-slice-unit-indices"),
+            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
     let viewport_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("oxide-webgpu-viewport-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -11234,7 +11270,7 @@ fn create_programs(
         label: Some("oxide-webgpu-effect-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::VERTEX,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
@@ -11474,6 +11510,7 @@ fn create_programs(
             &solid_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
+            "vs_solid",
             "fs_solid",
         ),
     );
@@ -11505,7 +11542,7 @@ fn create_programs(
             &image_vertex_layouts,
             &draw_color_target,
             "vs_image_instance",
-            "fs_image_rgba",
+            "fs_textured",
             "oxide-webgpu-image-rgba",
         ),
     );
@@ -11518,26 +11555,11 @@ fn create_programs(
             &texture_pipeline_layout,
             &image_vertex_layouts,
             &draw_color_target,
-            "vs_image_instance",
-            "fs_a8",
+            "vs_image_coverage_instance",
+            "fs_textured",
             "oxide-webgpu-image-a8",
         ),
     );
-    let image_unit_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxide-webgpu-image-unit-vertices"),
-        contents: bytemuck::cast_slice(&[
-            [0.0_f32, 0.0_f32],
-            [1.0_f32, 0.0_f32],
-            [0.0_f32, 1.0_f32],
-            [1.0_f32, 1.0_f32],
-        ]),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let image_unit_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxide-webgpu-image-unit-indices"),
-        contents: bytemuck::cast_slice(&[0_u16, 1, 2, 2, 1, 3]),
-        usage: wgpu::BufferUsages::INDEX,
-    });
     let nine_slice_instance_layout = nine_slice_instance_layout();
     let nine_slice_vertex_layouts = [nine_slice_unit_vertex_layout(), nine_slice_instance_layout];
     let nine_slice_rgba_pipeline = PipelineSlot::create_with(
@@ -11550,7 +11572,7 @@ fn create_programs(
             &nine_slice_vertex_layouts,
             &draw_color_target,
             "vs_nine_slice_instance",
-            "fs_image_rgba",
+            "fs_textured",
             "oxide-webgpu-nine-slice-rgba",
         ),
     );
@@ -11563,23 +11585,11 @@ fn create_programs(
             &texture_pipeline_layout,
             &nine_slice_vertex_layouts,
             &draw_color_target,
-            "vs_nine_slice_instance",
-            "fs_a8",
+            "vs_nine_slice_coverage_instance",
+            "fs_textured",
             "oxide-webgpu-nine-slice-a8",
         ),
     );
-    let nine_slice_unit_vertex_buffer =
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oxide-webgpu-nine-slice-unit-vertices"),
-            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-    let nine_slice_unit_index_buffer =
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oxide-webgpu-nine-slice-unit-indices"),
-            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
     let spinner_instance_layout = spinner_instance_layout();
     let spinner_vertex_layouts = [spinner_instance_layout];
     let spinner_pipeline = PipelineSlot::create_with(
@@ -11623,7 +11633,8 @@ fn create_programs(
             &texture_pipeline_layout,
             &glyph_vertex_layouts,
             &draw_color_target,
-            "fs_image_rgba",
+            "vs_glyph_instance",
+            "fs_textured",
             "oxide-webgpu-glyph-rgba",
         ),
     );
@@ -11636,7 +11647,8 @@ fn create_programs(
             &texture_pipeline_layout,
             &glyph_vertex_layouts,
             &draw_color_target,
-            "fs_a8",
+            "vs_glyph_coverage_instance",
+            "fs_textured",
             "oxide-webgpu-glyph-a8",
         ),
     );
@@ -11649,6 +11661,7 @@ fn create_programs(
             &texture_pipeline_layout,
             &glyph_vertex_layouts,
             &draw_color_target,
+            "vs_glyph_instance",
             "fs_sdf",
             "oxide-webgpu-glyph-sdf",
         ),
@@ -11662,7 +11675,8 @@ fn create_programs(
             &texture_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
-            "fs_rgba",
+            "vs_main",
+            "fs_textured",
         ),
     );
     let image_mesh_rgba_pipeline = PipelineSlot::create_with(
@@ -11674,7 +11688,8 @@ fn create_programs(
             &texture_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
-            "fs_image_rgba",
+            "vs_image_mesh",
+            "fs_textured",
         ),
     );
     let a8_pipeline = PipelineSlot::create_with(
@@ -11686,7 +11701,8 @@ fn create_programs(
             &texture_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
-            "fs_a8",
+            "vs_coverage",
+            "fs_textured",
         ),
     );
     let sdf_pipeline = PipelineSlot::create_with(
@@ -11698,6 +11714,7 @@ fn create_programs(
             &texture_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
+            "vs_main",
             "fs_sdf",
         ),
     );
@@ -11710,7 +11727,8 @@ fn create_programs(
             &effect_pipeline_layout,
             &draw_vertex_layout,
             &draw_color_target,
-            "fs_backdrop",
+            "vs_backdrop",
+            "fs_textured",
         ),
     );
     let scene3d_vertex_layout = scene3d_color_vertex_layout();
@@ -11949,13 +11967,12 @@ fn create_pipeline(
     layout: &wgpu::PipelineLayout,
     vertex_layout: &wgpu::VertexBufferLayout<'_>,
     color_target: &[Option<wgpu::ColorTargetState>],
+    vertex: &'static str,
     fragment: &'static str,
 ) -> wgpu::RenderPipeline {
     let vertex_buffers = [vertex_layout.clone()];
-    // Solids interpolate per-vertex color in the output domain; see vs_solid.
-    let vertex = if fragment == "fs_solid" { "vs_solid" } else { "vs_main" };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fragment),
+        label: Some(vertex),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -12032,6 +12049,7 @@ fn create_glyph_pipeline(
     layout: &wgpu::PipelineLayout,
     vertex_buffers: &[wgpu::VertexBufferLayout<'_>],
     color_target: &[Option<wgpu::ColorTargetState>],
+    vertex: &'static str,
     fragment: &'static str,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
@@ -12040,7 +12058,7 @@ fn create_glyph_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_glyph_instance"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers: vertex_buffers,
         },
@@ -14335,7 +14353,20 @@ struct VertexOut {
    @builtin(position) pos: vec4<f32>,
    @location(0) uv: vec2<f32>,
    @location(1) color: vec4<f32>,
+   // Blur step for SOURCE_BACKDROP, then how fs_textured reads its texture.
+   @location(2) @interpolate(flat) source: vec3<f32>,
 };
+
+const SOURCE_OUTPUT: f32 = 0.0;
+const SOURCE_IMAGE: f32 = 1.0;
+const SOURCE_COVERAGE: f32 = 2.0;
+const SOURCE_BACKDROP: f32 = 3.0;
+
+fn reads_source(vertex: VertexOut, source: vec3<f32>) -> VertexOut {
+   var out = vertex;
+   out.source = source;
+   return out;
+}
 
 fn ui_vertex(input: VertexIn, color: vec4<f32>) -> VertexOut {
    let size = max(viewport.size_origin.xy, vec2<f32>(1.0, 1.0));
@@ -14349,12 +14380,30 @@ fn ui_vertex(input: VertexIn, color: vec4<f32>) -> VertexOut {
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = input.uv;
    out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
+   out.source = vec3<f32>(0.0, 0.0, SOURCE_OUTPUT);
    return out;
 }
 
 @vertex
 fn vs_main(input: VertexIn) -> VertexOut {
    return ui_vertex(input, oxide_vertex_color(input.color));
+}
+
+@vertex
+fn vs_image_mesh(input: VertexIn) -> VertexOut {
+   return reads_source(ui_vertex(input, oxide_vertex_color(input.color)), vec3<f32>(0.0, 0.0, SOURCE_IMAGE));
+}
+
+@vertex
+fn vs_coverage(input: VertexIn) -> VertexOut {
+   return reads_source(ui_vertex(input, oxide_vertex_color(input.color)), vec3<f32>(0.0, 0.0, SOURCE_COVERAGE));
+}
+
+@vertex
+fn vs_backdrop(input: VertexIn) -> VertexOut {
+   let radius = max(effect.texel_radius.z, 0.0);
+   let step = effect.texel_radius.xy * max(radius * 0.35, 1.0);
+   return reads_source(ui_vertex(input, oxide_vertex_color(input.color)), vec3<f32>(step, SOURCE_BACKDROP));
 }
 
 // Solid colors may vary per vertex, so they enter the rasterizer in the output
@@ -14371,9 +14420,8 @@ struct GlyphInstanceIn {
    @location(2) color: vec4<f32>,
 };
 
-@vertex
-fn vs_glyph_instance(
-   @builtin(vertex_index) vertex_index: u32,
+fn glyph_instance(
+   vertex_index: u32,
    input: GlyphInstanceIn,
 ) -> VertexOut {
    let unit = array<vec2<f32>, 4>(
@@ -14392,7 +14440,18 @@ fn vs_glyph_instance(
    out.uv = mix(input.uv_rect.xy, input.uv_rect.zw, unit);
    let color = oxide_vertex_color(input.color);
    out.color = vec4<f32>(color.rgb, color.a * viewport.translation_opacity.z);
+   out.source = vec3<f32>(0.0, 0.0, SOURCE_OUTPUT);
    return out;
+}
+
+@vertex
+fn vs_glyph_instance(@builtin(vertex_index) vertex_index: u32, input: GlyphInstanceIn) -> VertexOut {
+   return reads_source(glyph_instance(vertex_index, input), vec3<f32>(0.0, 0.0, SOURCE_IMAGE));
+}
+
+@vertex
+fn vs_glyph_coverage_instance(@builtin(vertex_index) vertex_index: u32, input: GlyphInstanceIn) -> VertexOut {
+   return reads_source(glyph_instance(vertex_index, input), vec3<f32>(0.0, 0.0, SOURCE_COVERAGE));
 }
 
 struct ImageInstanceIn {
@@ -14402,8 +14461,7 @@ struct ImageInstanceIn {
    @location(3) unit: vec2<f32>,
 };
 
-@vertex
-fn vs_image_instance(input: ImageInstanceIn) -> VertexOut {
+fn image_instance(input: ImageInstanceIn) -> VertexOut {
    let dp = input.rect.xy + input.unit * input.rect.zw;
    let transformed = vec2<f32>(
       viewport.matrix.x * dp.x + viewport.matrix.z * dp.y + viewport.translation_opacity.x,
@@ -14415,7 +14473,18 @@ fn vs_image_instance(input: ImageInstanceIn) -> VertexOut {
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = mix(input.uv_rect.xy, input.uv_rect.zw, input.unit);
    out.color = vec4<f32>(1.0, 1.0, 1.0, input.alpha * viewport.translation_opacity.z);
+   out.source = vec3<f32>(0.0, 0.0, SOURCE_OUTPUT);
    return out;
+}
+
+@vertex
+fn vs_image_instance(input: ImageInstanceIn) -> VertexOut {
+   return reads_source(image_instance(input), vec3<f32>(0.0, 0.0, SOURCE_IMAGE));
+}
+
+@vertex
+fn vs_image_coverage_instance(input: ImageInstanceIn) -> VertexOut {
+   return reads_source(image_instance(input), vec3<f32>(0.0, 0.0, SOURCE_COVERAGE));
 }
 
 struct NineSliceInstanceIn {
@@ -14426,8 +14495,7 @@ struct NineSliceInstanceIn {
    @location(4) grid: vec4<u32>,
 };
 
-@vertex
-fn vs_nine_slice_instance(input: NineSliceInstanceIn) -> VertexOut {
+fn nine_slice_instance(input: NineSliceInstanceIn) -> VertexOut {
    let x2 = max(input.rect.z - input.slice.z, input.slice.x);
    let y2 = max(input.rect.w - input.slice.w, input.slice.y);
    let dx = array<f32, 4>(0.0, input.slice.x, x2, max(input.rect.z, x2));
@@ -14456,7 +14524,18 @@ fn vs_nine_slice_instance(input: NineSliceInstanceIn) -> VertexOut {
    out.pos = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
    out.uv = select(corner, source_px / input.image_size, source_valid);
    out.color = vec4<f32>(1.0, 1.0, 1.0, input.alpha * viewport.translation_opacity.z);
+   out.source = vec3<f32>(0.0, 0.0, SOURCE_OUTPUT);
    return out;
+}
+
+@vertex
+fn vs_nine_slice_instance(input: NineSliceInstanceIn) -> VertexOut {
+   return reads_source(nine_slice_instance(input), vec3<f32>(0.0, 0.0, SOURCE_IMAGE));
+}
+
+@vertex
+fn vs_nine_slice_coverage_instance(input: NineSliceInstanceIn) -> VertexOut {
+   return reads_source(nine_slice_instance(input), vec3<f32>(0.0, 0.0, SOURCE_COVERAGE));
 }
 
 struct RRectIn {
@@ -14637,26 +14716,43 @@ fn fs_solid(input: VertexOut) -> @location(0) vec4<f32> {
    return input.color;
 }
 
-// Retained layers and scene targets already hold output-domain color, so their
-// composite passes samples through unchanged in either SDR compositing mode.
+// Every plain textured draw shares this one fragment shader, and its vertex
+// shader says how to read the texture. Safari spends about a quarter second on
+// each distinct shader that samples a texture the first time a page loads, but
+// almost nothing when another pipeline already uses the same one.
 @fragment
-fn fs_rgba(input: VertexOut) -> @location(0) vec4<f32> {
-   return textureSample(source_tex, source_sampler, input.uv) * input.color;
-}
-
-// RGBA images store premultiplied linear light in sRGB textures. Unpremultiply
-// after filtering, apply tint and opacity in linear light, then encode for the
-// selected output domain.
-@fragment
-fn fs_image_rgba(input: VertexOut) -> @location(0) vec4<f32> {
-   let color = straight_image_sample(textureSample(source_tex, source_sampler, input.uv));
-   return source_to_output(vec4<f32>(color.rgb * input.color.rgb, color.a * input.color.a));
-}
-
-@fragment
-fn fs_a8(input: VertexOut) -> @location(0) vec4<f32> {
-   let coverage = textureSample(source_tex, source_sampler, input.uv).r;
-   return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
+fn fs_textured(input: VertexOut) -> @location(0) vec4<f32> {
+   let sampled = textureSample(source_tex, source_sampler, input.uv);
+   if (input.source.z == SOURCE_IMAGE) {
+      // RGBA images store premultiplied linear light in sRGB textures. Unpremultiply
+      // after filtering, apply tint and opacity in linear light, then encode for the
+      // selected output domain.
+      let color = straight_image_sample(sampled);
+      return source_to_output(vec4<f32>(color.rgb * input.color.rgb, color.a * input.color.a));
+   }
+   if (input.source.z == SOURCE_COVERAGE) {
+      return source_to_output(vec4<f32>(input.color.rgb, input.color.a * sampled.r));
+   }
+   if (input.source.z == SOURCE_OUTPUT) {
+      // Retained layers and scene targets already hold output-domain color, so their
+      // composite passes samples through unchanged in either SDR compositing mode.
+      return sampled * input.color;
+   }
+   // Blurred targets have one mip level, so level 0 is what textureSample reads.
+   let step = input.source.xy;
+   var color = sampled * 0.227027;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>( step.x, 0.0), 0.0) * 0.1945946;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, 0.0), 0.0) * 0.1945946;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>(0.0,  step.y), 0.0) * 0.1216216;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>(0.0, -step.y), 0.0) * 0.1216216;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>( step.x,  step.y), 0.0) * 0.035135;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>(-step.x,  step.y), 0.0) * 0.035135;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>( step.x, -step.y), 0.0) * 0.035135;
+   color += textureSampleLevel(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, -step.y), 0.0) * 0.035135;
+   // The blur reads an output-domain target; the tint mix keeps its linear contract.
+   color = output_to_source(color);
+   let tint = input.color;
+   return source_to_output(vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a)));
 }
 
 @fragment
@@ -14665,26 +14761,6 @@ fn fs_sdf(input: VertexOut) -> @location(0) vec4<f32> {
    let width = max(fwidth(distance), 0.001);
    let coverage = smoothstep(0.5 - width, 0.5 + width, distance);
    return source_to_output(vec4<f32>(input.color.rgb, input.color.a * coverage));
-}
-
-@fragment
-fn fs_backdrop(input: VertexOut) -> @location(0) vec4<f32> {
-   let texel = effect.texel_radius.xy;
-   let radius = max(effect.texel_radius.z, 0.0);
-   let step = texel * max(radius * 0.35, 1.0);
-   var color = textureSample(source_tex, source_sampler, input.uv) * 0.227027;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>( step.x, 0.0)) * 0.1945946;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, 0.0)) * 0.1945946;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(0.0,  step.y)) * 0.1216216;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(0.0, -step.y)) * 0.1216216;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>( step.x,  step.y)) * 0.035135;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x,  step.y)) * 0.035135;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>( step.x, -step.y)) * 0.035135;
-   color += textureSample(source_tex, source_sampler, input.uv + vec2<f32>(-step.x, -step.y)) * 0.035135;
-   // The blur reads an output-domain target; the tint mix keeps its linear contract.
-   color = output_to_source(color);
-   let tint = input.color;
-   return source_to_output(vec4<f32>(mix(color.rgb, tint.rgb, tint.a), max(color.a, tint.a)));
 }
 "#;
 

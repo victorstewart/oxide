@@ -269,6 +269,24 @@ pub fn globe_relief_jumps(field_size: u32) -> impl Iterator<Item = u32>
       .take_while(|&jump| jump != 0)
 }
 
+/// Work items along each axis of a bake step's workgroup.
+pub const GLOBE_RELIEF_WORKGROUP: u32 = 8;
+
+/// Bytes in one row of a bake's cell buffer: one cell per outline subpixel or
+/// area texel, padded so the row can be copied to or from a texture.
+#[must_use]
+pub const fn globe_relief_cell_stride(size: u32) -> u32
+{
+   size.next_multiple_of(256)
+}
+
+/// Bytes in one row of a bake's field buffer: eight per texel, padded likewise.
+#[must_use]
+pub const fn globe_relief_field_stride(size: u32) -> u32
+{
+   (size * 8).next_multiple_of(256)
+}
+
 impl GlobeReliefPass<'_>
 {
    /// Checks the pass before a backend allocates or encodes anything for it.
@@ -552,6 +570,29 @@ mod tests
       let mut flat = pass(&vertices, &[], eye);
       flat.model_to_clip = [[0.0; 4]; 4];
       assert!(flat.uniform(1.0, SdrCompositing::SrgbSourceOver).is_err());
+   }
+
+   #[test]
+   fn bake_rows_hold_every_texel_and_can_be_copied()
+   {
+      for size in [16, 31, 32, 33, 640, 2048]
+      {
+         let (cells, field) = (globe_relief_cell_stride(size), globe_relief_field_stride(size));
+         assert!(cells >= size && field >= size * 8);
+         assert!(cells % 256 == 0 && field % 256 == 0);
+         // The shader computes the same row lengths.
+         assert_eq!(cells, (size + 255) / 256 * 256);
+         assert_eq!(field / 8, (size + 31) / 32 * 32);
+      }
+   }
+
+   #[test]
+   fn bake_steps_never_touch_a_texture()
+   {
+      let source = wgsl_source();
+      let bake = &source[..source.find("struct GlobeReliefRegion").unwrap()];
+      assert!(!bake.contains("texture_") && !bake.contains("textureLoad"), "Safari compiles each texture shader for about a quarter second");
+      assert_eq!(bake.matches(&format!("@workgroup_size({GLOBE_RELIEF_WORKGROUP}, {GLOBE_RELIEF_WORKGROUP})")).count(), 5);
    }
 
    #[test]
