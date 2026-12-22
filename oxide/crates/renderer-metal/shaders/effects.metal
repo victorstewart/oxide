@@ -11,7 +11,9 @@ struct VSOut {
 
 vertex VSOut v_fullscreen(uint vid [[vertex_id]]) {
     float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
-    float2 uv[3] = { float2(0.0, 0.0), float2(2.0, 0.0), float2(0.0, 2.0) };
+    // Clip-space y points up and texture v points down, so the bottom of the
+    // target samples the bottom of the source. Scissored passes rely on this.
+    float2 uv[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
     VSOut o;
     o.position = float4(pos[vid], 0.0, 1.0);
     o.uv = uv[vid];

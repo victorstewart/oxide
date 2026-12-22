@@ -6839,6 +6839,24 @@ fn metal_effect_graph_output_region(
     api::EffectGraphRegion::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
 }
 
+/// Rounds outward: a downsampled texel that is only partly inside `region` is still
+/// sampled by the next pass, and the effect targets start undefined.
+fn effect_downsampled_scissor(region: api::EffectGraphRegion, width: u32, height: u32, divisor: u32) -> MTLScissorRect
+{
+   let target_width = (width / divisor).max(1);
+   let target_height = (height / divisor).max(1);
+   let x0 = (region.x / divisor).min(target_width);
+   let y0 = (region.y / divisor).min(target_height);
+   let x1 = region.x.saturating_add(region.w).div_ceil(divisor).min(target_width);
+   let y1 = region.y.saturating_add(region.h).div_ceil(divisor).min(target_height);
+   MTLScissorRect {
+      x: u64::from(x0),
+      y: u64::from(y0),
+      width: u64::from(x1.saturating_sub(x0)),
+      height: u64::from(y1.saturating_sub(y0)),
+   }
+}
+
 #[inline]
 fn effect_graph_hash_mix(hash: &mut u64, value: u64) {
     *hash ^= value;
@@ -8428,12 +8446,9 @@ impl api::Renderer for MetalRenderer {
 
             if sigma > 0.0 {
                 // 2) Downsample: prepass_tex -> half_tex -> quarter_tex
-                let sc_half =
-                    MTLScissorRect { x: sc_x / 2, y: sc_y / 2, width: sc_w / 2, height: sc_h / 2 };
-                let sc_quarter =
-                    MTLScissorRect { x: sc_x / 4, y: sc_y / 4, width: sc_w / 4, height: sc_h / 4 };
-                let sc_eighth =
-                    MTLScissorRect { x: sc_x / 8, y: sc_y / 8, width: sc_w / 8, height: sc_h / 8 };
+                let sc_half = effect_downsampled_scissor(region, self.target_w, self.target_h, 2);
+                let sc_quarter = effect_downsampled_scissor(region, self.target_w, self.target_h, 4);
+                let sc_eighth = effect_downsampled_scissor(region, self.target_w, self.target_h, 8);
                 let visual_effect_uses_eighth =
                     has_visual_effect && visual_effect_plan.uses_eighth_downsample();
 
