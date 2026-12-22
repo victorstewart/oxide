@@ -4,7 +4,7 @@
 //! once per [`GlobeReliefSurface::revision`]. A frame then draws the globe in one
 //! pass, so turning or zooming it never rebuilds geometry or fields. This module
 //! owns the camera, light and color inputs and the one shader; a backend only
-//! creates textures and encodes the passes.
+//! creates buffers and encodes the passes.
 
 use crate::{RectF, RenderError, SdrCompositing};
 
@@ -273,18 +273,25 @@ pub fn globe_relief_jumps(field_size: u32) -> impl Iterator<Item = u32>
 pub const GLOBE_RELIEF_WORKGROUP: u32 = 8;
 
 /// Bytes in one row of a bake's cell buffer: one cell per outline subpixel or
-/// area texel, padded so the row can be copied to or from a texture.
+/// area texel, padded so the outline's rows can be copied from a texture.
 #[must_use]
 pub const fn globe_relief_cell_stride(size: u32) -> u32
 {
    size.next_multiple_of(256)
 }
 
-/// Bytes in one row of a bake's field buffer: eight per texel, padded likewise.
+/// Bytes of one region's baked distance field: eight per texel.
 #[must_use]
-pub const fn globe_relief_field_stride(size: u32) -> u32
+pub const fn globe_relief_field_bytes(size: u32) -> u32
 {
-   (size * 8).next_multiple_of(256)
+   size * size * 8
+}
+
+/// Bytes of one region's baked area cells.
+#[must_use]
+pub const fn globe_relief_area_bytes(size: u32) -> u32
+{
+   globe_relief_cell_stride(size) * size
 }
 
 impl GlobeReliefPass<'_>
@@ -577,22 +584,20 @@ mod tests
    {
       for size in [16, 31, 32, 33, 640, 2048]
       {
-         let (cells, field) = (globe_relief_cell_stride(size), globe_relief_field_stride(size));
-         assert!(cells >= size && field >= size * 8);
-         assert!(cells % 256 == 0 && field % 256 == 0);
-         // The shader computes the same row lengths.
+         let cells = globe_relief_cell_stride(size);
+         assert!(cells >= size && cells % 256 == 0);
+         // The shader computes the same row length.
          assert_eq!(cells, (size + 255) / 256 * 256);
-         assert_eq!(field / 8, (size + 31) / 32 * 32);
       }
    }
 
    #[test]
-   fn bake_steps_never_touch_a_texture()
+   fn shaders_never_touch_a_texture()
    {
       let source = wgsl_source();
-      let bake = &source[..source.find("struct GlobeReliefRegion").unwrap()];
-      assert!(!bake.contains("texture_") && !bake.contains("textureLoad"), "Safari compiles each texture shader for about a quarter second");
-      assert_eq!(bake.matches(&format!("@workgroup_size({GLOBE_RELIEF_WORKGROUP}, {GLOBE_RELIEF_WORKGROUP})")).count(), 5);
+      let code = source.lines().map(|line| line.split("//").next().unwrap()).collect::<String>();
+      assert!(!code.contains("texture") && !code.contains("sampler"), "Safari compiles each texture shader for a quarter second or more");
+      assert_eq!(source.matches(&format!("@workgroup_size({GLOBE_RELIEF_WORKGROUP}, {GLOBE_RELIEF_WORKGROUP})")).count(), 5);
    }
 
    #[test]

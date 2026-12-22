@@ -303,7 +303,7 @@ fn wasm_webgpu_device_session_is_js_realm_owned_page_scoped_and_observable()
    assert!(javascript.contains("state.initializationTail = ready.then(() => finished)"));
    assert!(javascript.contains("waitForOxideWebGpuDeviceInitialization"));
    assert!(javascript.contains("completeOxideWebGpuDeviceInitialization"));
-   assert!(javascript.contains("finishInitialization(state, lease)"));
+   assert!(javascript.contains("finishInitialization(state, lease, true)"));
    assert!(!javascript.contains("requestAdapter"));
    assert!(!javascript.contains("requestDevice"));
    assert!(!javascript.contains("device.destroy()"));
@@ -377,9 +377,7 @@ fn wasm_public_exports_are_webgpu_only() {
 #[test]
 fn wasm_webgpu_submits_directly_to_surface_without_backdrop_effects() {
     let source = include_str!("../src/wasm/webgpu.rs");
-    let renderer_impl =
-        source.split("impl api::Renderer for WebGpuRenderer").nth(1).expect("webgpu renderer impl");
-    let submit = renderer_impl.split("fn resize(&mut self").next().expect("webgpu submit body");
+    let submit = source_block(source, "fn submit_frame(&mut self", "\n    }\n");
 
     assert!(submit.contains("self.render_layer_passes(&mut encoder);"));
     let compact_submit = source_without_whitespace(submit);
@@ -837,9 +835,12 @@ fn startup_waits_for_pipelines_without_blocking_the_page()
    let startup = source_block(source, "device.push_error_scope(", "let prepared_property_ring");
    assert!(startup.contains("create_programs(") && startup.contains("GlobeReliefRenderer::new("));
    assert!(startup.contains("device.pop_error_scope().await"));
-   // Mapped buffers wait for queued work, so none may follow a pipeline here.
-   let programs = source_block(source, "fn create_programs(", "\n}\n");
-   assert!(programs.rfind("create_buffer_init(").unwrap() < programs.find("create_shader_module(").unwrap());
+   // A mapped buffer waits for every shader that the page compiles meanwhile.
+   let shared = [include_str!("../../renderer-wgpu/src/lib.rs"), include_str!("../../renderer-wgpu/src/globe_relief.rs")];
+   for source in [&[source][..], &shared].concat()
+   {
+      assert!(!source.contains("create_buffer_init(") && !source.contains("mapped_at_creation: true"));
+   }
 }
 
 #[test]
@@ -1666,10 +1667,7 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         .split("fn resize(&mut self")
         .next()
         .expect("WebGPU frame path");
-    let submit = frame_path
-        .split("fn submit(&mut self")
-        .nth(1)
-        .expect("WebGPU submit path");
+    let submit = source_block(source, "fn submit_frame(&mut self", "\n    }\n");
 
     assert!(!source.contains("Option<wgpu::RenderPipeline>"));
     assert!(!source.contains("fn ensure_solid_pipeline"));
@@ -1736,14 +1734,14 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
         assert!(source.contains(contract), "missing WebGPU profile contract {contract}");
     }
     for local in [
-        "let solid_pipeline = PipelineSlot::create_with(",
-        "let rgba_pipeline = PipelineSlot::create_with(",
-        "let glyph_rgba_pipeline = PipelineSlot::create_with(",
-        "let glyph_a8_pipeline = PipelineSlot::create_with(",
-        "let glyph_sdf_pipeline = PipelineSlot::create_with(",
-        "let a8_pipeline = PipelineSlot::create_with(",
-        "let sdf_pipeline = PipelineSlot::create_with(",
-        "let effect_pipeline = PipelineSlot::create_with(",
+        "let solid_pipeline = draw_slot(",
+        "let rgba_pipeline = draw_slot(",
+        "let glyph_rgba_pipeline = draw_slot(",
+        "let glyph_a8_pipeline = draw_slot(",
+        "let glyph_sdf_pipeline = draw_slot(",
+        "let a8_pipeline = draw_slot(",
+        "let sdf_pipeline = draw_slot(",
+        "let effect_pipeline = draw_slot(",
         "let scene3d_color_tri_depth_read_pipelines = create_scene3d_pipeline_variants(",
         "let scene3d_color_tri_depth_write_pipelines = create_scene3d_pipeline_variants(",
         "let scene3d_color_tri_no_test_depth_write_pipelines = create_scene3d_pipeline_variants(",
@@ -1759,7 +1757,9 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
     ] {
         assert!(create_programs.contains(local), "missing eager pipeline creation {local}");
     }
-    assert!(create_programs.contains("profile.has_draw_pipelines().then(||"));
+    // Canvases on one page share the pipelines that the first of them compiled.
+    assert!(create_programs.contains("let shader = std::cell::LazyCell::new("));
+    assert!(create_programs.contains("let mut shared = draw_pipelines.borrow_mut();"));
     assert!(create_programs.contains("profile.has_scene3d_pipelines().then(||"));
     assert!(create_programs.contains("profile.includes_id_mask_compositor().then(||"));
     assert!(create_programs.contains("let scene3d_pipeline_layout = scene3d_layout.as_ref().map(|layout|"));
@@ -1772,6 +1772,7 @@ fn wasm_webgpu_pipeline_profiles_bound_cold_start_work_without_runtime_creation(
     assert!(!source.contains("self.pipeline_profile_violation = None"));
     assert!(!frame_path.contains("create_render_pipeline"));
     assert!(!frame_path.contains("create_programs("));
+    assert!(!submit.contains("create_render_pipeline"));
     assert!(submit.find("self.pipeline_profile_violation()").unwrap()
         < submit.find("self.upload_frame_buffers()").unwrap());
 

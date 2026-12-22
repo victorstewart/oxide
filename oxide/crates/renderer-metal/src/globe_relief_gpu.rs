@@ -1,11 +1,10 @@
 use super::*;
 use api::globe_relief::{
-   globe_relief_cell_stride, globe_relief_field_stride, globe_relief_jumps, GlobeReliefBakeUniform, GlobeReliefPass,
+   globe_relief_area_bytes, globe_relief_cell_stride, globe_relief_field_bytes, globe_relief_jumps, GlobeReliefBakeUniform, GlobeReliefPass,
    GlobeReliefRegion, GlobeReliefSurface, GlobeReliefUniform, GlobeReliefVertex, GLOBE_RELIEF_OUTLINE_SCALE,
    GLOBE_RELIEF_WORKGROUP,
 };
 
-const FIELD_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 const AREA_FORMAT: MTLPixelFormat = MTLPixelFormat::R8Uint;
 // Enough for a globe split over two passes to swap surfaces without rebaking.
 const MAX_BAKED_SURFACES: usize = 4;
@@ -20,7 +19,6 @@ const FIELD_OUT: u64 = 6;
 const GLOBE: u64 = 7;
 const FIELDS: u64 = 8;
 const AREAS: u64 = 9;
-const FIELD_SAMPLER: u64 = 10;
 // The outline's vertex shader binds only the bake input beside its vertices.
 const VERTICES: u64 = 1;
 
@@ -40,15 +38,14 @@ pub(super) struct Pipelines
    resolve: ComputePipelineState,
    smooth: ComputePipelineState,
    globe: RenderPipelineState,
-   sampler: SamplerState,
 }
 
-/// Immutable distance fields of one surface revision, one layer per region.
+/// Immutable distance fields of one surface revision, one region after another.
 pub(super) struct BakedSurface
 {
    key: (u64, u32, usize),
-   pub(super) fields: Texture,
-   pub(super) areas: Texture,
+   pub(super) fields: Buffer,
+   pub(super) areas: Buffer,
    last_used_frame: u64,
 }
 
@@ -95,11 +92,6 @@ pub(super) fn build_pipelines(device: &Device, lib: &ShaderLibrary, fmt: MTLPixe
    let ca = desc.color_attachments().object_at(0).unwrap();
    ca.set_pixel_format(fmt);
    configure_straight_alpha_source_over_blend(ca);
-   let filter = SamplerDescriptor::new();
-   filter.set_min_filter(MTLSamplerMinMagFilter::Linear);
-   filter.set_mag_filter(MTLSamplerMinMagFilter::Linear);
-   filter.set_address_mode_s(MTLSamplerAddressMode::ClampToEdge);
-   filter.set_address_mode_t(MTLSamplerAddressMode::ClampToEdge);
    Ok(Pipelines {
       area: pipeline_state(device, "pso.globe_relief.area", &area)?,
       close: step("cs_globe_relief_close")?,
@@ -108,7 +100,6 @@ pub(super) fn build_pipelines(device: &Device, lib: &ShaderLibrary, fmt: MTLPixe
       resolve: step("cs_globe_relief_resolve")?,
       smooth: step("cs_globe_relief_smooth")?,
       globe: pipeline_state(device, "pso.globe_relief.create", &desc)?,
-      sampler: device.new_sampler(&filter),
    })
 }
 
@@ -172,9 +163,8 @@ impl MetalRenderer
       enc.set_render_pipeline_state(&self.globe_relief_pipelines.globe);
       enc.set_fragment_bytes(GLOBE, core::mem::size_of_val(&uniform) as u64, core::ptr::from_ref(&uniform).cast());
       let baked = &self.globe_relief_surfaces[index];
-      enc.set_fragment_texture(FIELDS, Some(&baked.fields));
-      enc.set_fragment_texture(AREAS, Some(&baked.areas));
-      enc.set_fragment_sampler_state(FIELD_SAMPLER, Some(&self.globe_relief_pipelines.sampler));
+      enc.set_fragment_buffer(FIELDS, Some(&baked.fields), 0);
+      enc.set_fragment_buffer(AREAS, Some(&baked.areas), 0);
       enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
       enc.end_encoding();
 
@@ -209,37 +199,37 @@ impl MetalRenderer
       {
          let oldest = self.globe_relief_surfaces.iter().enumerate()
             .min_by_key(|(_, baked)| baked.last_used_frame).map_or(0, |(index, _)| index);
-         // Command buffers retain the textures they reference until they finish.
+         // Command buffers retain the buffers they reference until they finish.
          self.globe_relief_surfaces.swap_remove(oldest);
       }
       let size = surface.field_size;
-      let layers = surface.regions.len() as u64;
-      let baked = BakedSurface {
-         key,
-         fields: self.globe_relief_texture(FIELD_FORMAT, size, Some(layers), MTLTextureUsage::ShaderRead),
-         areas: self.globe_relief_texture(AREA_FORMAT, size, Some(layers), MTLTextureUsage::ShaderRead),
-         last_used_frame: frame,
-      };
+      let regions = surface.regions.len() as u32;
       let outline_size = size * GLOBE_RELIEF_OUTLINE_SCALE;
       let buffer = |bytes: u32| self.device.new_buffer(u64::from(bytes), MTLResourceOptions::StorageModePrivate);
-      let cells = |side: u32| buffer(globe_relief_cell_stride(side) * side);
+      let baked = BakedSurface {
+         key,
+         fields: buffer(globe_relief_field_bytes(size) * regions),
+         areas: buffer(globe_relief_area_bytes(size) * regions),
+         last_used_frame: frame,
+      };
+      let outline_bytes = globe_relief_cell_stride(outline_size) * outline_size;
       let storage = BakeStorage {
-         outline_texture: self.globe_relief_texture(AREA_FORMAT, outline_size, None, MTLTextureUsage::RenderTarget),
-         outline: cells(outline_size),
-         closed: cells(outline_size),
+         outline_texture: self.globe_relief_outline_texture(outline_size),
+         outline: buffer(outline_bytes),
+         closed: buffer(outline_bytes),
          seeds: [buffer(size * size * 8), buffer(size * size * 8)],
-         area: cells(size),
-         field: buffer(globe_relief_field_stride(size) * size),
-         half_smoothed: buffer(globe_relief_field_stride(size) * size),
+         area: buffer(globe_relief_area_bytes(size)),
+         field: buffer(globe_relief_field_bytes(size)),
+         half_smoothed: buffer(globe_relief_field_bytes(size)),
       };
       let vertices = self.device.new_buffer_with_data(
          surface.vertices.as_ptr().cast(),
          core::mem::size_of_val(surface.vertices) as u64,
          MTLResourceOptions::StorageModeShared,
       );
-      for (layer, region) in surface.regions.iter().enumerate()
+      for (index, region) in surface.regions.iter().enumerate()
       {
-         self.bake_globe_region(cmd, region, size, layer as u64, &vertices, &storage, &baked);
+         self.bake_globe_region(cmd, region, size, index as u64, &vertices, &storage, &baked);
       }
       let passes = surface.regions.len() as u32;
       self.acc_render_passes = self.acc_render_passes.saturating_add(passes);
@@ -249,7 +239,7 @@ impl MetalRenderer
       self.globe_relief_surfaces.len() - 1
    }
 
-   fn bake_globe_region(&self, cmd: &CommandBufferRef, region: &GlobeReliefRegion, size: u32, layer: u64, vertices: &BufferRef, storage: &BakeStorage, baked: &BakedSurface)
+   fn bake_globe_region(&self, cmd: &CommandBufferRef, region: &GlobeReliefRegion, size: u32, index: u64, vertices: &BufferRef, storage: &BakeStorage, baked: &BakedSurface)
    {
       let pipelines = &self.globe_relief_pipelines;
       let uniform = GlobeReliefBakeUniform::new(region, size);
@@ -295,29 +285,22 @@ impl MetalRenderer
       enc.end_encoding();
 
       let blit = cmd.new_blit_command_encoder();
-      for (buffer, stride, texture) in [
-         (&storage.field, globe_relief_field_stride(size), &baked.fields),
-         (&storage.area, globe_relief_cell_stride(size), &baked.areas),
-      ]
+      for (from, to) in [(&storage.field, &baked.fields), (&storage.area, &baked.areas)]
       {
-         let stride = u64::from(stride);
-         blit.copy_from_buffer_to_texture(
-            buffer, 0, stride, stride * u64::from(size), square(size), texture, layer, 0, origin, MTLBlitOption::empty(),
-         );
+         blit.copy_from_buffer(from, 0, to, from.length() * index, from.length());
       }
       blit.end_encoding();
    }
 
-   fn globe_relief_texture(&self, format: MTLPixelFormat, side: u32, layers: Option<u64>, usage: MTLTextureUsage) -> Texture
+   fn globe_relief_outline_texture(&self, side: u32) -> Texture
    {
       let desc = TextureDescriptor::new();
-      desc.set_pixel_format(format);
-      desc.set_texture_type(if layers.is_some() { MTLTextureType::D2Array } else { MTLTextureType::D2 });
+      desc.set_pixel_format(AREA_FORMAT);
+      desc.set_texture_type(MTLTextureType::D2);
       desc.set_width(u64::from(side));
       desc.set_height(u64::from(side));
-      desc.set_array_length(layers.unwrap_or(1));
       desc.set_storage_mode(MTLStorageMode::Private);
-      desc.set_usage(usage);
+      desc.set_usage(MTLTextureUsage::RenderTarget);
       self.device.new_texture(&desc)
    }
 }

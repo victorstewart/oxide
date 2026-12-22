@@ -204,12 +204,6 @@ impl BrowserRendererPipelineProfile
       self.id_mask_compositor
    }
 
-   #[cfg(target_arch = "wasm32")]
-   pub(crate) const fn has_draw_pipelines(self) -> bool
-   {
-      self.draw != 0
-   }
-
    /// Exact number of render pipelines the profile constructs on a compatible adapter.
    #[must_use]
    pub const fn declared_pipeline_count(self) -> u32

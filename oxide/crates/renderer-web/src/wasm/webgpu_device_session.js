@@ -3,6 +3,7 @@ const SNAPSHOT_SYMBOL = Symbol.for("oxide.renderer-web.webgpu-device-session.sna
 const SHUTDOWN_SYMBOL = Symbol.for("oxide.renderer-web.webgpu-device-session.shutdown.v1");
 const MODULE_TOKEN = Object.freeze({});
 const PROTOCOL_VERSION = 10;
+const PRESENT_TIMEOUT_MS = 100;
 
 function snapshot(state)
 {
@@ -16,7 +17,7 @@ function snapshot(state)
    });
 }
 
-function finishInitialization(state, lease)
+function finishInitialization(state, lease, drewFrame)
 {
    if (!lease || lease.initializationFinished) {
       return;
@@ -26,7 +27,20 @@ function finishInitialization(state, lease)
       0,
       state.pendingRendererInitializationCount - 1,
    );
-   lease.finish();
+   lease.finish(drewFrame);
+}
+
+// Resolves once the frame that a page just drew has reached the screen, or at
+// once where nothing presents.
+function framePresented()
+{
+   if (typeof requestAnimationFrame !== "function" || globalThis.document?.visibilityState !== "visible") {
+      return Promise.resolve();
+   }
+   return new Promise((resolve) => {
+      setTimeout(resolve, PRESENT_TIMEOUT_MS);
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+   });
 }
 
 function shutdown(state)
@@ -37,7 +51,7 @@ function shutdown(state)
    state.closed = true;
    state.sessionShutdownCount += 1;
    for (const lease of state.leases) {
-      finishInitialization(state, lease);
+      finishInitialization(state, lease, false);
    }
    return snapshot(state);
 }
@@ -129,7 +143,9 @@ export function waitForOxideWebGpuDeviceInitialization(lease)
    if (!lease || lease.released) {
       return Promise.reject(new Error("Oxide WebGPU renderer lease is not live"));
    }
-   return lease.ready.then(() => {
+   // Browsers compile the pipelines of the next renderer on the queue that also
+   // presents, so a frame still on its way would freeze the page until then.
+   return lease.ready.then((drewFrame) => drewFrame ? framePresented() : undefined).then(() => {
       if (lease.released || sharedState().closed) {
          throw new Error("Oxide WebGPU renderer cannot initialize after release or page shutdown");
       }
@@ -142,7 +158,7 @@ export function completeOxideWebGpuDeviceInitialization(lease)
    if (!lease || lease.released) {
       throw new Error("Oxide WebGPU renderer lease is not live");
    }
-   finishInitialization(state, lease);
+   finishInitialization(state, lease, true);
 }
 
 export function releaseOxideWebGpuDeviceSession(lease)
@@ -150,7 +166,7 @@ export function releaseOxideWebGpuDeviceSession(lease)
    if (!lease || lease.released) {
       return;
    }
-   finishInitialization(MODULE_STATE, lease);
+   finishInitialization(MODULE_STATE, lease, false);
    lease.released = true;
    MODULE_STATE.leases.delete(lease);
    MODULE_STATE.rendererLeaseCount = Math.max(0, MODULE_STATE.rendererLeaseCount - 1);

@@ -106,3 +106,31 @@ test("page owner serializes renderer initialization and closes terminal work", a
    globalThis[SHUTDOWN_SYMBOL]();
    assert.equal(readSnapshot().session_shutdown_count, 1);
 });
+
+test("a renderer waits until the previous one's frame is on the screen", async () => {
+   const source = await readFile(new URL("../src/wasm/webgpu_device_session.js", import.meta.url), "utf8");
+   // A page of its own: the other test closed this realm's session.
+   const page = new Function("globalThis", "document", "requestAnimationFrame", `${source.replace(/^export /gm, "")}
+      return { acquireOxideWebGpuDeviceSession, waitForOxideWebGpuDeviceInitialization, completeOxideWebGpuDeviceInitialization };`);
+   const document = { visibilityState: "visible" };
+   let paint = null;
+   const owner = page({ document }, document, (callback) => { paint = callback; });
+   const [first, second, third] = [0, 1, 2].map(() => owner.acquireOxideWebGpuDeviceSession());
+   const ready = [];
+   const wait = (lease, name) => owner.waitForOxideWebGpuDeviceInitialization(lease).then(() => { ready.push(name); });
+   const turn = () => new Promise((resolve) => setTimeout(resolve, 5));
+   const waiting = [wait(first, "first"), wait(second, "second")];
+   await turn();
+   owner.completeOxideWebGpuDeviceInitialization(first);
+   await turn();
+   assert.ok(!ready.includes("second"));
+   paint();
+   await Promise.all(waiting);
+   assert.deepEqual(ready, ["first", "second"]);
+
+   // A hidden page paints nothing.
+   document.visibilityState = "hidden";
+   owner.completeOxideWebGpuDeviceInitialization(second);
+   await wait(third, "third");
+   assert.equal(ready.at(-1), "third");
+});

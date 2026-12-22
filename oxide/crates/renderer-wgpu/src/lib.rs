@@ -27,6 +27,33 @@ pub fn color_output_wgsl(compositing: api::SdrCompositing, body: &str) -> String
 #[cfg(feature = "globe-relief")]
 pub mod globe_relief;
 
+/// Creates a buffer holding `contents`, padded to a whole word.
+///
+/// Browsers fill a buffer that is mapped at creation by waiting for all GPU work
+/// queued before it, which freezes the page while shaders compile. A queued write
+/// returns at once.
+#[cfg(feature = "globe-relief")]
+#[must_use]
+pub fn filled_buffer(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer
+{
+   let word = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+   let whole = contents.len() / word * word;
+   let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+      label: Some(label),
+      size: contents.len().next_multiple_of(word) as u64,
+      usage: usage | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+   });
+   queue.write_buffer(&buffer, 0, &contents[..whole]);
+   if whole < contents.len()
+   {
+      let mut last = [0; wgpu::COPY_BUFFER_ALIGNMENT as usize];
+      last[..contents.len() - whole].copy_from_slice(&contents[whole..]);
+      queue.write_buffer(&buffer, whole as u64, &last);
+   }
+   buffer
+}
+
 /// Browser and native image-ingest rules shared by the wgpu backends.
 pub mod image
 {

@@ -12756,10 +12756,6 @@ impl MetalRenderer {
         );
         let id_mask_target_bytes = retained_id_mask_target_bytes
             .max(self.id_mask_target_storage().2);
-        let globe_relief_bytes = Self::unique_texture_category_bytes(
-            &mut seen,
-            self.globe_relief_surfaces.iter().flat_map(|baked| [baked.fields.as_ref(), baked.areas.as_ref()]),
-        );
         let camera_blur_cache_bytes = Self::unique_texture_category_bytes(
             &mut seen,
             self.cam_blur_tex.iter().map(|tex| tex.as_ref()),
@@ -12835,11 +12831,16 @@ impl MetalRenderer {
                 .values()
                 .flat_map(|mesh| [mesh.vb.as_ref(), mesh.ib.as_ref()]),
         );
+        let globe_relief_bytes = Self::unique_buffer_category_bytes(
+            &mut buffer_seen,
+            self.globe_relief_surfaces.iter().flat_map(|baked| [baked.fields.as_ref(), baked.areas.as_ref()]),
+        );
         let prepared_cache_bytes = self.prepared_chunks.resident_bytes();
         let buffer_bytes = frame_ring_buffer_bytes
             .saturating_add(argument_buffer_bytes)
             .saturating_add(id_mask_vertex_buffer_bytes)
             .saturating_add(scene3d_mesh_buffer_bytes)
+            .saturating_add(globe_relief_bytes)
             .saturating_add(prepared_cache_bytes);
         drop(buffer_seen);
         let total_bytes = draw_targets_bytes
@@ -12847,7 +12848,6 @@ impl MetalRenderer {
             .saturating_add(depth_target_bytes)
             .saturating_add(bloom_targets_bytes)
             .saturating_add(id_mask_target_bytes)
-            .saturating_add(globe_relief_bytes)
             .saturating_add(live_camera_bytes)
             .saturating_add(camera_cache_bytes)
             .saturating_add(benchmark_camera_bytes)
@@ -12915,15 +12915,6 @@ impl MetalRenderer {
                 );
             }
         }
-        for baked in &self.globe_relief_surfaces {
-            for texture in [&baked.fields, &baked.areas] {
-                Self::push_unique_texture_logical_bytes(
-                    &mut logical_seen,
-                    &mut logical_total_bytes,
-                    texture,
-                );
-            }
-        }
         if let Some(frame) = &self.current_live_camera_frame {
             let y_tex = unsafe { TextureRef::from_ptr(frame.y_tex as *mut MTLTexture) };
             let uv_tex = unsafe { TextureRef::from_ptr(frame.uv_tex as *mut MTLTexture) };
@@ -12957,6 +12948,7 @@ impl MetalRenderer {
             )
             .chain(self.id_mask_vertex_caches.iter().map(|cache| &cache.buffer))
             .chain(self.meshes_3d.values().flat_map(|mesh| [&mesh.vb, &mesh.ib]))
+            .chain(self.globe_relief_surfaces.iter().flat_map(|baked| [&baked.fields, &baked.areas]))
         {
             Self::push_unique_buffer_logical_bytes(
                 &mut logical_buffer_seen,

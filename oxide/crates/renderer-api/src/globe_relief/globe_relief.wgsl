@@ -71,7 +71,7 @@ fn relief_cell_stride(size: i32) -> i32 {
 }
 
 fn relief_field_index(p: vec2i) -> i32 {
-   return p.y * ((relief_field_size() + 31) / 32 * 32) + p.x;
+   return p.y * relief_field_size() + p.x;
 }
 
 fn relief_area_at(p: vec2i) -> u32 {
@@ -196,9 +196,9 @@ fn relief_angle(seed: u32, at: vec2f, unit: f32, half_side: f32) -> f32 {
    return chord * (1.0 + chord * chord / 24.0);
 }
 
-// Field channels: signed coast distance (positive on land), seam distance, and a
-// copy of the first for smoothing, all in radians along the surface. Returns the
-// texel's area.
+// A field texel packs the signed coast distance (positive on land), a copy of it
+// for smoothing, and the seam distance, all in radians along the surface. Returns
+// the texel's area.
 fn relief_resolve(p: vec2i) -> u32 {
    let base = p * RELIEF_OUTLINE_SCALE;
    let half_side = bake.center_half.w;
@@ -223,7 +223,7 @@ fn relief_resolve(p: vec2i) -> u32 {
    // Coverage places an outline inside its texel more finely than one seed can.
    else if (covered < 1.0) { coast = (covered - 0.5) * 2.0 * texel; }
    field_out[relief_field_index(p)] = vec2u(
-      pack2x16float(vec2f(coast, relief_angle(seed.y, at, unit, half_side))), pack2x16float(vec2f(coast, 0.0)));
+      pack2x16float(vec2f(coast)), pack2x16float(vec2f(relief_angle(seed.y, at, unit, half_side), 0.0)));
    return select(fallback, area, area != 0u);
 }
 
@@ -249,11 +249,12 @@ fn cs_globe_relief_smooth(@builtin(global_invocation_id) id: vec3u) {
    var weight = 0.0;
    for (var i = -reach; i <= reach; i++) {
       let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
-      sum += w * unpack2x16float(field_in[relief_field_index(clamp(p + direction * i, vec2i(0), last))].y).x;
+      sum += w * unpack2x16float(field_in[relief_field_index(clamp(p + direction * i, vec2i(0), last))].x).y;
       weight += w;
    }
    let index = relief_field_index(p);
-   field_out[index] = vec2u(field_in[index].x, pack2x16float(vec2f(sum / weight, 0.0)));
+   let texel = field_in[index];
+   field_out[index] = vec2u(pack2x16float(vec2f(unpack2x16float(texel.x).x, sum / weight)), texel.y);
 }
 
 struct GlobeReliefRegion {
@@ -285,9 +286,11 @@ struct GlobeReliefRaster {
 };
 
 @group(0) @binding(7) var<uniform> g: GlobeReliefParams;
-@group(0) @binding(8) var fields: texture_2d_array<f32>;
-@group(0) @binding(9) var area_layers: texture_2d_array<u32>;
-@group(0) @binding(10) var field_sampler: sampler;
+// The baked fields and areas of every region, one layer after another. They stay
+// in buffers because Safari takes about 450 ms longer to compile this shader when
+// it reads a texture.
+@group(0) @binding(8) var<storage, read> fields: array<vec2u>;
+@group(0) @binding(9) var<storage, read> area_cells: array<u32>;
 
 const RELIEF_FAR: f32 = 0.38;
 
@@ -322,12 +325,35 @@ fn relief_noise(p: vec2f) -> f32 {
       mix(relief_hash(i + vec2f(0.0, 1.0)), relief_hash(i + vec2f(1.0, 1.0)), f.x), f.y);
 }
 
+// One word of a field texel, clamped to the field's edge.
+fn relief_field_texel(p: vec2i, region: u32, word: u32) -> vec2f {
+   let size = i32(g.toward_viewer.w);
+   let at = clamp(p, vec2i(0), vec2i(size - 1));
+   return unpack2x16float(fields[(i32(region) * size + at.y) * size + at.x][word]);
+}
+
+// One word of a region's field, blended between the four texels around `uv`.
+fn relief_field(uv: vec2f, region: u32, word: u32) -> vec2f {
+   let texel = uv * g.toward_viewer.w - 0.5;
+   let corner = vec2i(floor(texel));
+   let weight = fract(texel);
+   return mix(
+      mix(relief_field_texel(corner, region, word), relief_field_texel(corner + vec2i(1, 0), region, word), weight.x),
+      mix(relief_field_texel(corner + vec2i(0, 1), region, word), relief_field_texel(corner + vec2i(1, 1), region, word), weight.x), weight.y);
+}
+
+fn relief_area(p: vec2i, region: i32) -> u32 {
+   let size = i32(g.toward_viewer.w);
+   let cell = (region * size + p.y) * relief_cell_stride(size) + p.x;
+   return (area_cells[cell / 4] >> (u32(cell % 4) * 8u)) & 0xffu;
+}
+
 // Raw and smoothed signed coast distance of one region.
 fn relief_region(i: u32, p: vec3f) -> vec2f {
    let center = g.regions[i].center_half;
    let uv = relief_plane(p, center.xyz, g.regions[i].east_seed.xyz, g.regions[i].north_angle.xyz) / center.w;
    if (max(abs(uv.x), abs(uv.y)) >= 0.995) { return vec2f(-RELIEF_FAR); }
-   return textureSampleLevel(fields, field_sampler, uv * 0.5 + 0.5, i32(i), 0.0).rb;
+   return relief_field(uv * 0.5 + 0.5, i, 0u);
 }
 
 fn relief_cap(p: vec3f) -> f32 {
@@ -550,7 +576,7 @@ fn relief_land_color(q: vec3f, ray: vec3f, mask: u32, height: f32) -> vec3f {
       vivid = r.vivid.rgb;
       seam_color = r.seam.rgb;
       let uv = relief_plane(n, r.center_half.xyz, r.east_seed.xyz, r.north_angle.xyz) / r.center_half.w * 0.5 + 0.5;
-      seam = textureSampleLevel(fields, field_sampler, uv, region, 0.0).g;
+      seam = relief_field(uv, u32(region), 1u).x;
       // Blend the four entry_test area colors, skipping texels off the land.
       let texel = uv * g.toward_viewer.w - 0.5;
       let weight = fract(texel);
@@ -560,7 +586,7 @@ fn relief_land_color(q: vec3f, ray: vec3f, mask: u32, height: f32) -> vec3f {
       for (var i = 0; i < 4; i++)
       {
          let o = vec2i(i & 1, i >> 1u);
-         let area = textureLoad(area_layers, clamp(corner + o, vec2i(0), last), region, 0).r;
+         let area = relief_area(clamp(corner + o, vec2i(0), last), region);
          let w = mix(1.0 - weight, weight, vec2f(o));
          if (area != 0u) { blended += g.area_colors[min(area, 127u)] * (w.x * w.y); }
       }

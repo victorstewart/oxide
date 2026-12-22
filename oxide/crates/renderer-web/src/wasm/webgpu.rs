@@ -33,7 +33,6 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::HtmlCanvasElement;
-use wgpu::util::DeviceExt;
 
 #[wasm_bindgen(module = "/src/wasm/webgpu_device_session.js")]
 extern "C" {
@@ -79,7 +78,12 @@ struct BrowserDevice
    device: wgpu::Device,
    queue: wgpu::Queue,
    status: std::cell::OnceCell<BrowserDeviceStatus>,
+   draw_pipelines: RefCell<Vec<(SharedPipelineKey, wgpu::RenderPipeline)>>,
 }
+
+/// Renderers on one device share a draw pipeline when all of these match, so a
+/// page with several canvases compiles each one once.
+type SharedPipelineKey = (BrowserDrawPipeline, wgpu::TextureFormat, api::SdrCompositing);
 
 thread_local! {
    static BROWSER_DEVICE: RefCell<Weak<BrowserDevice>> = const { RefCell::new(Weak::new()) };
@@ -2081,19 +2085,6 @@ impl PipelineSlot
       if enabled { Self::Enabled(create()) } else { Self::Disabled }
    }
 
-   fn create_with<T>(
-      enabled: bool,
-      dependency: Option<T>,
-      create: impl FnOnce(T) -> wgpu::RenderPipeline,
-   ) -> Self
-   {
-      match (enabled, dependency)
-      {
-         (true, Some(dependency)) => Self::Enabled(create(dependency)),
-         _ => Self::Disabled,
-      }
-   }
-
    fn get(&self) -> Option<&wgpu::RenderPipeline>
    {
       match self
@@ -2317,6 +2308,16 @@ impl BrowserRenderer {
     #[must_use]
     pub fn last_stats(&self) -> WebRendererStats {
         self.inner.last_stats()
+    }
+
+    /// Submits a frame like `submit`, but draws it into a texture that is dropped.
+    ///
+    /// Drivers finish a pipeline at its first draw, and a browser that presents
+    /// such a frame freezes the page until then. A host that draws its first
+    /// frame here, awaits `submitted_work_done` and then draws it again keeps
+    /// the page responsive. The renderer's caches keep what the frame uploaded.
+    pub fn submit_offscreen(&mut self, token: api::FrameToken) -> Result<(), api::RenderError> {
+        self.inner.submit_frame(token, false)
     }
 
     /// Resolves after all work submitted to this renderer's queue has completed.
@@ -3105,7 +3106,7 @@ impl WebGpuRenderer {
         let id_mask_texture_bytes = self.id_mask_field_cache.iter().fold(0_u64, |total, entry| {
             total.saturating_add(entry.bytes)
         });
-        let globe_relief_bytes = self.globe_relief.as_ref().map_or(0, GlobeReliefRenderer::texture_bytes);
+        let globe_relief_bytes = self.globe_relief.as_ref().map_or(0, GlobeReliefRenderer::surface_bytes);
         let id_mask_vertex_bytes = self.id_mask_vertex_caches.iter().fold(0_u64, |total, cache| {
             total.saturating_add(cache.buffer.as_ref().map_or(0, wgpu::Buffer::size))
         });
@@ -3311,7 +3312,7 @@ impl WebGpuRenderer {
                 })
                 .await
                 .map_err(|err| api::RenderError::Io(format!("webgpu device unavailable: {err}")))?;
-            let shared = Rc::new(BrowserDevice { adapter, device, queue, status: std::cell::OnceCell::new() });
+            let shared = Rc::new(BrowserDevice { adapter, device, queue, status: std::cell::OnceCell::new(), draw_pipelines: RefCell::new(Vec::new()) });
             BROWSER_DEVICE.with(|slot| *slot.borrow_mut() = Rc::downgrade(&shared));
             shared
         };
@@ -3364,7 +3365,7 @@ impl WebGpuRenderer {
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let programs = create_programs(
-            &device,
+            &browser_device,
             color_format,
             sdr_compositing,
             packed_id_mask_fields,
@@ -3376,6 +3377,7 @@ impl WebGpuRenderer {
         // call that needs a reply would block the page until they finish. Wait
         // for them here instead, while the page keeps running.
         if let Some(error) = device.pop_error_scope().await {
+            browser_device.draw_pipelines.borrow_mut().clear();
             return Err(api::RenderError::ShaderCompile(format!("webgpu pipelines: {error}")));
         }
         let (viewport_buffer, viewport_bind_group) = create_viewport_bind_group(&device, &programs);
@@ -8923,6 +8925,90 @@ impl api::Renderer for WebGpuRenderer {
     }
 
     fn submit(&mut self, token: api::FrameToken) -> Result<(), api::RenderError> {
+        self.submit_frame(token, true)
+    }
+
+    fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), api::RenderError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let scale = sanitize_scale(scale);
+        let size_changed = self.width != width || self.height != height;
+        let scale_changed = (self.scale - scale).abs() > f32::EPSILON;
+        if !size_changed && !scale_changed {
+            return Ok(());
+        }
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        write_viewport_uniform(
+            &self.queue,
+            &self.viewport_buffer,
+            self.width,
+            self.height,
+            self.scale,
+            self.animation_phase,
+        );
+        if size_changed {
+            self.canvas.set_width(self.width);
+            self.canvas.set_height(self.height);
+            self.config.width = self.width;
+            self.config.height = self.height;
+            self.surface.configure(&self.device, &self.config);
+            self.drop_auxiliary_targets();
+        }
+        if scale_changed {
+            self.purge_layer_cache_for_reason(LAYER_PURGE_SCALE_CHANGE);
+            self.purge_prepared_chunks();
+        }
+        Ok(())
+    }
+}
+
+impl WebGpuRenderer {
+    fn acquire_surface_texture(&mut self) -> Result<wgpu::SurfaceTexture, api::RenderError> {
+        Ok(match self.surface.get_current_texture() {
+            Ok(texture) => texture,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    Ok(texture) => texture,
+                    Err(_) => {
+                        self.purge_layer_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
+                        self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
+                        return Err(api::RenderError::DeviceLost);
+                    }
+                }
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                self.stats.skipped_submissions = self.stats.skipped_submissions.saturating_add(1);
+                self.purge_layer_cache_for_reason(LAYER_PURGE_MEMORY_PRESSURE);
+                self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_MEMORY_PRESSURE);
+                return Err(api::RenderError::OutOfMemory);
+            }
+            Err(_) => {
+                self.stats.skipped_submissions = self.stats.skipped_submissions.saturating_add(1);
+                self.purge_layer_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
+                self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
+                return Err(api::RenderError::DeviceLost);
+            }
+        })
+    }
+
+    /// A texture that stands for the canvas in a frame that is not presented.
+    fn offscreen_surface(&self) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("oxide-webgpu-offscreen-surface"),
+            size: wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: self.config.usage,
+            view_formats: &self.config.view_formats,
+        })
+    }
+
+    fn submit_frame(&mut self, token: api::FrameToken, present: bool) -> Result<(), api::RenderError> {
         if self.active_token != Some(token) {
             self.stats.skipped_submissions = self.stats.skipped_submissions.saturating_add(1);
             return Err(api::RenderError::InvalidOperation("frame token mismatch"));
@@ -8953,36 +9039,12 @@ impl api::Renderer for WebGpuRenderer {
         let timing_before = cpu_submit_timing_begin(self.cpu_submit_timing_enabled);
         #[cfg(feature = "diagnostic-instrumentation")]
         let alloc_before = oxide_wasm_alloc_counter::snapshot();
-        let surface_texture = match self.surface.get_current_texture() {
-            Ok(texture) => texture,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                match self.surface.get_current_texture() {
-                    Ok(texture) => texture,
-                    Err(_) => {
-                        self.purge_layer_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
-                        self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
-                        return Err(api::RenderError::DeviceLost);
-                    }
-                }
-            }
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                self.stats.skipped_submissions = self.stats.skipped_submissions.saturating_add(1);
-                self.purge_layer_cache_for_reason(LAYER_PURGE_MEMORY_PRESSURE);
-                self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_MEMORY_PRESSURE);
-                return Err(api::RenderError::OutOfMemory);
-            }
-            Err(_) => {
-                self.stats.skipped_submissions = self.stats.skipped_submissions.saturating_add(1);
-                self.purge_layer_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
-                self.purge_id_mask_field_cache_for_reason(LAYER_PURGE_DEVICE_LOSS);
-                return Err(api::RenderError::DeviceLost);
-            }
-        };
-        let surface_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.color_format),
-            ..Default::default()
-        });
+        let surface_texture = if present { Some(self.acquire_surface_texture()?) } else { None };
+        let surface_view = surface_texture.as_ref().map_or_else(|| self.offscreen_surface(), |surface| surface.texture.clone())
+            .create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.color_format),
+                ..Default::default()
+            });
         #[cfg(feature = "diagnostic-instrumentation")]
         self.record_submit_allocation_stage(SubmitAllocationStage::Surface, alloc_before);
         #[cfg(feature = "diagnostic-instrumentation")]
@@ -9057,7 +9119,7 @@ impl api::Renderer for WebGpuRenderer {
         let timing_before = cpu_submit_timing_begin(self.cpu_submit_timing_enabled);
         #[cfg(feature = "diagnostic-instrumentation")]
         let alloc_before = oxide_wasm_alloc_counter::snapshot();
-        surface_texture.present();
+        if let Some(surface) = surface_texture { surface.present(); }
         #[cfg(feature = "diagnostic-instrumentation")]
         self.record_submit_allocation_stage(SubmitAllocationStage::Present, alloc_before);
         #[cfg(feature = "diagnostic-instrumentation")]
@@ -9102,43 +9164,6 @@ impl api::Renderer for WebGpuRenderer {
         Ok(())
     }
 
-    fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), api::RenderError> {
-        let width = width.max(1);
-        let height = height.max(1);
-        let scale = sanitize_scale(scale);
-        let size_changed = self.width != width || self.height != height;
-        let scale_changed = (self.scale - scale).abs() > f32::EPSILON;
-        if !size_changed && !scale_changed {
-            return Ok(());
-        }
-        self.width = width;
-        self.height = height;
-        self.scale = scale;
-        write_viewport_uniform(
-            &self.queue,
-            &self.viewport_buffer,
-            self.width,
-            self.height,
-            self.scale,
-            self.animation_phase,
-        );
-        if size_changed {
-            self.canvas.set_width(self.width);
-            self.canvas.set_height(self.height);
-            self.config.width = self.width;
-            self.config.height = self.height;
-            self.surface.configure(&self.device, &self.config);
-            self.drop_auxiliary_targets();
-        }
-        if scale_changed {
-            self.purge_layer_cache_for_reason(LAYER_PURGE_SCALE_CHANGE);
-            self.purge_prepared_chunks();
-        }
-        Ok(())
-    }
-}
-
-impl WebGpuRenderer {
     fn id_mask_vertex_cache_index(
         &mut self,
         content_hash: u64,
@@ -11197,41 +11222,39 @@ fn webgpu_timestamp_writes(
 }
 
 fn create_programs(
-    device: &wgpu::Device,
+    browser_device: &BrowserDevice,
     format: wgpu::TextureFormat,
     sdr_compositing: api::SdrCompositing,
     packed_id_mask_fields: bool,
     profile: BrowserRendererPipelineProfile,
 ) -> GpuPrograms {
-    // Filling a new buffer waits for all work queued before it, so these come
-    // ahead of the shaders rather than stalling the page until those compile.
-    let image_unit_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxide-webgpu-image-unit-vertices"),
-        contents: bytemuck::cast_slice(&[
+    let BrowserDevice { device, queue, draw_pipelines, .. } = browser_device;
+    let filled = |label: &str, contents: &[u8], usage| oxide_renderer_wgpu::filled_buffer(device, queue, label, contents, usage);
+    let image_unit_vertex_buffer = filled(
+        "oxide-webgpu-image-unit-vertices",
+        bytemuck::cast_slice(&[
             [0.0_f32, 0.0_f32],
             [1.0_f32, 0.0_f32],
             [0.0_f32, 1.0_f32],
             [1.0_f32, 1.0_f32],
         ]),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let image_unit_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxide-webgpu-image-unit-indices"),
-        contents: bytemuck::cast_slice(&[0_u16, 1, 2, 2, 1, 3]),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-    let nine_slice_unit_vertex_buffer =
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oxide-webgpu-nine-slice-unit-vertices"),
-            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-    let nine_slice_unit_index_buffer =
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oxide-webgpu-nine-slice-unit-indices"),
-            contents: bytemuck::cast_slice(&NINE_SLICE_UNIT_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        wgpu::BufferUsages::VERTEX,
+    );
+    let image_unit_index_buffer = filled(
+        "oxide-webgpu-image-unit-indices",
+        bytemuck::cast_slice(&[0_u16, 1, 2, 2, 1, 3]),
+        wgpu::BufferUsages::INDEX,
+    );
+    let nine_slice_unit_vertex_buffer = filled(
+        "oxide-webgpu-nine-slice-unit-vertices",
+        bytemuck::cast_slice(&NINE_SLICE_UNIT_VERTICES),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let nine_slice_unit_index_buffer = filled(
+        "oxide-webgpu-nine-slice-unit-indices",
+        bytemuck::cast_slice(&NINE_SLICE_UNIT_INDICES),
+        wgpu::BufferUsages::INDEX,
+    );
     let viewport_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("oxide-webgpu-viewport-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -11430,12 +11453,24 @@ fn create_programs(
         ..Default::default()
     });
 
-    let shader = profile.has_draw_pipelines().then(|| {
+    let shader = std::cell::LazyCell::new(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide-webgpu-shader"),
             source: wgpu::ShaderSource::Wgsl(color_output_wgsl(sdr_compositing, WGSL).into()),
         })
     });
+    let draw_slot = |pipeline: BrowserDrawPipeline, create: &dyn Fn(&wgpu::ShaderModule) -> wgpu::RenderPipeline| {
+        PipelineSlot::create(profile.contains_draw(pipeline), || {
+            let key = (pipeline, format, sdr_compositing);
+            let mut shared = draw_pipelines.borrow_mut();
+            if let Some((_, pipeline)) = shared.iter().find(|(shared, _)| *shared == key) {
+                return pipeline.clone();
+            }
+            let pipeline = create(&shader);
+            shared.push((key, pipeline.clone()));
+            pipeline
+        })
+    };
     let scene3d_shader = profile.has_scene3d_pipelines().then(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide-webgpu-scene3d-shader"),
@@ -11501,10 +11536,9 @@ fn create_programs(
 
     let draw_vertex_layout = vertex_layout();
     let draw_color_target = alpha_color_target(format);
-    let solid_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::Solid),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let solid_pipeline = draw_slot(
+        BrowserDrawPipeline::Solid,
+        &|shader| create_pipeline(
             device,
             shader,
             &solid_pipeline_layout,
@@ -11516,10 +11550,9 @@ fn create_programs(
     );
     let rrect_instance_layout = rrect_instance_layout();
     let rrect_vertex_layouts = [rrect_instance_layout];
-    let rrect_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::RRect),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let rrect_pipeline = draw_slot(
+        BrowserDrawPipeline::RRect,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &solid_pipeline_layout,
@@ -11532,10 +11565,9 @@ fn create_programs(
     );
     let image_instance_layout = image_instance_layout();
     let image_vertex_layouts = [image_unit_vertex_layout(), image_instance_layout];
-    let image_rgba_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::ImageRgba),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let image_rgba_pipeline = draw_slot(
+        BrowserDrawPipeline::ImageRgba,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11546,10 +11578,9 @@ fn create_programs(
             "oxide-webgpu-image-rgba",
         ),
     );
-    let image_a8_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::ImageA8),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let image_a8_pipeline = draw_slot(
+        BrowserDrawPipeline::ImageA8,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11562,10 +11593,9 @@ fn create_programs(
     );
     let nine_slice_instance_layout = nine_slice_instance_layout();
     let nine_slice_vertex_layouts = [nine_slice_unit_vertex_layout(), nine_slice_instance_layout];
-    let nine_slice_rgba_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::NineSliceRgba),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let nine_slice_rgba_pipeline = draw_slot(
+        BrowserDrawPipeline::NineSliceRgba,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11576,10 +11606,9 @@ fn create_programs(
             "oxide-webgpu-nine-slice-rgba",
         ),
     );
-    let nine_slice_a8_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::NineSliceA8),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let nine_slice_a8_pipeline = draw_slot(
+        BrowserDrawPipeline::NineSliceA8,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11592,10 +11621,9 @@ fn create_programs(
     );
     let spinner_instance_layout = spinner_instance_layout();
     let spinner_vertex_layouts = [spinner_instance_layout];
-    let spinner_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::Spinner),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let spinner_pipeline = draw_slot(
+        BrowserDrawPipeline::Spinner,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &solid_pipeline_layout,
@@ -11608,10 +11636,9 @@ fn create_programs(
     );
     let neon_marker_instance_layout = neon_marker_instance_layout();
     let neon_marker_vertex_layouts = [neon_marker_instance_layout];
-    let neon_marker_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::NeonMarker),
-        shader.as_ref(),
-        |shader| create_instanced_pipeline(
+    let neon_marker_pipeline = draw_slot(
+        BrowserDrawPipeline::NeonMarker,
+        &|shader| create_instanced_pipeline(
             device,
             shader,
             &solid_pipeline_layout,
@@ -11624,10 +11651,9 @@ fn create_programs(
     );
     let glyph_instance_layout = glyph_instance_layout();
     let glyph_vertex_layouts = [glyph_instance_layout];
-    let glyph_rgba_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::GlyphRgba),
-        shader.as_ref(),
-        |shader| create_glyph_pipeline(
+    let glyph_rgba_pipeline = draw_slot(
+        BrowserDrawPipeline::GlyphRgba,
+        &|shader| create_glyph_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11638,10 +11664,9 @@ fn create_programs(
             "oxide-webgpu-glyph-rgba",
         ),
     );
-    let glyph_a8_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::GlyphA8),
-        shader.as_ref(),
-        |shader| create_glyph_pipeline(
+    let glyph_a8_pipeline = draw_slot(
+        BrowserDrawPipeline::GlyphA8,
+        &|shader| create_glyph_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11652,10 +11677,9 @@ fn create_programs(
             "oxide-webgpu-glyph-a8",
         ),
     );
-    let glyph_sdf_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::GlyphSdf),
-        shader.as_ref(),
-        |shader| create_glyph_pipeline(
+    let glyph_sdf_pipeline = draw_slot(
+        BrowserDrawPipeline::GlyphSdf,
+        &|shader| create_glyph_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11666,10 +11690,9 @@ fn create_programs(
             "oxide-webgpu-glyph-sdf",
         ),
     );
-    let rgba_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::Rgba),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let rgba_pipeline = draw_slot(
+        BrowserDrawPipeline::Rgba,
+        &|shader| create_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11679,10 +11702,9 @@ fn create_programs(
             "fs_textured",
         ),
     );
-    let image_mesh_rgba_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::ImageMeshRgba),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let image_mesh_rgba_pipeline = draw_slot(
+        BrowserDrawPipeline::ImageMeshRgba,
+        &|shader| create_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11692,10 +11714,9 @@ fn create_programs(
             "fs_textured",
         ),
     );
-    let a8_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::A8),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let a8_pipeline = draw_slot(
+        BrowserDrawPipeline::A8,
+        &|shader| create_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11705,10 +11726,9 @@ fn create_programs(
             "fs_textured",
         ),
     );
-    let sdf_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::Sdf),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let sdf_pipeline = draw_slot(
+        BrowserDrawPipeline::Sdf,
+        &|shader| create_pipeline(
             device,
             shader,
             &texture_pipeline_layout,
@@ -11718,10 +11738,9 @@ fn create_programs(
             "fs_sdf",
         ),
     );
-    let effect_pipeline = PipelineSlot::create_with(
-        profile.contains_draw(BrowserDrawPipeline::Effect),
-        shader.as_ref(),
-        |shader| create_pipeline(
+    let effect_pipeline = draw_slot(
+        BrowserDrawPipeline::Effect,
+        &|shader| create_pipeline(
             device,
             shader,
             &effect_pipeline_layout,

@@ -1,19 +1,18 @@
 //! Lit globe with raised regions for every wgpu renderer.
 //!
 //! The scene, tuning and shader belong to `oxide_renderer_api::globe_relief`;
-//! this module creates the textures and encodes the passes.
+//! this module creates the buffers and encodes the passes.
 
 use oxide_renderer_api as api;
 use api::globe_relief::{
-   globe_relief_cell_stride, globe_relief_field_stride, globe_relief_jumps, wgsl_source, GlobeReliefBakeUniform, GlobeReliefPass, GlobeReliefSurface, GlobeReliefUniform,
+   globe_relief_area_bytes, globe_relief_cell_stride, globe_relief_field_bytes, globe_relief_jumps, wgsl_source, GlobeReliefBakeUniform, GlobeReliefPass, GlobeReliefSurface, GlobeReliefUniform,
    GlobeReliefVertex, GLOBE_RELIEF_OUTLINE_SCALE, GLOBE_RELIEF_WORKGROUP,
 };
-use wgpu::util::DeviceExt;
+use crate::filled_buffer;
 
 /// Render and compute pipelines [`GlobeReliefRenderer::new`] creates.
 pub const GLOBE_RELIEF_PIPELINES: u32 = 7;
 
-const FIELD_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const AREA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Uint;
 // Enough for a globe split over two passes to swap surfaces without rebaking.
 const MAX_BAKED_SURFACES: usize = 4;
@@ -30,7 +29,6 @@ const FIELD_OUT: u32 = 6;
 const GLOBE: u32 = 7;
 const FIELDS: u32 = 8;
 const AREAS: u32 = 9;
-const FIELD_SAMPLER: u32 = 10;
 
 type SurfaceKey = (u64, u32, usize);
 
@@ -43,15 +41,14 @@ struct Pipelines
    resolve: wgpu::ComputePipeline,
    smooth: wgpu::ComputePipeline,
    globe: wgpu::RenderPipeline,
-   sampler: wgpu::Sampler,
 }
 
-/// Immutable distance fields of one surface revision, one layer per region.
+/// Immutable distance fields of one surface revision, one region after another.
 struct BakedSurface
 {
    key: SurfaceKey,
-   fields: wgpu::Texture,
-   areas: wgpu::Texture,
+   fields: wgpu::Buffer,
+   areas: wgpu::Buffer,
    last_used_frame: u64,
 }
 
@@ -139,12 +136,6 @@ impl GlobeReliefRenderer
                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                write_mask: wgpu::ColorWrites::ALL,
             })]),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-               label: Some("oxide-globe-relief"),
-               mag_filter: wgpu::FilterMode::Linear,
-               min_filter: wgpu::FilterMode::Linear,
-               ..wgpu::SamplerDescriptor::default()
-            }),
          },
          surfaces: Vec::new(),
          slots: Vec::new(),
@@ -173,12 +164,9 @@ impl GlobeReliefRenderer
 
    /// GPU bytes of the baked surfaces.
    #[must_use]
-   pub fn texture_bytes(&self) -> u64
+   pub fn surface_bytes(&self) -> u64
    {
-      self.surfaces.iter().map(|baked| {
-         let size = baked.fields.size();
-         u64::from(size.width) * u64::from(size.height) * u64::from(size.depth_or_array_layers) * 9
-      }).sum()
+      self.surfaces.iter().map(|baked| baked.fields.size() + baked.areas.size()).sum()
    }
 
    /// Queues one globe for the current frame. The first pass with a new surface
@@ -209,18 +197,13 @@ impl GlobeReliefRenderer
       let baked = &self.surfaces[surface];
       if slot.bindings.as_ref().is_none_or(|(key, _)| *key != baked.key)
       {
-         let layers = wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..wgpu::TextureViewDescriptor::default()
-         };
          slot.bindings = Some((baked.key, device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oxide-globe-relief"),
             layout: &self.pipelines.globe.get_bind_group_layout(0),
             entries: &[
                wgpu::BindGroupEntry { binding: GLOBE, resource: slot.uniform.as_entire_binding() },
-               wgpu::BindGroupEntry { binding: FIELDS, resource: wgpu::BindingResource::TextureView(&baked.fields.create_view(&layers)) },
-               wgpu::BindGroupEntry { binding: AREAS, resource: wgpu::BindingResource::TextureView(&baked.areas.create_view(&layers)) },
-               wgpu::BindGroupEntry { binding: FIELD_SAMPLER, resource: wgpu::BindingResource::Sampler(&self.pipelines.sampler) },
+               wgpu::BindGroupEntry { binding: FIELDS, resource: baked.fields.as_entire_binding() },
+               wgpu::BindGroupEntry { binding: AREAS, resource: baked.areas.as_entire_binding() },
             ],
          })));
       }
@@ -261,7 +244,7 @@ impl GlobeReliefRenderer
       {
          let oldest = self.surfaces.iter().enumerate()
             .min_by_key(|(_, baked)| baked.last_used_frame).map_or(0, |(index, _)| index);
-         // Queued passes keep their textures through their bind groups.
+         // Queued passes keep their buffers through their bind groups.
          self.surfaces.swap_remove(oldest);
       }
       let baked = self.bake(device, queue, surface, key, work);
@@ -273,18 +256,8 @@ impl GlobeReliefRenderer
    {
       let size = surface.field_size;
       let outline_size = size * GLOBE_RELIEF_OUTLINE_SCALE;
-      let (outline_stride, area_stride) = (globe_relief_cell_stride(outline_size), globe_relief_cell_stride(size));
-      let field_stride = globe_relief_field_stride(size);
-      let texture = |format, side, layers, usage| device.create_texture(&wgpu::TextureDescriptor {
-         label: Some("oxide-globe-relief"),
-         size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers },
-         mip_level_count: 1,
-         sample_count: 1,
-         dimension: wgpu::TextureDimension::D2,
-         format,
-         usage,
-         view_formats: &[],
-      });
+      let outline_stride = globe_relief_cell_stride(outline_size);
+      let (field_bytes, area_bytes) = (globe_relief_field_bytes(size), globe_relief_area_bytes(size));
       let storage = |bytes: u32, copies| device.create_buffer(&wgpu::BufferDescriptor {
          label: Some("oxide-globe-relief-bake"),
          size: u64::from(bytes),
@@ -292,31 +265,35 @@ impl GlobeReliefRenderer
          mapped_at_creation: false,
       });
       let unread = wgpu::BufferUsages::empty();
-      let outline_texture = texture(AREA_FORMAT, outline_size, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+      let outline_texture = device.create_texture(&wgpu::TextureDescriptor {
+         label: Some("oxide-globe-relief-bake"),
+         size: square(outline_size),
+         mip_level_count: 1,
+         sample_count: 1,
+         dimension: wgpu::TextureDimension::D2,
+         format: AREA_FORMAT,
+         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+         view_formats: &[],
+      });
       let outline_view = outline_texture.create_view(&wgpu::TextureViewDescriptor::default());
       let outline = storage(outline_stride * outline_size, wgpu::BufferUsages::COPY_DST);
       let closed = storage(outline_stride * outline_size, unread);
       let seeds = [0, 1].map(|_| storage(size * size * 8, unread));
-      let area = storage(area_stride * size, wgpu::BufferUsages::COPY_SRC);
-      let field = storage(field_stride * size, wgpu::BufferUsages::COPY_SRC);
-      let half_smoothed = storage(field_stride * size, unread);
-      let layers = surface.regions.len() as u32;
-      let layered = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+      let area = storage(area_bytes, wgpu::BufferUsages::COPY_SRC);
+      let field = storage(field_bytes, wgpu::BufferUsages::COPY_SRC);
+      let half_smoothed = storage(field_bytes, unread);
+      let regions = surface.regions.len() as u32;
       let baked = BakedSurface {
          key,
-         fields: texture(FIELD_FORMAT, size, layers, layered),
-         areas: texture(AREA_FORMAT, size, layers, layered),
+         fields: storage(field_bytes * regions, wgpu::BufferUsages::COPY_DST),
+         areas: storage(area_bytes * regions, wgpu::BufferUsages::COPY_DST),
          last_used_frame: self.frame,
       };
       let corners = surface.vertices.iter().flat_map(|vertex| {
          let [x, y, z] = vertex.position.map(f32::to_bits);
          [x, y, z, vertex.area]
       }).collect::<Vec<u32>>();
-      let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-         label: Some("oxide-globe-relief"),
-         contents: bytemuck::cast_slice(&corners),
-         usage: wgpu::BufferUsages::VERTEX,
-      });
+      let vertices = filled_buffer(device, queue, "oxide-globe-relief", bytemuck::cast_slice(&corners), wgpu::BufferUsages::VERTEX);
 
       // Each step reads its own aligned slice of one uniform buffer.
       let stride = BAKE_UNIFORM_BYTES.next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
@@ -334,11 +311,7 @@ impl GlobeReliefRenderer
             for (value, out) in step.floats().zip(slice.chunks_exact_mut(4)) { out.copy_from_slice(&value.to_ne_bytes()); }
          }
       }
-      let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-         label: Some("oxide-globe-relief"),
-         contents: &uniforms,
-         usage: wgpu::BufferUsages::UNIFORM,
-      });
+      let uniforms = filled_buffer(device, queue, "oxide-globe-relief", &uniforms, wgpu::BufferUsages::UNIFORM);
 
       let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide-globe-relief-bake") });
       let bindings = |layout: wgpu::BindGroupLayout, uniform: usize, buffers: &[(u32, &wgpu::Buffer)]| {
@@ -360,9 +333,9 @@ impl GlobeReliefRenderer
          })
       };
       let pipelines = &self.pipelines;
-      for (layer, region) in surface.regions.iter().enumerate()
+      for (index, region) in surface.regions.iter().enumerate()
       {
-         let first = layer * steps_per_region;
+         let first = index * steps_per_region;
          {
             let bindings = bindings(pipelines.area.get_bind_group_layout(0), first, &[]);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -402,12 +375,9 @@ impl GlobeReliefRenderer
             step(&pipelines.smooth, first + steps_per_region - 2, size, size, &[(FIELD_IN, &field), (FIELD_OUT, &half_smoothed)]);
             step(&pipelines.smooth, first + steps_per_region - 1, size, size, &[(FIELD_IN, &half_smoothed), (FIELD_OUT, &field)]);
          }
-         for (buffer, row, texture) in [(&field, field_stride, &baked.fields), (&area, area_stride, &baked.areas)]
+         for (from, to) in [(&field, &baked.fields), (&area, &baked.areas)]
          {
-            encoder.copy_buffer_to_texture(rows(buffer, row), wgpu::TexelCopyTextureInfo {
-               origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
-               ..texture.as_image_copy()
-            }, square(size));
+            encoder.copy_buffer_to_buffer(from, 0, to, from.size() * index as u64, from.size());
          }
       }
       queue.submit([encoder.finish()]);
