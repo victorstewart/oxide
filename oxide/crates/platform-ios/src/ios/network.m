@@ -116,7 +116,8 @@ static const uint64_t kOxideMaxQuicProbeDelayMs = 600000;
 static const uint64_t kOxideQuicProbeTimeoutMs = 5000;
 // TCP is only given up for QUIC after this long without traffic.
 static const uint64_t kOxideIdleBeforeMoveMs = 3000;
-// By then the application has given up on a request without an answer.
+// An answer this late is treated as lost. The application has no timeout of its
+// own, so closing here is what lets it reconnect.
 static const uint64_t kOxideUnansweredBeforeMoveMs = 30000;
 // A frame of this size is an acknowledgement and gets no answer.
 static const size_t kOxideAckFrameBytes = 16;
