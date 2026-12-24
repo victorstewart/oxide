@@ -104,7 +104,7 @@ fn network_bridge_strictly_parses_explicit_ports()
 fn network_bridge_ignores_stale_connection_state_events() {
     let source = include_str!("../src/ios/network.m");
     let body =
-        source_between(source, "_connection = connection;", "nw_connection_start(_connection);");
+        source_between(source, "nw_connection_set_queue(connection, self.queue);", "nw_connection_start(connection);");
 
     assert!(body.contains("NSUInteger attemptNumber = self.attempt;"));
     assert!(body.contains("strongSelf->_connection != connection"));
@@ -117,7 +117,7 @@ fn network_bridge_real_state_handler_treats_invalid_as_terminal() {
     let body = source_between(
         source,
         "nw_connection_set_state_changed_handler(",
-        "nw_connection_start(_connection);",
+        "nw_connection_start(connection);",
     );
     let invalid = body
         .find("case nw_connection_state_invalid:")
@@ -364,8 +364,8 @@ fn network_bridge_marks_only_terminal_connection_events_closed() {
     let source = include_str!("../src/ios/network.m");
     let state_body = source_between(
         source,
-        "switch (state)",
-        "nw_connection_start(_connection);",
+        "nw_connection_set_state_changed_handler(",
+        "nw_connection_start(connection);",
     );
     let failure_body = source_between(
         source,

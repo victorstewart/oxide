@@ -520,6 +520,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 @property(nonatomic, strong, readonly) dispatch_semaphore_t readySignal;
 @property(nonatomic, strong, readonly) dispatch_semaphore_t receiveSignal;
 @property(nonatomic, assign) NSUInteger attempt;
+// A QUIC try and the TCP try next to it are one round.
+@property(nonatomic, assign) NSUInteger failedRounds;
 @property(nonatomic, assign) BOOL closed;
 @property(nonatomic, assign) BOOL currentFallback;
 @property(nonatomic, assign) NSUInteger fallbackTimer;
@@ -896,7 +898,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       // QUIC is still trying, so only TCP starts over.
       nw_connection_cancel(_rival);
       _rival = NULL;
-      if (self.attempt < self.retryPolicy.max_attempts)
+      self.failedRounds += 1;
+      if (self.failedRounds < self.retryPolicy.max_attempts)
       {
          [self armTcpRivalAfter:[self retryDelayMs]];
       }
@@ -1141,7 +1144,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       return;
    }
 
-   BOOL canRetry = self.attempt < self.retryPolicy.max_attempts;
+   BOOL canRetry = self.failedRounds + 1 < self.retryPolicy.max_attempts;
    BOOL connectFailed = !self.ready;
    BOOL forceTcpTls = self.quicConfig.force_tcp_tls;
    if (forceTcpTls && _tlsParameters != NULL && canRetry && connectFailed)
@@ -1188,7 +1191,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
 - (uint64_t)retryDelayMs
 {
-   uint64_t exponent = (uint64_t)pow(2.0, (double)(self.attempt - 1));
+   uint64_t exponent = (uint64_t)pow(2.0, (double)(self.failedRounds - 1));
    uint64_t delay_ms = self.retryPolicy.initial_backoff_ms * exponent;
    if (delay_ms > self.retryPolicy.max_backoff_ms)
    {
@@ -1205,6 +1208,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       return;
    }
 
+   self.failedRounds += 1;
    uint64_t delay_ms = [self retryDelayMs];
    dispatch_time_t deadline = dispatch_time(
        DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC));
