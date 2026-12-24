@@ -116,6 +116,8 @@ static const uint64_t kOxideMaxQuicProbeDelayMs = 600000;
 static const uint64_t kOxideQuicProbeTimeoutMs = 5000;
 // TCP is only given up for QUIC after this long without traffic.
 static const uint64_t kOxideIdleBeforeMoveMs = 3000;
+// By then the application has given up on a request without an answer.
+static const uint64_t kOxideUnansweredBeforeMoveMs = 30000;
 // A frame of this size is an acknowledgement and gets no answer.
 static const size_t kOxideAckFrameBytes = 16;
 
@@ -1085,7 +1087,10 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 {
    uint64_t idleNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) - self.lastTrafficNs;
    uint64_t neededNs = kOxideIdleBeforeMoveMs * NSEC_PER_MSEC;
-   if (!self.awaitingAnswer && idleNs >= neededNs &&
+   uint64_t quietNs = self.awaitingAnswer
+                          ? kOxideUnansweredBeforeMoveMs * NSEC_PER_MSEC
+                          : neededNs;
+   if (idleNs >= quietNs &&
        self.incomingBytes.length == 0 && self.receiveBuffer.count == 0)
    {
       [self closeOnQueue];
