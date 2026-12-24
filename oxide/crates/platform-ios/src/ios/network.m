@@ -96,9 +96,100 @@ static dispatch_time_t dispatch_deadline_for_remaining(uint64_t remainingNs)
    return dispatch_time(DISPATCH_TIME_NOW, deltaNs);
 }
 
-// Some networks drop UDP without an error, and Network.framework then stays in
-// preparing. After this long without an answer, TCP starts instead.
-static const int64_t kOxideQuicFallbackDelayMs = 3000;
+// QUIC gets this long alone before TCP starts next to it. Both then run, and the
+// first one ready carries the connection, so a network that drops UDP costs the
+// head start and not a timeout.
+static const uint64_t kOxideQuicHeadStartMs = 250;
+// Where QUIC worked before, silence is more likely a slow answer than a block.
+static const uint64_t kOxideQuicMaxHeadStartMs = 1000;
+// Where TCP won last time both start almost together. QUIC is still tried and
+// still wins if it works, because it needs one round trip less.
+static const uint64_t kOxideQuicShortHeadStartMs = 50;
+static const NSUInteger kOxideMaxKnownNetworks = 32;
+
+// Names the network by its interface and routers. A clash between two networks
+// only changes how soon TCP starts.
+static NSString *network_name(nw_connection_t connection)
+{
+   nw_path_t path = nw_connection_copy_current_path(connection);
+   if (path == NULL)
+   {
+      return nil;
+   }
+   NSMutableString *name = [NSMutableString string];
+   nw_path_enumerate_interfaces(path, ^bool(nw_interface_t interface) {
+      [name appendFormat:@"%s", nw_interface_get_name(interface)];
+      return false;
+   });
+   nw_path_enumerate_gateways(path, ^bool(nw_endpoint_t gateway) {
+      if (nw_endpoint_get_type(gateway) == nw_endpoint_type_address)
+      {
+         char *address = nw_endpoint_copy_address_string(gateway);
+         if (address != NULL)
+         {
+            [name appendFormat:@" %s", address];
+            free(address);
+         }
+      }
+      return true;
+   });
+   return name.length > 0 ? name : nil;
+}
+
+// The time QUIC last took to connect on each network, or 0 where TCP won.
+static NSMutableDictionary<NSString *, NSNumber *> *quic_connect_times(void)
+{
+   static NSMutableDictionary<NSString *, NSNumber *> *times;
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      times = [NSMutableDictionary dictionary];
+   });
+   return times;
+}
+
+static void remember_quic_connect_time(nw_connection_t connection,
+                                       uint64_t elapsedMs)
+{
+   NSString *name = network_name(connection);
+   if (name == nil)
+   {
+      return;
+   }
+   NSMutableDictionary<NSString *, NSNumber *> *times = quic_connect_times();
+   @synchronized(times)
+   {
+      if (times[name] == nil && times.count >= kOxideMaxKnownNetworks)
+      {
+         [times removeAllObjects];
+      }
+      times[name] = @(elapsedMs);
+   }
+}
+
+static uint64_t quic_head_start_ms(nw_connection_t connection)
+{
+   NSString *name = network_name(connection);
+   NSNumber *known = nil;
+   if (name != nil)
+   {
+      NSMutableDictionary<NSString *, NSNumber *> *times = quic_connect_times();
+      @synchronized(times)
+      {
+         known = times[name];
+      }
+   }
+   if (known == nil)
+   {
+      return kOxideQuicHeadStartMs;
+   }
+   uint64_t elapsedMs = known.unsignedLongLongValue;
+   if (elapsedMs == 0)
+   {
+      return kOxideQuicShortHeadStartMs;
+   }
+   return MIN(kOxideQuicMaxHeadStartMs,
+              MAX(kOxideQuicHeadStartMs, elapsedMs * 2));
+}
 
 static NSString *network_transport_name(BOOL fallback)
 {
@@ -382,6 +473,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 @interface OxideQuicConnection : NSObject
 {
    nw_connection_t _connection;
+   // TCP racing a QUIC attempt that has not answered yet.
+   nw_connection_t _rival;
    nw_parameters_t _quicParameters;
    nw_parameters_t _tlsParameters;
    OxideQuicReceiveWaker _receiveWaker;
@@ -429,7 +522,14 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
               terminal:(BOOL)terminalEvent;
 - (void)scheduleRetryWithParameters:(nw_parameters_t)parameters
                             fallback:(BOOL)fallback;
-- (void)armQuicFallback;
+- (nw_connection_t)openConnectionWithParameters:(nw_parameters_t)parameters
+                                       fallback:(BOOL)fallback;
+- (BOOL)hasNoNetwork;
+- (void)armTcpRivalAfter:(uint64_t)delayMs;
+- (void)startTcpRival;
+- (void)promoteTcpRival;
+- (void)tcpRivalChangedState:(nw_connection_state_t)state;
+- (uint64_t)retryDelayMs;
 - (void)configureReadyKeepalive;
 - (void)startReceiveLoop;
 - (void)drainIncomingBytes;
@@ -572,26 +672,35 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       nw_connection_cancel(_connection);
       _connection = NULL;
    }
-   self.state = nw_connection_state_invalid;
+   if (_rival != NULL)
+   {
+      nw_connection_cancel(_rival);
+      _rival = NULL;
+   }
+   self.currentFallback = fallback;
+   _connection = [self openConnectionWithParameters:parameters fallback:fallback];
+   self.state = _connection == NULL ? nw_connection_state_invalid
+                                    : nw_connection_state_preparing;
+}
 
+- (nw_connection_t)openConnectionWithParameters:(nw_parameters_t)parameters
+                                       fallback:(BOOL)fallback
+{
    const char *hostCString = self.host.UTF8String;
    char portCString[8] = {0};
    snprintf(portCString, sizeof(portCString), "%u", self.port);
    nw_endpoint_t endpoint = nw_endpoint_create_host(hostCString, portCString);
    if (endpoint == NULL)
    {
-      return;
+      return NULL;
    }
 
    nw_connection_t connection = nw_connection_create(endpoint, parameters);
    if (connection == NULL)
    {
-      return;
+      return NULL;
    }
-   _connection = connection;
-   self.state = nw_connection_state_preparing;
-   self.currentFallback = fallback;
-   nw_connection_set_queue(_connection, self.queue);
+   nw_connection_set_queue(connection, self.queue);
    NSUInteger attemptNumber = self.attempt;
    if (network_debug_enabled())
    {
@@ -603,17 +712,17 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
    __weak typeof(self) weakSelf = self;
    nw_connection_set_state_changed_handler(
-       _connection, ^(nw_connection_state_t state, nw_error_t error) {
+       connection, ^(nw_connection_state_t state, nw_error_t error) {
          __strong typeof(self) strongSelf = weakSelf;
          if (!strongSelf)
          {
             return;
          }
-         if (strongSelf->_connection != connection)
+         if (strongSelf->_connection != connection &&
+             strongSelf->_rival != connection)
          {
             return;
          }
-         strongSelf.state = state;
          if (network_debug_enabled())
          {
             NSLog(@"Oxide network state transport=%@ endpoint=%@:%u "
@@ -622,6 +731,12 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                   strongSelf.port, (unsigned long)attemptNumber,
                   network_state_name(state), error);
          }
+         if (strongSelf->_rival == connection)
+         {
+            [strongSelf tcpRivalChangedState:state];
+            return;
+         }
+         strongSelf.state = state;
          switch (state)
          {
          case nw_connection_state_ready:
@@ -635,7 +750,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                               terminal:YES];
             break;
          case nw_connection_state_preparing:
-            [strongSelf armQuicFallback];
+            [strongSelf armTcpRivalAfter:quic_head_start_ms(connection)];
             break;
          case nw_connection_state_waiting:
             [strongSelf handleFailure:error
@@ -647,14 +762,22 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
          }
        });
 
-   nw_connection_start(_connection);
+   nw_connection_start(connection);
+   return connection;
 }
 
-- (void)armQuicFallback
+- (BOOL)hasNoNetwork
+{
+   nw_path_t path = nw_connection_copy_current_path(_connection);
+   return path != NULL && nw_path_get_status(path) == nw_path_status_unsatisfied;
+}
+
+- (void)armTcpRivalAfter:(uint64_t)delayMs
 {
    self.fallbackTimer += 1;
    if (self.currentFallback || !self.quicConfig.allow_fallback ||
-       _tlsParameters == NULL || self.ready || self.closed)
+       _tlsParameters == NULL || _connection == NULL || _rival != NULL ||
+       self.ready || self.closed)
    {
       return;
    }
@@ -662,8 +785,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    NSUInteger expectedTimer = self.fallbackTimer;
    __weak typeof(self) weakSelf = self;
    dispatch_after(
-       dispatch_time(DISPATCH_TIME_NOW,
-                     kOxideQuicFallbackDelayMs * (int64_t)NSEC_PER_MSEC),
+       dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
        self.queue, ^{
          __strong typeof(self) strongSelf = weakSelf;
          if (!strongSelf || strongSelf.closed || strongSelf.ready ||
@@ -671,9 +793,59 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
          {
             return;
          }
-         [strongSelf startAttemptWithParameters:strongSelf->_tlsParameters
-                                       fallback:YES];
+         [strongSelf startTcpRival];
        });
+}
+
+- (void)startTcpRival
+{
+   // Without a network QUIC goes back to preparing once there is one, which
+   // arms this again.
+   if (_connection == NULL || _rival != NULL || [self hasNoNetwork])
+   {
+      return;
+   }
+   self.attempt += 1;
+   _metrics.attempts = (uint32_t)self.attempt;
+   _rival = [self openConnectionWithParameters:_tlsParameters fallback:YES];
+}
+
+- (void)promoteTcpRival
+{
+   nw_connection_cancel(_connection);
+   _connection = _rival;
+   _rival = NULL;
+   self.fallbackTimer += 1;
+   self.currentFallback = YES;
+   self.fallbackUsed = YES;
+   _metrics.fallback_used = true;
+}
+
+- (void)tcpRivalChangedState:(nw_connection_state_t)state
+{
+   switch (state)
+   {
+   case nw_connection_state_ready:
+      remember_quic_connect_time(_rival, 0);
+      [self promoteTcpRival];
+      self.state = state;
+      [self handleReady];
+      break;
+   case nw_connection_state_invalid:
+   case nw_connection_state_waiting:
+   case nw_connection_state_failed:
+   case nw_connection_state_cancelled:
+      // QUIC is still trying, so only TCP starts over.
+      nw_connection_cancel(_rival);
+      _rival = NULL;
+      if (self.attempt < self.retryPolicy.max_attempts)
+      {
+         [self armTcpRivalAfter:[self retryDelayMs]];
+      }
+      break;
+   default:
+      break;
+   }
 }
 
 - (void)handleReady
@@ -688,6 +860,17 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    _metrics.handshake_ms = (uint64_t)(elapsed * 1000.0);
    _metrics.resume_ms = 0;
    self.ready = YES;
+   if (_rival != NULL)
+   {
+      nw_connection_cancel(_rival);
+      _rival = NULL;
+   }
+   self.fallbackUsed = self.currentFallback;
+   _metrics.fallback_used = self.currentFallback;
+   if (!self.currentFallback)
+   {
+      remember_quic_connect_time(_connection, MAX(_metrics.handshake_ms, 1));
+   }
    dispatch_semaphore_signal(self.readySignal);
    [self configureReadyKeepalive];
    [self startReceiveLoop];
@@ -725,15 +908,12 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    }
 
    self.fallbackTimer += 1;
-   if (!attemptedFallback && !terminalEvent && !self.ready && _connection != NULL)
+   if (!attemptedFallback && !terminalEvent && !self.ready &&
+       _connection != NULL && [self hasNoNetwork])
    {
       // Having no network says nothing about QUIC. Network.framework connects
       // this same attempt once there is one.
-      nw_path_t path = nw_connection_copy_current_path(_connection);
-      if (path != NULL && nw_path_get_status(path) == nw_path_status_unsatisfied)
-      {
-         return;
-      }
+      return;
    }
 
    BOOL canRetry = self.attempt < self.retryPolicy.max_attempts;
@@ -748,7 +928,15 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    if (!attemptedFallback && connectFailed && self.quicConfig.allow_fallback &&
        _tlsParameters != NULL)
    {
-      [self scheduleRetryWithParameters:_tlsParameters fallback:YES];
+      if (_rival != NULL)
+      {
+         [self promoteTcpRival];
+         self.state = nw_connection_state_preparing;
+      }
+      else
+      {
+         [self startAttemptWithParameters:_tlsParameters fallback:YES];
+      }
       return;
    }
 
@@ -773,6 +961,17 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    dispatch_semaphore_signal(self.receiveSignal);
 }
 
+- (uint64_t)retryDelayMs
+{
+   uint64_t exponent = (uint64_t)pow(2.0, (double)(self.attempt - 1));
+   uint64_t delay_ms = self.retryPolicy.initial_backoff_ms * exponent;
+   if (delay_ms > self.retryPolicy.max_backoff_ms)
+   {
+      delay_ms = self.retryPolicy.max_backoff_ms;
+   }
+   return delay_ms;
+}
+
 - (void)scheduleRetryWithParameters:(nw_parameters_t)parameters
                             fallback:(BOOL)fallback
 {
@@ -781,12 +980,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       return;
    }
 
-   uint64_t exponent = (uint64_t)pow(2.0, (double)(self.attempt - 1));
-   uint64_t delay_ms = self.retryPolicy.initial_backoff_ms * exponent;
-   if (delay_ms > self.retryPolicy.max_backoff_ms)
-   {
-      delay_ms = self.retryPolicy.max_backoff_ms;
-   }
+   uint64_t delay_ms = [self retryDelayMs];
    dispatch_time_t deadline = dispatch_time(
        DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC));
    NSUInteger expectedAttempt = self.attempt;
@@ -1206,6 +1400,11 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    {
       nw_connection_cancel(_connection);
       _connection = NULL;
+   }
+   if (_rival != NULL)
+   {
+      nw_connection_cancel(_rival);
+      _rival = NULL;
    }
    dispatch_semaphore_signal(_readySignal);
    [self signalReceiveOnQueue];
