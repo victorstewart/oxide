@@ -96,6 +96,10 @@ static dispatch_time_t dispatch_deadline_for_remaining(uint64_t remainingNs)
    return dispatch_time(DISPATCH_TIME_NOW, deltaNs);
 }
 
+// Some networks drop UDP without an error, and Network.framework then stays in
+// preparing. After this long without an answer, TCP starts instead.
+static const int64_t kOxideQuicFallbackDelayMs = 3000;
+
 static NSString *network_transport_name(BOOL fallback)
 {
    return fallback ? @"tcp_tls" : @"quic";
@@ -396,6 +400,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 @property(nonatomic, assign) NSUInteger attempt;
 @property(nonatomic, assign) BOOL closed;
 @property(nonatomic, assign) BOOL currentFallback;
+@property(nonatomic, assign) NSUInteger fallbackTimer;
 @property(nonatomic, copy) NSString *host;
 @property(nonatomic, assign) uint16_t port;
 @property(nonatomic, strong) NSDate *handshakeStart;
@@ -424,6 +429,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
               terminal:(BOOL)terminalEvent;
 - (void)scheduleRetryWithParameters:(nw_parameters_t)parameters
                             fallback:(BOOL)fallback;
+- (void)armQuicFallback;
 - (void)configureReadyKeepalive;
 - (void)startReceiveLoop;
 - (void)drainIncomingBytes;
@@ -553,6 +559,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
    self.handshakeStart = [NSDate date];
    self.attempt += 1;
+   self.fallbackTimer += 1;
    _metrics.attempts = (uint32_t)self.attempt;
    if (fallback)
    {
@@ -627,6 +634,9 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                               fallback:fallback
                               terminal:YES];
             break;
+         case nw_connection_state_preparing:
+            [strongSelf armQuicFallback];
+            break;
          case nw_connection_state_waiting:
             [strongSelf handleFailure:error
                               fallback:fallback
@@ -638,6 +648,32 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
        });
 
    nw_connection_start(_connection);
+}
+
+- (void)armQuicFallback
+{
+   self.fallbackTimer += 1;
+   if (self.currentFallback || !self.quicConfig.allow_fallback ||
+       _tlsParameters == NULL || self.ready || self.closed)
+   {
+      return;
+   }
+
+   NSUInteger expectedTimer = self.fallbackTimer;
+   __weak typeof(self) weakSelf = self;
+   dispatch_after(
+       dispatch_time(DISPATCH_TIME_NOW,
+                     kOxideQuicFallbackDelayMs * (int64_t)NSEC_PER_MSEC),
+       self.queue, ^{
+         __strong typeof(self) strongSelf = weakSelf;
+         if (!strongSelf || strongSelf.closed || strongSelf.ready ||
+             strongSelf.fallbackTimer != expectedTimer)
+         {
+            return;
+         }
+         [strongSelf startAttemptWithParameters:strongSelf->_tlsParameters
+                                       fallback:YES];
+       });
 }
 
 - (void)handleReady
@@ -686,6 +722,18 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    if (self.closed)
    {
       return;
+   }
+
+   self.fallbackTimer += 1;
+   if (!attemptedFallback && !terminalEvent && !self.ready && _connection != NULL)
+   {
+      // Having no network says nothing about QUIC. Network.framework connects
+      // this same attempt once there is one.
+      nw_path_t path = nw_connection_copy_current_path(_connection);
+      if (path != NULL && nw_path_get_status(path) == nw_path_status_unsatisfied)
+      {
+         return;
+      }
    }
 
    BOOL canRetry = self.attempt < self.retryPolicy.max_attempts;
