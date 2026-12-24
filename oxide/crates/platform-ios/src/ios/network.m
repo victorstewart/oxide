@@ -106,12 +106,23 @@ static const uint64_t kOxideQuicMaxHeadStartMs = 1000;
 // still wins if it works, because it needs one round trip less.
 static const uint64_t kOxideQuicShortHeadStartMs = 50;
 static const NSUInteger kOxideMaxKnownNetworks = 32;
+// A QUIC connection that moved to another network and then answers nothing for
+// this long is dropped, since the new network may block UDP.
+static const uint64_t kOxideMovedSilenceMs = 1000;
+// While on TCP, QUIC is tried again in the background after this long, then
+// after twice as long each time.
+static const uint64_t kOxideQuicProbeDelayMs = 30000;
+static const uint64_t kOxideMaxQuicProbeDelayMs = 600000;
+static const uint64_t kOxideQuicProbeTimeoutMs = 5000;
+// TCP is only given up for QUIC after this long without traffic.
+static const uint64_t kOxideIdleBeforeMoveMs = 3000;
+// A frame of this size is an acknowledgement and gets no answer.
+static const size_t kOxideAckFrameBytes = 16;
 
 // Names the network by its interface and routers. A clash between two networks
 // only changes how soon TCP starts.
-static NSString *network_name(nw_connection_t connection)
+static NSString *network_name(nw_path_t path)
 {
-   nw_path_t path = nw_connection_copy_current_path(connection);
    if (path == NULL)
    {
       return nil;
@@ -150,7 +161,8 @@ static NSMutableDictionary<NSString *, NSNumber *> *quic_connect_times(void)
 static void remember_quic_connect_time(nw_connection_t connection,
                                        uint64_t elapsedMs)
 {
-   NSString *name = network_name(connection);
+   NSString *name =
+       network_name(nw_connection_copy_current_path(connection));
    if (name == nil)
    {
       return;
@@ -166,9 +178,24 @@ static void remember_quic_connect_time(nw_connection_t connection,
    }
 }
 
+// Shared by all connections, so a network where QUIC keeps failing after it
+// connects is not tried ever more often.
+static uint64_t next_quic_probe_delay_ms(BOOL quicConnected)
+{
+   static uint64_t delayMs = 0;
+   NSMutableDictionary<NSString *, NSNumber *> *times = quic_connect_times();
+   @synchronized(times)
+   {
+      uint64_t current = MAX(delayMs, kOxideQuicProbeDelayMs);
+      delayMs = quicConnected ? 0 : MIN(kOxideMaxQuicProbeDelayMs, current * 2);
+      return current;
+   }
+}
+
 static uint64_t quic_head_start_ms(nw_connection_t connection)
 {
-   NSString *name = network_name(connection);
+   NSString *name =
+       network_name(nw_connection_copy_current_path(connection));
    NSNumber *known = nil;
    if (name != nil)
    {
@@ -475,6 +502,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    nw_connection_t _connection;
    // TCP racing a QUIC attempt that has not answered yet.
    nw_connection_t _rival;
+   // QUIC tried again in the background while TCP carries the traffic.
+   nw_connection_t _probe;
    nw_parameters_t _quicParameters;
    nw_parameters_t _tlsParameters;
    OxideQuicReceiveWaker _receiveWaker;
@@ -494,6 +523,12 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 @property(nonatomic, assign) BOOL closed;
 @property(nonatomic, assign) BOOL currentFallback;
 @property(nonatomic, assign) NSUInteger fallbackTimer;
+@property(nonatomic, copy) NSString *networkName;
+@property(nonatomic, assign) BOOL movedNetwork;
+@property(nonatomic, assign) BOOL checkingMove;
+@property(nonatomic, assign) BOOL awaitingAnswer;
+@property(nonatomic, assign) NSUInteger receiveCount;
+@property(nonatomic, assign) uint64_t lastTrafficNs;
 @property(nonatomic, copy) NSString *host;
 @property(nonatomic, assign) uint16_t port;
 @property(nonatomic, strong) NSDate *handshakeStart;
@@ -530,6 +565,14 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 - (void)promoteTcpRival;
 - (void)tcpRivalChangedState:(nw_connection_state_t)state;
 - (uint64_t)retryDelayMs;
+- (void)noteSentBytes:(size_t)len;
+- (void)networkChangedTo:(NSString *)name;
+- (void)checkMovedConnection;
+- (void)cancelProbe;
+- (void)scheduleQuicProbe;
+- (void)startQuicProbe;
+- (void)quicProbeChangedState:(nw_connection_state_t)state;
+- (void)moveToQuicWhenIdle;
 - (void)configureReadyKeepalive;
 - (void)startReceiveLoop;
 - (void)drainIncomingBytes;
@@ -677,6 +720,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       nw_connection_cancel(_rival);
       _rival = NULL;
    }
+   [self cancelProbe];
    self.currentFallback = fallback;
    _connection = [self openConnectionWithParameters:parameters fallback:fallback];
    self.state = _connection == NULL ? nw_connection_state_invalid
@@ -719,7 +763,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
             return;
          }
          if (strongSelf->_connection != connection &&
-             strongSelf->_rival != connection)
+             strongSelf->_rival != connection &&
+             strongSelf->_probe != connection)
          {
             return;
          }
@@ -730,6 +775,11 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                   network_transport_name(fallback), strongSelf.host,
                   strongSelf.port, (unsigned long)attemptNumber,
                   network_state_name(state), error);
+         }
+         if (strongSelf->_probe == connection)
+         {
+            [strongSelf quicProbeChangedState:state];
+            return;
          }
          if (strongSelf->_rival == connection)
          {
@@ -762,6 +812,14 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
          }
        });
 
+   nw_connection_set_path_changed_handler(connection, ^(nw_path_t path) {
+      __strong typeof(self) strongSelf = weakSelf;
+      if (strongSelf && strongSelf->_connection == connection &&
+          strongSelf.ready)
+      {
+         [strongSelf networkChangedTo:network_name(path)];
+      }
+   });
    nw_connection_start(connection);
    return connection;
 }
@@ -867,6 +925,9 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    }
    self.fallbackUsed = self.currentFallback;
    _metrics.fallback_used = self.currentFallback;
+   self.networkName =
+       network_name(nw_connection_copy_current_path(_connection));
+   self.lastTrafficNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
    if (!self.currentFallback)
    {
       remember_quic_connect_time(_connection, MAX(_metrics.handshake_ms, 1));
@@ -874,6 +935,170 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    dispatch_semaphore_signal(self.readySignal);
    [self configureReadyKeepalive];
    [self startReceiveLoop];
+   if (self.currentFallback)
+   {
+      [self scheduleQuicProbe];
+   }
+   else
+   {
+      next_quic_probe_delay_ms(YES);
+   }
+}
+
+- (void)noteSentBytes:(size_t)len
+{
+   self.lastTrafficNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+   if (len > kOxideAckFrameBytes)
+   {
+      self.awaitingAnswer = YES;
+      [self checkMovedConnection];
+   }
+}
+
+- (void)networkChangedTo:(NSString *)name
+{
+   if (name == nil || [name isEqualToString:self.networkName])
+   {
+      return;
+   }
+   self.networkName = name;
+   self.movedNetwork = YES;
+   [self checkMovedConnection];
+}
+
+- (void)checkMovedConnection
+{
+   if (!self.movedNetwork || !self.awaitingAnswer || self.checkingMove ||
+       self.currentFallback)
+   {
+      return;
+   }
+   self.checkingMove = YES;
+   NSUInteger expectedCount = self.receiveCount;
+   NSString *name = self.networkName;
+   __weak typeof(self) weakSelf = self;
+   dispatch_after(
+       dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(kOxideMovedSilenceMs * NSEC_PER_MSEC)),
+       self.queue, ^{
+         __strong typeof(self) strongSelf = weakSelf;
+         if (!strongSelf || !strongSelf.ready)
+         {
+            return;
+         }
+         strongSelf.checkingMove = NO;
+         if (![name isEqualToString:strongSelf.networkName])
+         {
+            [strongSelf checkMovedConnection];
+            return;
+         }
+         if (strongSelf.receiveCount != expectedCount)
+         {
+            strongSelf.movedNetwork = NO;
+            return;
+         }
+         [strongSelf closeOnQueue];
+       });
+}
+
+- (void)cancelProbe
+{
+   if (_probe != NULL)
+   {
+      nw_connection_cancel(_probe);
+      _probe = NULL;
+   }
+}
+
+- (void)scheduleQuicProbe
+{
+   if (!self.currentFallback || !self.quicConfig.allow_fallback ||
+       self.quicConfig.force_tcp_tls)
+   {
+      return;
+   }
+   nw_connection_t connection = _connection;
+   __weak typeof(self) weakSelf = self;
+   dispatch_after(
+       dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next_quic_probe_delay_ms(NO) *
+                                                  NSEC_PER_MSEC)),
+       self.queue, ^{
+         __strong typeof(self) strongSelf = weakSelf;
+         if (strongSelf && strongSelf.ready &&
+             strongSelf->_connection == connection)
+         {
+            [strongSelf startQuicProbe];
+         }
+       });
+}
+
+- (void)startQuicProbe
+{
+   _probe = [self openConnectionWithParameters:_quicParameters fallback:NO];
+   nw_connection_t probe = _probe;
+   if (probe == NULL)
+   {
+      return;
+   }
+   __weak typeof(self) weakSelf = self;
+   dispatch_after(
+       dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(kOxideQuicProbeTimeoutMs * NSEC_PER_MSEC)),
+       self.queue, ^{
+         __strong typeof(self) strongSelf = weakSelf;
+         if (strongSelf && strongSelf->_probe == probe)
+         {
+            [strongSelf cancelProbe];
+            [strongSelf scheduleQuicProbe];
+         }
+       });
+}
+
+- (void)quicProbeChangedState:(nw_connection_state_t)state
+{
+   switch (state)
+   {
+   case nw_connection_state_ready:
+      // The next connection gives QUIC its head start back.
+      remember_quic_connect_time(_probe, 1);
+      [self cancelProbe];
+      [self moveToQuicWhenIdle];
+      break;
+   case nw_connection_state_invalid:
+   case nw_connection_state_waiting:
+   case nw_connection_state_failed:
+   case nw_connection_state_cancelled:
+      [self cancelProbe];
+      [self scheduleQuicProbe];
+      break;
+   default:
+      break;
+   }
+}
+
+// The application signs on over a new connection when this one closes, so it
+// closes only between requests.
+- (void)moveToQuicWhenIdle
+{
+   uint64_t idleNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) - self.lastTrafficNs;
+   uint64_t neededNs = kOxideIdleBeforeMoveMs * NSEC_PER_MSEC;
+   if (!self.awaitingAnswer && idleNs >= neededNs &&
+       self.incomingBytes.length == 0 && self.receiveBuffer.count == 0)
+   {
+      [self closeOnQueue];
+      return;
+   }
+   nw_connection_t connection = _connection;
+   __weak typeof(self) weakSelf = self;
+   dispatch_after(
+       dispatch_time(DISPATCH_TIME_NOW, (int64_t)neededNs), self.queue, ^{
+         __strong typeof(self) strongSelf = weakSelf;
+         if (strongSelf && strongSelf.ready &&
+             strongSelf->_connection == connection)
+         {
+            [strongSelf moveToQuicWhenIdle];
+         }
+       });
 }
 
 - (void)configureReadyKeepalive
@@ -1131,6 +1356,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
      sendConnection = self->_connection;
      started = YES;
+     [self noteSentBytes:len];
      nw_connection_send(
          sendConnection, content, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
          ^(nw_error_t error) {
@@ -1262,6 +1488,9 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
          if (content != NULL)
          {
+            strongSelf.receiveCount += 1;
+            strongSelf.awaitingAnswer = NO;
+            strongSelf.lastTrafficNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
             dispatch_data_apply(
                 content, ^bool(dispatch_data_t region, size_t offset,
                                const void *buffer, size_t size) {
@@ -1406,6 +1635,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       nw_connection_cancel(_rival);
       _rival = NULL;
    }
+   [self cancelProbe];
    dispatch_semaphore_signal(_readySignal);
    [self signalReceiveOnQueue];
 }
