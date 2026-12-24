@@ -116,11 +116,20 @@ static const uint64_t kOxideMaxQuicProbeDelayMs = 600000;
 static const uint64_t kOxideQuicProbeTimeoutMs = 5000;
 // TCP is only given up for QUIC after this long without traffic.
 static const uint64_t kOxideIdleBeforeMoveMs = 3000;
-// An answer this late is treated as lost. The application has no timeout of its
-// own, so closing here is what lets it reconnect.
-static const uint64_t kOxideUnansweredBeforeMoveMs = 30000;
-// A frame of this size is an acknowledgement and gets no answer.
+// The server answers or gives up within 30 s. A request open for longer than
+// this no longer holds the connection.
+static const uint64_t kOxideUnansweredBeforeMoveMs = 35000;
+static const NSUInteger kOxideOpenRequestsBeforeSweep = 256;
+// A frame of this size is an acknowledgement and gets no answer. It is also the
+// size of the header, whose last eight bytes hold the message ID.
 static const size_t kOxideAckFrameBytes = 16;
+
+static NSNumber *frame_message_id(const uint8_t *frame)
+{
+   uint64_t messageID = 0;
+   memcpy(&messageID, frame + 8, sizeof(messageID));
+   return @(messageID);
+}
 
 // Names the network by its interface and routers. A clash between two networks
 // only changes how soon TCP starts.
@@ -532,6 +541,9 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 @property(nonatomic, assign) BOOL movedNetwork;
 @property(nonatomic, assign) BOOL checkingMove;
 @property(nonatomic, assign) BOOL awaitingAnswer;
+// On TCP, when each request without an answer was sent, by message ID.
+@property(nonatomic, strong)
+    NSMutableDictionary<NSNumber *, NSNumber *> *openRequests;
 @property(nonatomic, assign) NSUInteger receiveCount;
 @property(nonatomic, assign) uint64_t lastTrafficNs;
 @property(nonatomic, copy) NSString *host;
@@ -570,7 +582,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 - (void)promoteTcpRival;
 - (void)tcpRivalChangedState:(nw_connection_state_t)state;
 - (uint64_t)retryDelayMs;
-- (void)noteSentBytes:(size_t)len;
+- (BOOL)hasOpenRequest;
+- (void)noteSentFrame:(const uint8_t *)frame length:(size_t)len;
 - (void)networkChangedTo:(NSString *)name;
 - (void)checkMovedConnection;
 - (void)cancelProbe;
@@ -625,6 +638,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    _receiveBuffer = [[NSMutableArray alloc] init];
    _queuedReceiveBytes = 0;
    _incomingBytes = [[NSMutableData alloc] init];
+   _openRequests = [[NSMutableDictionary alloc] init];
    _ready = NO;
    _state = nw_connection_state_invalid;
    _readySignal = dispatch_semaphore_create(0);
@@ -704,6 +718,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    [self.receiveBuffer removeAllObjects];
    self.queuedReceiveBytes = 0;
    [self.incomingBytes setLength:0];
+   [self.openRequests removeAllObjects];
 
    self.handshakeStart = [NSDate date];
    self.attempt += 1;
@@ -951,11 +966,19 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    }
 }
 
-- (void)noteSentBytes:(size_t)len
+- (void)noteSentFrame:(const uint8_t *)frame length:(size_t)len
 {
    self.lastTrafficNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
    if (len > kOxideAckFrameBytes)
    {
+      if (self.currentFallback)
+      {
+         if (self.openRequests.count >= kOxideOpenRequestsBeforeSweep)
+         {
+            [self hasOpenRequest];
+         }
+         self.openRequests[frame_message_id(frame)] = @(self.lastTrafficNs);
+      }
       self.awaitingAnswer = YES;
       [self checkMovedConnection];
    }
@@ -1082,16 +1105,29 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    }
 }
 
+// Requests too old to still get an answer are forgotten.
+- (BOOL)hasOpenRequest
+{
+   uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+   NSSet<NSNumber *> *tooOld = [self.openRequests
+         keysOfEntriesPassingTest:^BOOL(NSNumber *messageID, NSNumber *sentNs,
+                                                      BOOL *stop) {
+            (void)messageID;
+            (void)stop;
+            return nowNs - sentNs.unsignedLongLongValue >=
+                     kOxideUnansweredBeforeMoveMs * NSEC_PER_MSEC;
+         }];
+   [self.openRequests removeObjectsForKeys:tooOld.allObjects];
+   return self.openRequests.count > 0;
+}
+
 // The application signs on over a new connection when this one closes, so it
 // closes only between requests.
 - (void)moveToQuicWhenIdle
 {
    uint64_t idleNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) - self.lastTrafficNs;
    uint64_t neededNs = kOxideIdleBeforeMoveMs * NSEC_PER_MSEC;
-   uint64_t quietNs = self.awaitingAnswer
-                          ? kOxideUnansweredBeforeMoveMs * NSEC_PER_MSEC
-                          : neededNs;
-   if (idleNs >= quietNs &&
+   if (idleNs >= neededNs && ![self hasOpenRequest] &&
        self.incomingBytes.length == 0 && self.receiveBuffer.count == 0)
    {
       [self closeOnQueue];
@@ -1366,7 +1402,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
      sendConnection = self->_connection;
      started = YES;
-     [self noteSentBytes:len];
+     [self noteSentFrame:data length:len];
      nw_connection_send(
          sendConnection, content, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
          ^(nw_error_t error) {
@@ -1587,6 +1623,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
           [self.incomingBytes subdataWithRange:NSMakeRange(0, frameLength)];
       _metrics.payload_bytes += frame.length;
       _metrics.total_bytes += frame.length;
+      [self.openRequests removeObjectForKey:frame_message_id(frame.bytes)];
       [self.receiveBuffer addObject:frame];
       self.queuedReceiveBytes += frame.length;
       if (network_debug_enabled())
