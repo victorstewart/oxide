@@ -25,18 +25,18 @@ Call flow:
   Builder methods that configure generic field behavior.
 - `TextFieldPolicy::{filter, max_length, lowercases, trim_on_blur, accepts_edit, accept_edit, filter_input, sanitize, sanitize_external_input}`
   Read and execute the configured policy.
-- `HorizontalShiftingText::{new, with_text, set_text, set, value, clear, apply_commit, focus, blur, blur_preserving_text, is_focused, text, display_text, shift_distance, animation_duration_ms, advance, pause, resume, reset, caret_index, set_caret_index, move_caret_left, move_caret_right, text_before_caret, display_text_before_caret, offset, fail_with_message, clear_fail, is_in_fail_mode, can_interact, fail_offset_px, fail_duration_ms, validation}`
+- `HorizontalShiftingText::{new, with_text, set_text, set, value, clear, apply_commit, focus, blur, blur_preserving_text, is_focused, text, display_text, advance, caret_index, set_caret_index, move_caret_left, move_caret_right, text_before_caret, display_text_before_caret, scroll_to_caret, scroll, fail_with_message, clear_fail, end_fail, fail_next_visual_delay_ms, is_in_fail_mode, can_interact, fail_offset_px, fail_duration_ms, validation}`
   Generic caret-aware shifting input state with fail/restore handling.
 - `EditableText::{new, policy, set, append, pop_last, apply_commit, value, clear}`
   Lightweight non-animated editable text state using the same policy contract.
-- `SecureText::{new, from_horizontal_shifting_text, masked, display_text, display_text_before_caret, value, set, append, apply_commit, focus, blur, is_focused, advance, secure_now, reveal_active, fail_with_message, clear_fail, is_in_fail_mode, can_interact, fail_offset_px, offset, caret_index, set_caret_index, move_caret_left, move_caret_right}`
+- `SecureText::{new, from_horizontal_shifting_text, masked, display_text, display_text_before_caret, value, set, append, apply_commit, focus, blur, is_focused, advance, secure_now, reveal_active, fail_with_message, clear_fail, end_fail, next_visual_delay_ms, is_in_fail_mode, can_interact, fail_offset_px, scroll_to_caret, scroll, caret_index, set_caret_index, move_caret_left, move_caret_right}`
   Secure-text adapter that layers timed reveal and masking on top of `HorizontalShiftingText`.
 - `draw_text_input_options_popover(encoder, text_atlas, device_scale, layout, style) -> bool`
   Encodes the popover chrome and one atlas-backed `GlyphRun` per visible option label. The atlas must already have an image handle; `false` means the atlas could not provide a complete label path and no bitmap-solid fallback is attempted.
 
 ## Logic narrative
 - `TextFieldPolicy` is the reusable contract between app taxonomy and generic edit engines. It owns filtering, lowercasing, UTF-8-safe truncation, blur trimming, and the special "first token only on external set" hook needed by legacy username fields.
-- `HorizontalShiftingText` owns the richer interactive state: caret position, deterministic horizontal offset animation, fail-state message swapping, and commit parsing for backspace and caret movement control characters.
+- `HorizontalShiftingText` owns the richer interactive state: caret position, the sideways scroll that keeps the caret of a text too long for its field in sight and otherwise rests, fail-state message swapping, and commit parsing for backspace and caret movement control characters.
 - `EditableText` is the small value-only path for places that need the same edit acceptance rules without animation or focus state.
 - `SecureText` wraps `HorizontalShiftingText` so secure entry reuses the same policy and caret engine while adding temporary reveal-after-edit and forced remasking on blur/failure.
 - This split keeps generic edit behavior in one crate while allowing apps to define their own field taxonomies and copy.

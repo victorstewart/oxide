@@ -5552,7 +5552,7 @@ fn authoring_text_fields_case(smoke: bool) -> PerfCaseResult {
             let _ = editable.pop_last();
 
             let mut shifting =
-                ui::HorizontalShiftingText::new(bio_policy.clone(), 32.0, 1_200)
+                ui::HorizontalShiftingText::new(bio_policy.clone())
                     .with_text("Victor");
             shifting.focus();
             shifting.move_caret_left();

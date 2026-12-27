@@ -4,6 +4,7 @@ use crate::{
     text_boundary,
 };
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 use oxide_platform_api::TouchId;
 use oxide_renderer_api as gfx;
 
@@ -12,8 +13,6 @@ const FIELD_FAIL_DURATION_MS: u32 = 1_800;
 const FIELD_FAIL_SHAKE_DURATION_MS: u32 = 420;
 const FIELD_FAIL_SHAKE_AMPLITUDE_PX: f32 = 12.0;
 const FIELD_FAIL_SHAKE_CYCLES: f32 = 4.0;
-const SECURE_TEXT_DEFAULT_SHIFT_DISTANCE: f32 = 32.0;
-const SECURE_TEXT_DEFAULT_ANIMATION_DURATION_MS: u32 = 1_200;
 const SECURE_TEXT_REVEAL_DURATION_MS: u32 = 1_500;
 const TEXT_INPUT_OPTIONS_HEIGHT_PT: f32 = 30.0;
 const TEXT_INPUT_OPTIONS_ARROW_HEIGHT_PT: f32 = 6.0;
@@ -889,10 +888,9 @@ pub struct HorizontalShiftingText {
     policy: TextFieldPolicy,
     state: ShiftingTextInputState,
     caret_index: usize,
-    shift_distance: f32,
-    animation_duration_ms: u32,
-    elapsed_ms: u32,
-    paused: bool,
+    // The bits of an f32, a part of the field's width so that it holds while the field grows or
+    // shrinks. Drawing sets it, and an app may be shared between threads.
+    scroll: AtomicU32,
     fail_state: Option<FieldFailState>,
 }
 
@@ -902,10 +900,7 @@ impl core::fmt::Debug for HorizontalShiftingText {
             .field("policy", &self.policy)
             .field("text", &self.state.text)
             .field("caret_index", &self.caret_index)
-            .field("shift_distance", &self.shift_distance)
-            .field("animation_duration_ms", &self.animation_duration_ms)
-            .field("elapsed_ms", &self.elapsed_ms)
-            .field("paused", &self.paused)
+            .field("scroll", &self.scroll(1.0))
             .field("fail_state", &self.fail_state)
             .finish()
     }
@@ -929,10 +924,7 @@ impl Clone for HorizontalShiftingText {
             policy: self.policy.clone(),
             state,
             caret_index: self.caret_index.min(char_count(&self.state.text)),
-            shift_distance: self.shift_distance,
-            animation_duration_ms: self.animation_duration_ms,
-            elapsed_ms: self.elapsed_ms,
-            paused: self.paused,
+            scroll: AtomicU32::new(self.scroll.load(Ordering::Relaxed)),
             fail_state: self.fail_state.clone(),
         }
     }
@@ -940,15 +932,12 @@ impl Clone for HorizontalShiftingText {
 
 impl HorizontalShiftingText {
     #[must_use]
-    pub fn new(policy: TextFieldPolicy, shift_distance: f32, animation_duration_ms: u32) -> Self {
+    pub fn new(policy: TextFieldPolicy) -> Self {
         Self {
             policy,
             state: ShiftingTextInputState::default(),
             caret_index: 0,
-            shift_distance: shift_distance.max(0.0),
-            animation_duration_ms: animation_duration_ms.max(1),
-            elapsed_ms: 0,
-            paused: false,
+            scroll: AtomicU32::new(0),
             fail_state: None,
         }
     }
@@ -1132,16 +1121,6 @@ impl HorizontalShiftingText {
         self.fail_state.as_ref().map_or(self.text(), |state| state.message.as_str())
     }
 
-    #[must_use]
-    pub fn shift_distance(&self) -> f32 {
-        self.shift_distance
-    }
-
-    #[must_use]
-    pub fn animation_duration_ms(&self) -> u32 {
-        self.animation_duration_ms
-    }
-
     pub fn advance(&mut self, delta_ms: u32) {
         if delta_ms == 0 {
             return;
@@ -1149,25 +1128,7 @@ impl HorizontalShiftingText {
         if self.advance_fail_state(delta_ms) {
             return;
         }
-        if self.paused {
-            return;
-        }
-        let duration = self.animation_duration_ms.max(1);
-        let increment = delta_ms % duration;
-        self.elapsed_ms = (self.elapsed_ms + increment) % duration;
         self.state.tick();
-    }
-
-    pub fn pause(&mut self) {
-        self.paused = true;
-    }
-
-    pub fn resume(&mut self) {
-        self.paused = false;
-    }
-
-    pub fn reset(&mut self) {
-        self.elapsed_ms = 0;
     }
 
     #[must_use]
@@ -1212,18 +1173,31 @@ impl HorizontalShiftingText {
         self.fail_state.as_ref().map_or(self.text_before_caret(), |state| state.message.as_str())
     }
 
-    #[must_use]
-    pub fn offset(&self) -> f32 {
-        if self.is_in_fail_mode() {
-            return 0.0;
-        }
-        if self.shift_distance <= 0.0 {
-            return 0.0;
-        }
-        let duration = self.animation_duration_ms.max(1) as f32;
-        let progress = self.elapsed_ms as f32 / duration;
-        self.shift_distance * progress
-    }
+   /// How far to the left the text of the focused field is drawn. A text wider than the field
+   /// moves only as far as its caret needs to stay in sight, and rests until the caret moves.
+   pub fn scroll_to_caret(&self, caret_x: f32, text_width: f32, field_width: f32) -> f32
+   {
+      let overflow = text_width - field_width;
+      if !self.is_focused() || field_width <= 0.0 || overflow <= 0.0
+      {
+         self.scroll.store(0, Ordering::Relaxed);
+         return 0.0;
+      }
+      let scroll = self
+         .scroll(field_width)
+         .max(caret_x - field_width)
+         .min(caret_x)
+         .clamp(0.0, overflow);
+      self.scroll.store((scroll / field_width).to_bits(), Ordering::Relaxed);
+      scroll
+   }
+
+   /// The scroll of the last drawn frame in a field of this width.
+   #[must_use]
+   pub fn scroll(&self, field_width: f32) -> f32
+   {
+      f32::from_bits(self.scroll.load(Ordering::Relaxed)) * field_width
+   }
 
     pub fn fail_with_message(&mut self, message: &str, restore_mode: FieldFailRestoreMode) {
         assert!(!message.is_empty(), "fail message must not be empty");
@@ -1460,12 +1434,7 @@ impl SecureText {
     #[must_use]
     pub fn new(password: EditableText) -> Self {
         Self::from_horizontal_shifting_text(
-            HorizontalShiftingText::new(
-                password.policy().clone(),
-                SECURE_TEXT_DEFAULT_SHIFT_DISTANCE,
-                SECURE_TEXT_DEFAULT_ANIMATION_DURATION_MS,
-            )
-            .with_text(password.value()),
+            HorizontalShiftingText::new(password.policy().clone()).with_text(password.value()),
         )
     }
 
@@ -1617,10 +1586,16 @@ impl SecureText {
         self.inner.fail_offset_px()
     }
 
-    #[must_use]
-    pub fn offset(&self) -> f32 {
-        self.inner.offset()
-    }
+   pub fn scroll_to_caret(&self, caret_x: f32, text_width: f32, field_width: f32) -> f32
+   {
+      self.inner.scroll_to_caret(caret_x, text_width, field_width)
+   }
+
+   #[must_use]
+   pub fn scroll(&self, field_width: f32) -> f32
+   {
+      self.inner.scroll(field_width)
+   }
 
     #[must_use]
     pub fn caret_index(&self) -> usize {
