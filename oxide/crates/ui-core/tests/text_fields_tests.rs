@@ -592,3 +592,84 @@ fn text_fields_secure_manual_reveal_is_cancelled_by_input_blur_and_failure() {
     assert_eq!(secure.display_text(), "");
     assert!(!secure.is_in_fail_mode());
 }
+
+#[test]
+fn marked_text_is_shown_at_the_caret_without_changing_the_value()
+{
+   fn require_sync<T: Sync>() {}
+   require_sync::<HorizontalShiftingText>();
+   let mut field = HorizontalShiftingText::new(username_policy()).with_text("az");
+   field.focus();
+   field.set_caret_index(1);
+   let marked = "中👨‍👩‍👧‍👦é";
+   field.set_marked_text(marked, 1..2);
+   assert_eq!(field.marked_text(), Some((marked, 1..2)));
+   assert_eq!(field.value(), "az");
+   assert_eq!(field.text(), "az");
+   assert_eq!(field.text_before_caret(), "a");
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), format!("a{marked}z"));
+   assert_eq!(field.display_text_before_caret(), "a中👨‍👩‍👧‍👦");
+   field.set_marked_text("日本", 1..usize::MAX);
+   assert_eq!(field.marked_text(), Some(("日本", 1..2)));
+   assert_eq!(field.display_text(), "a日本z");
+   assert_eq!(field.clone().display_text_before_caret(), "a日本");
+   field.confirm_marked_text();
+   assert_eq!(field.marked_text(), None);
+   assert_eq!(field.display_text(), "az");
+   field.set_marked_text("BC", 0..0);
+   assert_eq!(field.display_text_before_caret(), "a");
+   field.confirm_marked_text();
+   field.confirm_marked_text();
+   assert_eq!(field.value(), "abcz");
+   assert_eq!(field.caret_index(), 3);
+}
+
+#[test]
+fn marked_text_is_dropped_by_edits_blur_and_failure()
+{
+   type Edit = fn(&mut HorizontalShiftingText);
+   let cases: &[(Edit, &str)] = &[
+      (HorizontalShiftingText::clear_marked_text, "ab"),
+      (|field| field.set_marked_text("", 0..0), "ab"),
+      (|field| field.set_text("new"), "new"),
+      (HorizontalShiftingText::clear, ""),
+      (HorizontalShiftingText::blur, "ab"),
+      (HorizontalShiftingText::blur_preserving_text, "ab"),
+      (|field| field.apply_commit("c"), "abc"),
+      (|field| { field.replace_char_range(0..1, "d"); }, "db"),
+      (|field| field.fail_with_message("error", FieldFailRestoreMode::RestoreValue), "error"),
+   ];
+   for &(edit, expected) in cases
+   {
+      let mut field = HorizontalShiftingText::new(username_policy()).with_text("ab");
+      field.focus();
+      field.set_marked_text("候補", 2..2);
+      edit(&mut field);
+      assert_eq!(field.marked_text(), None);
+      assert_eq!(field.display_text(), expected);
+   }
+}
+
+#[test]
+fn secure_replacement_reveals_only_new_whole_characters()
+{
+   let mut field = SecureText::new(EditableText::new(TextFieldPolicy::new(CharFilter::None)));
+   field.set("ab👩");
+   assert!(field.replace_char_range(1..2, "👨‍👩‍👧‍👦é"));
+   assert_eq!(field.value(), "a👨‍👩‍👧‍👦é👩");
+   assert_eq!(field.display_text(), "*👨‍👩‍👧‍👦é*");
+   assert_eq!(field.caret_index(), 3);
+   field.advance(1_500);
+   assert_eq!(field.display_text(), "****");
+   assert!(field.replace_char_range(1..3, "👧‍"));
+   assert_eq!(field.display_text(), "**");
+   assert!(field.replace_char_range(1..1, "\u{301}"));
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), "**");
+   field.apply_commit("\u{301}");
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), "**");
+   assert!(field.replace_char_range(0..1, ""));
+   assert_eq!(field.display_text(), "*");
+}
