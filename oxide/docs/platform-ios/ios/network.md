@@ -34,8 +34,8 @@
   Reports whether the queue-confined session has an exact live connection that is ready or is a starting TCP/TLS fast-open attempt.
 - `OxideQuicConnection::waitForWritableConnection(deadlineNs)`
   Waits until one absolute monotonic deadline, reading readiness and terminal state only through the serial queue.
-- `OxideQuicConnection::sendBytes(data, length, timeout)`
-  Applies one overall monotonic deadline to readiness, queue-confined send admission, and asynchronous completion, closing the exact session when timeout wins.
+- `OxideQuicConnection::sendBytes(data, length, idleTimeout, timeout)`
+  Applies an idle deadline that every accepted piece moves on, within one overall monotonic deadline, to readiness, queue-confined send admission, and asynchronous completion, closing the exact session when a timeout wins.
 - `OxideQuicConnection::popReceived(timeoutMs)`
   Consumes one receive semaphore permit before removing the corresponding frame from the bounded queue.
 - `OxideQuicConnection::drainIncomingBytes()`
@@ -58,7 +58,8 @@
 - The bridge deliberately does not create a per-connection `nw_privacy_context_t`, because Network.framework scopes cached TLS sessions to privacy contexts.
 - Connection migration stays on Network.framework's default behavior: the bridge does not require a specific interface, prohibit interface classes, or bind a fixed local endpoint.
 - The current public Xcode 26.5 Security headers expose early-data metadata but no public `sec_protocol_options` setter for enabling early data, so the bridge does not call the private `sec_protocol_options_set_tls_early_data_enabled` export.
-- A send computes one deadline from `CLOCK_MONOTONIC`. Readiness polling, send admission, completion arbitration, and completion waiting derive only their remaining nanoseconds from that deadline, so no phase receives a fresh timeout.
+- A send computes its deadlines from `CLOCK_MONOTONIC`. The frame goes out in pieces of 16 KiB, all queued at once so that no other frame gets between them. Each piece that Network.framework has taken moves the idle deadline on, never past the overall deadline. Readiness polling, send admission, completion arbitration, and completion waiting derive only their remaining nanoseconds from the idle deadline. A caller that passes the same value twice gets one deadline for the whole send.
+- A taken piece is in the phone's network layer and not yet at the server, so a caller that then waits for an answer has to allow for the bytes still on their way.
 - Send admission runs on the same queue as Network.framework state callbacks. It rechecks both the deadline and exact connection state immediately before `nw_connection_send`, eliminating the former ready-to-send race with close/failure. Completion and timeout update one queue-confined outcome; a late completion cannot overwrite timeout, and timeout cancels only the connection that accepted that send.
 - Each accepted receive frame contributes exactly one semaphore permit. `popReceived` consumes that permit before entering the serial queue and removes at most one frame, preventing a fast-path removal from leaving a stale permit behind.
 - Ready and receive semaphores remain stable across retries. Retry reset may leave only bounded wake permits, which callers consume before rechecking queue-confined state, but it never races Rust callers by replacing a nonatomic semaphore property.
@@ -129,6 +130,7 @@ else if (status == OXIDE_IOS_QUIC_POLL_TERMINAL)
 ```
 
 ## Changelog
+- 2026-12-27: a send ends when nothing has moved for the caller's idle time instead of when one overall limit is up, so a long frame gets through on a slow line.
 - 2026-08-02: added native Security.framework coverage for matching/wrong/suppressed hostnames, trusted/untrusted chains, and exact atomic anchor rejection.
 - 2026-07-25: made hostname suppression replace only the SSL hostname policy, retained mandatory server-chain evaluation, and required every custom anchor to round-trip as exact DER before atomically accepting the set.
 - 2026-07-11: hard-cut all public and implementation transport/reachability names from product-owned Nametag identifiers to Oxide identifiers, moved the complete ABI into `network.h`, removed hidden retry defaults, and removed the process-global forced-transport override.
