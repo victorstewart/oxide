@@ -22,7 +22,7 @@
 ## Logic narrative
 - CoreMotion data is copied into `OxideMotionSample` so Rust receives primitive fields and presence bits rather than Objective-C objects.
 - Missing pressure or relative-altitude values are represented by explicit `has_*` flags and zeroed numeric fields.
-- An activity change is its own sample, with only `has_stationary` set. `stationary` is 0 for every other activity, for a vehicle that is waiting, and when the system reports low confidence, so a consumer never treats a moving device as at rest.
+- An activity change is its own sample, with only `has_stationary` set. `stationary` is 0 for walking, running, cycling and vehicles, also one that is waiting. An unknown activity, or rest with low confidence, sends no sample, so the last judgement stands.
 - `_Static_assert` guards keep the native payload size/alignment in lockstep with the Rust `#[repr(C)]` type.
 
 ## Preconditions and postconditions

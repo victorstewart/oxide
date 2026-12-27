@@ -93,17 +93,23 @@ int32_t oxide_host_motion_start(void) {
                             return;
                           }
 
+                          // A car at a red light is automotive and stationary.
+                          bool moving = activity.walking || activity.running ||
+                                        activity.cycling || activity.automotive;
+                          bool resting = activity.stationary && !moving &&
+                                         activity.confidence !=
+                                             CMMotionActivityConfidenceLow;
+                          // Picking the phone up is often unknown. The last
+                          // judgement stands until the system is sure again.
+                          if (!moving && !resting) {
+                            return;
+                          }
+
                           OxideMotionSample sample = {0};
                           sample.timestamp_ms =
                               (uint64_t)(activity.timestamp * 1000.0);
                           sample.has_stationary = 1;
-                          // A car at a red light is automotive and stationary.
-                          sample.stationary =
-                              activity.stationary && !activity.automotive &&
-                              !activity.walking && !activity.running &&
-                              !activity.cycling &&
-                              activity.confidence !=
-                                  CMMotionActivityConfidenceLow;
+                          sample.stationary = resting ? 1 : 0;
                           g_motion_callback(&sample);
                         }];
   }
