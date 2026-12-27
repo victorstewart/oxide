@@ -106,8 +106,7 @@ pub(super) fn arrange(text: &str, face: FontFace, primary: &Font, px: f32, heigh
          y += height / SMOOTH_OVERSAMPLE;
       }
    }
-   let cursors = cursor::cursor_places(text, &glyphs, width);
-   Some(TextLine { glyphs, width, cursors })
+   Some(cursor::place(text, glyphs, width))
 }
 
 fn uses_word_breaks(ch: char) -> bool

@@ -2,7 +2,14 @@ use std::ops::Range;
 
 use super::*;
 
-pub(super) fn cursor_places(text: &str, glyphs: &[TextGlyph], width: f32) -> Vec<(usize, f32)>
+#[derive(Debug)]
+pub(super) struct BidiStops
+{
+   prefixes: Vec<(usize, f32)>,
+   trailing: Vec<(usize, f32)>,
+}
+
+pub(super) fn place(text: &str, glyphs: Vec<TextGlyph>, width: f32) -> TextLine
 {
    if text.len() == glyphs.len() && text.is_ascii()
       && glyphs.iter().enumerate().all(|(byte, glyph)| glyph.byte == byte && !glyph.rtl)
@@ -10,18 +17,32 @@ pub(super) fn cursor_places(text: &str, glyphs: &[TextGlyph], width: f32) -> Vec
       let mut cursors = Vec::with_capacity(text.len() + 1);
       cursors.extend(glyphs.iter().map(|glyph| (glyph.byte, glyph.x)));
       cursors.push((text.len(), width));
-      return cursors;
+      return TextLine { glyphs, width, cursors, bidi: None };
    }
 
    let boundaries = crate::text_boundary::cluster_boundaries(text);
+   let spans = cluster_spans(&boundaries, &glyphs, |byte| *byte);
    let mut cursors = Vec::with_capacity(boundaries.len());
-   let spans = cluster_spans(&boundaries, glyphs, |byte| *byte);
-   for (&byte, span) in boundaries.iter().zip(spans)
-   {
-      cursors.push((byte, span.start));
-   }
+   cursors.extend(boundaries.iter().zip(&spans).map(|(&byte, span)| (byte, span.start)));
    cursors.push((text.len(), width));
-   cursors
+   let bidi = glyphs.iter().any(|glyph| glyph.rtl).then(|| {
+      let mut prefixes = Vec::with_capacity(boundaries.len());
+      let mut trailing = Vec::new();
+      let mut x = 0.0;
+      for (pair, span) in cursors.windows(2).zip(spans)
+      {
+         let byte = pair[0].0;
+         prefixes.push((byte, x));
+         if span.end != pair[1].1
+         {
+            trailing.push((pair[1].0, span.end));
+         }
+         x = if text.as_bytes()[byte] == b'\n' { 0.0 } else { x + (span.end - span.start).abs() };
+      }
+      prefixes.push((text.len(), width));
+      Box::new(BidiStops { prefixes, trailing })
+   });
+   TextLine { glyphs, width, cursors, bidi }
 }
 
 // Logical order, with each span directed from its leading to its trailing
@@ -86,21 +107,9 @@ impl TextLine
 {
    /// Logical prefix widths for fitting copy. Across bidi boundaries the
    /// cursor moves backward, so count the widths of the selected glyphs.
-   pub fn prefix_stops(&self) -> std::borrow::Cow<'_, [(usize, f32)]>
+   pub fn prefix_stops(&self) -> &[(usize, f32)]
    {
-      if !self.glyphs.iter().any(|glyph| glyph.rtl)
-      {
-         return std::borrow::Cow::Borrowed(&self.cursors);
-      }
-      let spans = cluster_spans(&self.cursors, &self.glyphs, |stop| stop.0);
-      let mut stops = self.cursors.clone();
-      let mut width = 0.0;
-      for (stop, span) in stops.iter_mut().zip(spans)
-      {
-         stop.1 = width;
-         width += (span.end - span.start).abs();
-      }
-      std::borrow::Cow::Owned(stops)
+      self.bidi.as_ref().map_or(&self.cursors, |stops| &stops.prefixes)
    }
 
    /// A byte inside a grapheme snaps to its logical start.
@@ -113,18 +122,12 @@ impl TextLine
    /// Search visual distances because logical stops can run backwards.
    pub fn nearest_byte(&self, x: f32) -> usize
    {
-      let Some(&(byte, stop)) = self.cursors.iter()
-         .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())) else { return 0 };
-      // The final stop records the full width. For an RTL ending the last
-      // character also has a trailing edge to its left, including in a ligature.
-      if let Some(last) = self.glyphs.iter().max_by_key(|glyph| glyph.byte)
-      {
-         if last.rtl && (last.x - x).abs() < (stop - x).abs()
-         {
-            return self.cursors.last().map_or(0, |stop| stop.0);
-         }
-      }
-      byte
+      // Both edges count at a direction change. Prefer the earlier
+      // logical boundary when two positions are equally close.
+      let trailing = self.bidi.iter().flat_map(|stops| &stops.trailing);
+      self.cursors.iter().chain(trailing)
+         .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()).then(a.0.cmp(&b.0)))
+         .map_or(0, |stop| stop.0)
    }
 
    /// Horizontal bounds in visual order, including every touched grapheme.
@@ -171,8 +174,7 @@ mod tests
          glyphs.push(TextGlyph { font: GlyphFont::Primary, glyph: 1, x: width, y: 0.0, advance, byte, rtl });
          width += advance;
       }
-      let cursors = cursor_places(text, &glyphs, width);
-      TextLine { glyphs, width, cursors }
+      place(text, glyphs, width)
    }
 
    #[test]
@@ -224,8 +226,10 @@ mod tests
    {
       let line = line("aאבz", &[(0, 5.0, false), (3, 5.0, true), (1, 5.0, true), (5, 5.0, false)]);
       assert_eq!(line.cursor_x(3), 10.0);
-      assert_eq!(&*line.prefix_stops(), &[(0, 0.0), (1, 5.0), (3, 10.0), (5, 15.0), (6, 20.0)]);
+      assert_eq!(line.prefix_stops(), &[(0, 0.0), (1, 5.0), (3, 10.0), (5, 15.0), (6, 20.0)]);
       assert_eq!(line.nearest_byte(9.8), 3);
+      assert_eq!(line.nearest_byte(5.0), 1);
+      assert_eq!(line.nearest_byte(15.0), 1);
       assert_eq!(line.boxes(0..3), [0.0..5.0, 10.0..15.0]);
       assert_eq!(line.boxes(0..6), [0.0..20.0]);
    }

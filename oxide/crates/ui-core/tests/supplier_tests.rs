@@ -465,3 +465,21 @@ fn typing_stops_at_clusters_and_mixed_selections_can_be_disjoint()
    close(boxes[1].start, prefix + 8.0);
    close(boxes[1].end, prefix + 16.0);
 }
+
+#[test]
+fn selection_drags_cross_logical_prefixes_in_both_directions()
+{
+   use oxide_ui_core::text_fields::{single_line_text_selection_index_for_x, TextSelectionDragAnchor};
+   let style = style();
+   for (text, prefix, index) in [("אב", 0.0, 0), ("XאבY", text_width("X", style), 1)]
+   {
+      for (distance, before) in [(4.0, index), (12.0, index + 1)]
+      {
+         for (anchor, expected) in [(TextSelectionDragAnchor::Start, before), (TextSelectionDragAnchor::End, before + 1)]
+         {
+            let actual = single_line_text_selection_index_for_x(0.0, text, style, prefix + distance, anchor);
+            assert_eq!(actual, expected, "{text} {distance}");
+         }
+      }
+   }
+}

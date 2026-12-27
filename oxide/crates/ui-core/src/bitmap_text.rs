@@ -971,17 +971,18 @@ pub(crate) fn text_prefix_widths(text: &str, style: TextStyle, boundaries: &[usi
    let mut index = 0;
    let mut previous = 0.0_f32;
    let multiline = text.contains('\n');
+   let stops = line.prefix_stops();
    for &byte in boundaries
    {
-      while index + 1 < line.cursors.len() && line.cursors[index + 1].0 <= byte
+      while index + 1 < stops.len() && stops[index + 1].0 <= byte
       {
-         if multiline && text.as_bytes()[line.cursors[index].0] == b'\n'
+         if multiline && text.as_bytes()[stops[index].0] == b'\n'
          {
-            previous = previous.max(line.cursors[index].1);
+            previous = previous.max(stops[index].1);
          }
          index += 1;
       }
-      out.push(previous.max(line.cursors[index].1));
+      out.push(previous.max(stops[index].1));
    }
 }
 

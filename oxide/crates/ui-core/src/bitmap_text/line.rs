@@ -26,6 +26,7 @@ pub struct TextLine
    pub glyphs: Vec<TextGlyph>,
    pub width: f32,
    pub(super) cursors: Vec<(usize, f32)>,
+   pub(super) bidi: Option<Box<cursor::BidiStops>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,8 +141,7 @@ pub(super) fn layout(text: &str, font: &Font, face: FontFace, px: f32) -> TextLi
       }
    }
    let width = width.max(x) / SMOOTH_OVERSAMPLE;
-   let cursors = cursor::cursor_places(text, &glyphs, width);
-   TextLine { glyphs, width, cursors }
+   cursor::place(text, glyphs, width)
 }
 
 #[cfg(test)]
@@ -154,7 +154,7 @@ mod tests
    {
       let mut lines = Lines::default();
       let key = LineStyle { face: FontFace::Bold, tenths: 123, supplied: false };
-      let line = Arc::new(TextLine { glyphs: vec![], width: 0.0, cursors: vec![(0, 0.0)] });
+      let line = Arc::new(TextLine { glyphs: vec![], width: 0.0, cursors: vec![(0, 0.0)], bidi: None });
       for i in 0..2048
       {
          lines.insert(key, &i.to_string(), line.clone());
