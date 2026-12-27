@@ -284,16 +284,6 @@ impl Sheets
          else { uploader.release_a8(handle); }
       }
       let mut uploads = SheetUploads { uploader, replaced: &mut self.replaced, color };
-      if color && self.pages.has_dirty_pages()
-      {
-         self.gpu.retain(|gpu|
-         {
-            let changed = (0..self.pages.page_count()).filter_map(|i| self.pages.page_image(i))
-               .any(|(id, .., dirty)| id == gpu.id && dirty.is_some());
-            if changed { uploads.release_a8(gpu.handle); }
-            !changed
-         });
-      }
       if self.starved
       {
          // A pinned sheet must be uploaded before its storage can be reused.
@@ -340,7 +330,14 @@ impl ImageUploader for SheetUploads<'_>
 
    fn append_a8(&mut self, handle: ImageHandle, x: u32, y: u32, w: u32, h: u32, data: &[u8], row_bytes: usize)
    {
-      self.uploader.append_a8(handle, x, y, w, h, data, row_bytes);
+      if self.color
+      {
+         self.uploader.append_rgba8(handle, x, y, w, h, data, row_bytes);
+      }
+      else
+      {
+         self.uploader.append_a8(handle, x, y, w, h, data, row_bytes);
+      }
    }
 
    fn release_a8(&mut self, handle: ImageHandle)
@@ -681,7 +678,7 @@ impl BitmapTextAtlas {
       let sheets = if quads.color { self.colors.as_ref()? } else { &self.masks };
       let generation = (0..sheets.pages.page_count())
          .filter_map(|index| sheets.pages.page_image(index))
-         .find_map(|(id, generation, .., dirty)| (id == quads.sheet && (!quads.color || dirty.is_none())).then_some(generation))?;
+         .find_map(|(id, generation, ..)| (id == quads.sheet).then_some(generation))?;
       sheets.gpu.iter()
          .find(|gpu| gpu.id == quads.sheet && gpu.generation == generation)
          .map(|gpu| gpu.handle)

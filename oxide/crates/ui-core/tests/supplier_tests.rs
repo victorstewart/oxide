@@ -210,6 +210,16 @@ impl RuntimeImageUploader for Screen
       Some(ImageHandle(self.next))
    }
 
+   fn append_rgba8(&mut self, image: ImageHandle, x: u32, y: u32, w: u32, h: u32, data: &[u8], stride: usize)
+   {
+      let dest = self.colors.get_mut(&image.0).unwrap();
+      for row in 0..h as usize
+      {
+         let start = ((y as usize + row) * SIDE + x as usize) * 4;
+         let len = w as usize * 4;
+         dest[start..start + len].copy_from_slice(&data[row * stride..row * stride + len]);
+      }
+   }
 
    fn release_rgba8(&mut self, image: ImageHandle)
    {
@@ -348,4 +358,28 @@ fn recycled_color_pages_keep_drawn_textures_alive_and_revisit_evicted_glyphs()
       assert!(shown, "failed to show {text}");
    }
    assert!(!screen.released.is_empty(), "must exercise replacement");
+}
+
+#[test]
+fn adding_another_emoji_appends_straight_alpha_pixels_to_the_same_texture()
+{
+   let style = style();
+   let mut screen = Screen::default();
+   let mut atlas = screen.atlas();
+   assert!(!atlas.draw_text(&mut screen, "🙂", 0.0, 0.0, style, 3.0));
+   assert!(atlas.publish(&mut screen));
+   assert!(atlas.draw_text(&mut screen, "🙂", 0.0, 0.0, style, 3.0));
+   assert!(!atlas.publish(&mut screen));
+   let handle = screen.draws[0].0;
+   let saved = screen.drawn_color().1.to_vec();
+   screen.begin();
+   assert!(atlas.draw_text(&mut screen, "🙃", 0.0, 0.0, style, 3.0));
+   assert!(!atlas.publish(&mut screen));
+   assert_eq!(screen.draws[0].0, handle);
+   let (_, pixels) = screen.drawn_color();
+   assert_eq!(&pixels[..8], &[255, 0, 0, 128, 0, 0, 0, 0]);
+   assert_ne!(pixels, saved.as_slice());
+   screen.begin();
+   assert!(atlas.draw_text(&mut screen, "🙂", 0.0, 0.0, style, 3.0));
+   assert_eq!(screen.drawn_color().1, saved.as_slice());
 }
