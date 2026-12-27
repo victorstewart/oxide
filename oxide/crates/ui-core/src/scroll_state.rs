@@ -248,7 +248,13 @@ impl ScrollState
       };
       match fitted
       {
-         Some(glide) => self.motion = Motion::Glide { glide, started_ms, stop: Some(stop) },
+         Some(glide) =>
+         {
+            // A page may arrive before the flick reaches the old end.
+            // Only a fitted row destination is independent of the extents.
+            let stop = (0.0..=max).contains(&rest).then_some(stop);
+            self.motion = Motion::Glide { glide, started_ms, stop };
+         }
          None => self.spring_to(stop, glide.velocity(), started_ms),
       }
    }

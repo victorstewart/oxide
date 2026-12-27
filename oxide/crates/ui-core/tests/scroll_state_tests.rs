@@ -208,3 +208,23 @@ fn a_grid_without_bounce_obeys_a_shorter_extent_during_a_drag()
    assert_eq!(state.offset(), 200.0);
    assert_eq!(state.drag_by(-30.0), 170.0);
 }
+
+#[test]
+fn appending_a_page_during_a_glide_replaces_the_previous_end()
+{
+   for bounce in [true, false]
+   {
+      let mut state = ScrollState::new(1_600.0, 300.0);
+      if !bounce
+      {
+         state = state.without_bounce();
+      }
+      state.set_offset(1_000.0);
+      state.begin_drag();
+      state.release(1_500.0, 0);
+      assert!(state.advance(100));
+      state.update_extents(3_200.0, 300.0);
+      assert!(!state.advance(4_000));
+      assert_eq!(state.offset(), 1_747.5);
+   }
+}
