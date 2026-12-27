@@ -210,6 +210,7 @@ pub(crate) fn publish_atlas_pages<U: ImageUploader>(
     up: &mut U,
     flush_dirty: bool,
 ) -> (u64, u64) {
+   let bytes = atlas.bytes_per_pixel();
     let mut upload_calls = 0_u64;
     let mut upload_pixels = 0_u64;
     retired_pages.clear();
@@ -253,7 +254,7 @@ pub(crate) fn publish_atlas_pages<U: ImageUploader>(
                         atlas.page_dirty_rect(index, dirty_index)
                     };
                     let Some(rect) = rect else { continue; };
-                    let offset = rect.y as usize * width as usize + rect.x as usize;
+                    let offset = (rect.y as usize * width as usize + rect.x as usize) * bytes;
                     up.append_a8(
                         gpu.handle,
                         rect.x,
@@ -261,7 +262,7 @@ pub(crate) fn publish_atlas_pages<U: ImageUploader>(
                         rect.w,
                         rect.h,
                         &data[offset.min(data.len())..],
-                        width as usize,
+                        width as usize * bytes,
                     );
                     let pixels = u64::from(rect.w).saturating_mul(u64::from(rect.h));
                     upload_calls = upload_calls.saturating_add(1);
@@ -274,7 +275,7 @@ pub(crate) fn publish_atlas_pages<U: ImageUploader>(
             }
             continue;
         }
-        let handle = up.create_a8(width, height, data, width as usize);
+        let handle = up.create_a8(width, height, data, width as usize * bytes);
         gpu_pages.push(TextGpuPage {
             id,
             generation,
