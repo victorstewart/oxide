@@ -10,6 +10,7 @@
 )]
 
 mod platform;
+pub mod text_input;
 
 pub use platform::{install_current_platform, platform, IosPlatform};
 
