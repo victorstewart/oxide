@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 
 mod cursor;
 mod line;
+mod supplier;
+pub use supplier::{bundled_font_bytes, register_text_supplier, RasterGlyph, TextSupplier};
 pub use line::{text_line, GlyphFont, TextGlyph, TextLine};
 
 const SMOOTH_MIN_PX: f32 = 4.0;
@@ -65,6 +67,14 @@ impl BundledFontFaces {
         }
     }
 
+   fn extra_font(&self, face: FontFace) -> &Font
+   {
+      self.extra[face as usize].get_or_init(||
+      {
+         load_bundled_font(bundled_font_bytes(face, true)).expect("valid bundled extra letters")
+      })
+   }
+
    fn lookup<'a>(&'a self, primary: &'a Font, face: FontFace, ch: char) -> (usize, &'a Font, u16)
    {
       if face != FontFace::Custom && !ch.is_ascii() && is_combining_mark(ch)
@@ -76,17 +86,7 @@ impl BundledFontFaces {
       {
          return (face as usize, primary, index);
       }
-      let font = self.extra[face as usize].get_or_init(||
-      {
-         let bytes: &[u8] = match face
-         {
-            FontFace::Regular => include_bytes!("../assets/ExtraLetters-Regular.ttf"),
-            FontFace::Bold => include_bytes!("../assets/ExtraLetters-Bold.ttf"),
-            FontFace::Italic => include_bytes!("../assets/ExtraLetters-Italic.ttf"),
-            FontFace::Custom => unreachable!(),
-         };
-         load_bundled_font(bytes).expect("valid bundled extra letters")
-      });
+      let font = self.extra_font(face);
       let index = font.lookup_glyph_index(ch);
       if index == 0
       {
@@ -521,11 +521,8 @@ impl BitmapTextAtlas {
          let (face, font) = match glyph.font
          {
             GlyphFont::Primary => (style.face as usize, font),
-            GlyphFont::Extra =>
-            {
-               let Some(extra) = self.smooth.bundled.extra[style.face as usize].get() else { return false };
-               (FontFace::Custom as usize + 1 + style.face as usize, extra)
-            }
+            GlyphFont::Extra => (FontFace::Custom as usize + 1 + style.face as usize, self.smooth.bundled.extra_font(style.face)),
+            GlyphFont::System { .. } => continue,
          };
          let glyph_index = glyph.glyph;
          let metrics = font.metrics_indexed(glyph_index, scaled_px);

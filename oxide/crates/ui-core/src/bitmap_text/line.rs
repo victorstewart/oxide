@@ -5,6 +5,7 @@ pub enum GlyphFont
 {
    Primary,
    Extra,
+   System { id: usize, color: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +33,7 @@ struct LineStyle
 {
    face: FontFace,
    tenths: u16,
+   supplied: bool,
 }
 
 #[derive(Default)]
@@ -81,7 +83,7 @@ pub fn text_line(text: &str, style: TextStyle) -> Option<Arc<TextLine>>
       return None;
    }
    let font = BUNDLED_FONT_FACES.font_for_face(style.face)?;
-   let key = LineStyle { face: style.face, tenths: raster_px_tenths(style.px)? };
+   let key = LineStyle { face: style.face, tenths: raster_px_tenths(style.px)?, supplied: supplier::SUPPLIER.get().is_some() };
    if let Some(line) = LINES.lock().ok()?.get(key, text)
    {
       return Some(line);
@@ -98,6 +100,7 @@ pub(super) fn layout(text: &str, font: &Font, face: FontFace, px: f32) -> TextLi
    let mut y = 0.0;
    let mut width = 0.0_f32;
    let mut glyphs = Vec::with_capacity(text.len());
+   let mut missing = false;
    for (byte, ch) in letter_indices(text)
    {
       let (source, letter, advance) = if ch.is_ascii_control() || ch == '\u{200b}'
@@ -107,6 +110,7 @@ pub(super) fn layout(text: &str, font: &Font, face: FontFace, px: f32) -> TextLi
       else
       {
          let (key, source, letter) = BUNDLED_FONT_FACES.lookup(font, face, ch);
+         missing |= letter == 0;
          let kind = if key == face as usize { GlyphFont::Primary } else { GlyphFont::Extra };
          (kind, letter, source.metrics_indexed(letter, raster).advance_width.ceil())
       };
@@ -128,6 +132,13 @@ pub(super) fn layout(text: &str, font: &Font, face: FontFace, px: f32) -> TextLi
          y += height;
       }
    }
+   if missing && face != FontFace::Custom
+   {
+      if let Some(line) = supplier::arrange(text, face, font, px, height)
+      {
+         return line;
+      }
+   }
    let width = width.max(x) / SMOOTH_OVERSAMPLE;
    let cursors = cursor::cursor_places(text, &glyphs, width);
    TextLine { glyphs, width, cursors }
@@ -142,7 +153,7 @@ mod tests
    fn two_full_generations_keep_then_retire_a_line()
    {
       let mut lines = Lines::default();
-      let key = LineStyle { face: FontFace::Bold, tenths: 123 };
+      let key = LineStyle { face: FontFace::Bold, tenths: 123, supplied: false };
       let line = Arc::new(TextLine { glyphs: vec![], width: 0.0, cursors: vec![(0, 0.0)] });
       for i in 0..2048
       {
