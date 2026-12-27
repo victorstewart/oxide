@@ -1,6 +1,6 @@
 //! Raw-touch vertical scrolling with deterministic inertial decay.
 
-use oxide_input::{TouchSurfaceEvent, TouchSurfaceRecognizer};
+use oxide_input::{TouchSurfaceEvent, TouchSurfaceRecognizer, VelocityTracker};
 use oxide_platform_api::{TouchEvent, TouchPhase};
 
 use crate::scroll_state::ScrollState;
@@ -9,16 +9,6 @@ const DRAG_SLOP_POINTS: f32 = 6.0;
 const DECELERATION_PER_MS: f64 = 0.998;
 const MAX_RELEASE_VELOCITY_POINTS_PER_S: f64 = 8_000.0;
 const SETTLE_VELOCITY_POINTS_PER_S: f64 = 5.0;
-const VELOCITY_SAMPLE_CAP: usize = 8;
-const VELOCITY_WINDOW_NS: u64 = 100_000_000;
-const MIN_VELOCITY_SPAN_NS: u64 = 8_000_000;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct VelocitySample
-{
-   timestamp_ns: u64,
-   y: f32,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum DragPhase
@@ -37,9 +27,7 @@ pub struct VerticalScrollSurface
    position: f64,
    touches: TouchSurfaceRecognizer,
    drag: DragPhase,
-   samples: [VelocitySample; VELOCITY_SAMPLE_CAP],
-   sample_head: usize,
-   sample_len: usize,
+   samples: VelocityTracker,
    velocity_points_per_s: f64,
    last_advance_ns: Option<u64>,
 }
@@ -55,9 +43,7 @@ impl VerticalScrollSurface
          position: 0.0,
          touches: TouchSurfaceRecognizer::new(),
          drag: DragPhase::Idle,
-         samples: [VelocitySample::default(); VELOCITY_SAMPLE_CAP],
-         sample_head: 0,
-         sample_len: 0,
+         samples: VelocityTracker::default(),
          velocity_points_per_s: 0.0,
          last_advance_ns: None,
       }
@@ -231,7 +217,7 @@ impl VerticalScrollSurface
    fn begin_touch(&mut self, y: f32, timestamp_ns: u64)
    {
       self.stop_inertia();
-      self.reset_samples();
+      self.samples.reset();
       self.drag = DragPhase::Pending { origin_y: y };
       self.record_sample(y, timestamp_ns);
    }
@@ -265,9 +251,9 @@ impl VerticalScrollSurface
       let was_dragging = matches!(self.drag, DragPhase::Dragging);
       if was_dragging && release_y.is_finite()
       {
-         if let Some(latest) = self.latest_sample()
+         if let Some((_, _, latest_y)) = self.samples.latest()
          {
-            self.scroll.scroll_by(-(release_y - latest.y));
+            self.scroll.scroll_by(-(release_y - latest_y));
             self.position = f64::from(self.scroll.offset());
          }
       }
@@ -296,80 +282,27 @@ impl VerticalScrollSurface
       {
          self.release_timestamp(timestamp_ns)
       };
-      self.reset_samples();
+      self.samples.reset();
       self.stop_outward_motion_at_bound();
    }
 
    fn release_velocity(&self, release_y: f32, timestamp_ns: u64) -> f64
    {
-      let Some(latest) = self.latest_sample() else
+      let Some((latest_ns, _, latest_y)) = self.samples.latest() else
       {
          return 0.0;
       };
-      let end_ns = if timestamp_ns == 0 { latest.timestamp_ns } else { timestamp_ns };
-      let end_y = if release_y.is_finite() { release_y } else { latest.y };
-      if end_ns == 0 || !end_y.is_finite()
-      {
-         return 0.0;
-      }
-      let cutoff_ns = end_ns.saturating_sub(VELOCITY_WINDOW_NS);
-      let mut oldest = None;
-      for offset in 0..self.sample_len
-      {
-         let index = (self.sample_head + VELOCITY_SAMPLE_CAP - self.sample_len + offset)
-            % VELOCITY_SAMPLE_CAP;
-         let sample = self.samples[index];
-         if sample.timestamp_ns >= cutoff_ns && sample.timestamp_ns < end_ns
-         {
-            oldest = Some(sample);
-            break;
-         }
-      }
-      let Some(oldest) = oldest else
-      {
-         return 0.0;
-      };
-      let elapsed_ns = end_ns.saturating_sub(oldest.timestamp_ns);
-      if elapsed_ns < MIN_VELOCITY_SPAN_NS
-      {
-         return 0.0;
-      }
-      f64::from(end_y - oldest.y) * 1_000_000_000.0 / elapsed_ns as f64
+      let end_ns = if timestamp_ns == 0 { latest_ns } else { timestamp_ns };
+      let end_y = if release_y.is_finite() { release_y } else { latest_y };
+      self.samples.release(end_ns, 0.0, end_y).1
    }
 
    fn record_sample(&mut self, y: f32, timestamp_ns: u64)
    {
-      if timestamp_ns == 0 || !y.is_finite()
+      if timestamp_ns != 0
       {
-         return;
+         self.samples.record(timestamp_ns, 0.0, y);
       }
-      if let Some(latest) = self.latest_sample()
-      {
-         if timestamp_ns < latest.timestamp_ns
-         {
-            return;
-         }
-         if timestamp_ns == latest.timestamp_ns
-         {
-            let latest_index =
-               (self.sample_head + VELOCITY_SAMPLE_CAP - 1) % VELOCITY_SAMPLE_CAP;
-            self.samples[latest_index] = VelocitySample { timestamp_ns, y };
-            return;
-         }
-      }
-      self.samples[self.sample_head] = VelocitySample { timestamp_ns, y };
-      self.sample_head = (self.sample_head + 1) % VELOCITY_SAMPLE_CAP;
-      self.sample_len = (self.sample_len + 1).min(VELOCITY_SAMPLE_CAP);
-   }
-
-   fn latest_sample(&self) -> Option<VelocitySample>
-   {
-      if self.sample_len == 0
-      {
-         return None;
-      }
-      let index = (self.sample_head + VELOCITY_SAMPLE_CAP - 1) % VELOCITY_SAMPLE_CAP;
-      Some(self.samples[index])
    }
 
    fn release_timestamp(&self, timestamp_ns: u64) -> Option<u64>
@@ -380,7 +313,7 @@ impl VerticalScrollSurface
       }
       else
       {
-         self.latest_sample().map(|sample| sample.timestamp_ns).filter(|value| *value != 0)
+         self.samples.latest().map(|(timestamp_ns, ..)| timestamp_ns)
       }
    }
 
@@ -397,7 +330,7 @@ impl VerticalScrollSurface
    fn cancel_drag(&mut self)
    {
       self.drag = DragPhase::Idle;
-      self.reset_samples();
+      self.samples.reset();
       self.stop_inertia();
    }
 
@@ -405,11 +338,5 @@ impl VerticalScrollSurface
    {
       self.velocity_points_per_s = 0.0;
       self.last_advance_ns = None;
-   }
-
-   fn reset_samples(&mut self)
-   {
-      self.sample_head = 0;
-      self.sample_len = 0;
    }
 }
