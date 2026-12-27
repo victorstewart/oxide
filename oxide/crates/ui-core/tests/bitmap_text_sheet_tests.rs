@@ -143,6 +143,19 @@ fn text_at_ever_new_sizes_keeps_drawing_in_bounded_memory()
 }
 
 #[test]
+fn a_full_sheet_uploads_letters_already_drawn_before_replacement()
+{
+   let mut screen = Screen::default();
+   let mut atlas = BitmapTextAtlas::new().with_sheet_limit(1);
+   assert!(!atlas.publish(&mut screen));
+   let label = style(20.0);
+   assert!(atlas.draw_text(&mut screen, "A", 0.0, 0.0, label, 3.0));
+   assert!((60 .. 120).any(|px| !atlas.draw_text(&mut screen, LETTERS, 0.0, 40.0, style(px as f32), 3.0)));
+   assert!(atlas.publish(&mut screen));
+   assert_eq!(screen.shown()[0], reference("A", label)[0]);
+}
+
+#[test]
 fn a_line_that_found_no_room_is_drawn_on_the_next_frame()
 {
    let mut screen = Screen::default();

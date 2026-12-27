@@ -361,15 +361,18 @@ impl BitmapTextAtlas {
       {
          uploader.release_a8(handle);
       }
+      let mut uploads = SheetUploads { uploader, replaced: &mut self.replaced };
       if self.starved
       {
+         // Forced eviction can clear a pinned sheet. Upload the glyphs this frame
+         // already drew from it before replacing its texture for the next frame.
+         publish_atlas_pages(&mut self.sheets, &mut self.gpu_sheets, &mut self.retired_scratch, &mut uploads, true);
          self.sheets.evict_coldest_page();
       }
       else if self.sheets.max_pages() > 1
       {
          self.sheets.reserve_rows(SPARE_SHEET_ROWS);
       }
-      let mut uploads = SheetUploads { uploader, replaced: &mut self.replaced };
       publish_atlas_pages(&mut self.sheets, &mut self.gpu_sheets, &mut self.retired_scratch, &mut uploads, true);
       self.sheets.begin_frame();
       // Text that needs more than all sheets together must not draw frames forever.
