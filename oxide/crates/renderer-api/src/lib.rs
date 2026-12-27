@@ -661,6 +661,9 @@ pub trait RenderEncoder {
     fn draw_glyph_run_resolved(&mut self, run: &GlyphRun, _vertices: &[Vertex], _indices: &[u16]) {
         self.draw_glyph_run(run);
     }
+    /// The next `draws` draws together form one line of text inside `bounds`. An encoder that
+    /// moves or scales each draw by its own bounds uses these for all of them.
+    fn group_text_line(&mut self, _bounds: RectF, _draws: usize) {}
 }
 
 #[inline]

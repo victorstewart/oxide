@@ -1,8 +1,10 @@
 //! Deterministic atlas text for UI overlays and fallback labels.
 //!
-//! Rendering is explicitly context-owned: callers upload one A8 atlas and text
+//! Rendering is explicitly context-owned: callers upload the A8 sheets and text
 //! emits `GlyphRun` commands. The old per-alpha-run solid renderer is retained
 //! only by tests as a reference.
+
+use crate::elements::{publish_atlas_pages, ImageUploader, TextGpuPage};
 
 use fontdue::{
     layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle as FontdueTextStyle},
@@ -10,9 +12,9 @@ use fontdue::{
 };
 use once_cell::sync::Lazy;
 use oxide_renderer_api::{
-    Color, GlyphRun, ImageHandle, IndexSpan, RectF, RenderEncoder, Vertex, VertexSpan,
+    Color, GlyphRun, ImageHandle, IndexSpan, RectF, RenderEncoder, RuntimeImageUploader, Vertex,
+    VertexSpan,
 };
-use std::collections::HashMap;
 use std::fs;
 use std::sync::Mutex;
 
@@ -21,6 +23,8 @@ const SMOOTH_OVERSAMPLE: f32 = 3.0;
 const SMOOTH_TEXT_WIDTH_CACHE_MAX: usize = 4096;
 const BITMAP_TEXT_ATLAS_WIDTH: u32 = 1024;
 const BITMAP_TEXT_ATLAS_HEIGHT: u32 = 1024;
+/// A sheet with less free height than this is followed by a fresh one ahead of need.
+const SPARE_SHEET_ROWS: u32 = 256;
 const BUNDLED_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/Asap-Regular.ttf");
 const BUNDLED_FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/Asap-Bold.ttf");
 const BUNDLED_FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/Asap-Italic.ttf");
@@ -31,13 +35,6 @@ pub enum FontFace {
     Bold,
     Italic,
     Custom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RasterKey {
-    face: FontFace,
-    glyph_index: u16,
-    px_tenths: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,22 +67,13 @@ impl SmoothTextWidthCache {
     }
 }
 
-impl RasterKey {
-    fn new(face: FontFace, glyph_index: u16, px: f32) -> Option<Self> {
-        if !px.is_finite() || px <= 0.0 {
-            return None;
-        }
-        let px_tenths = (px * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
-        Some(Self { face, glyph_index, px_tenths })
-    }
+fn raster_px_tenths(px: f32) -> Option<u16> {
+    (px.is_finite() && px > 0.0).then(|| (px * 10.0).round().clamp(1.0, u16::MAX as f32) as u16)
 }
 
 impl TextWidthKey {
     fn new(style: TextStyle, pixel_snapped: bool) -> Option<Self> {
-        if !style.px.is_finite() || style.px <= 0.0 {
-            return None;
-        }
-        let px_tenths = (style.px * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
+        let px_tenths = raster_px_tenths(style.px)?;
         Some(Self { face: style.face, px_tenths, pixel_snapped })
     }
 }
@@ -211,27 +199,59 @@ pub struct BitmapTextAtlasDirtyRect {
     pub h: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BitmapTextAtlasEntry {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+/// The quads of one line that lie on one sheet.
+#[derive(Default)]
+struct SheetQuads
+{
+   sheet: u32,
+   vertices: Vec<Vertex>,
+   indices: Vec<u16>,
 }
 
 pub struct BitmapTextAtlas {
-    data: Vec<u8>,
-    dirty: Option<BitmapTextAtlasDirtyRect>,
-    handle: Option<ImageHandle>,
+    sheets: oxide_text::PagedAtlas,
+    gpu_sheets: Vec<TextGpuPage>,
+    /// Textures of emptied sheets. The frame just drawn may still use them.
+    replaced: Vec<ImageHandle>,
+    retired_scratch: Vec<(ImageHandle, u32)>,
+    /// A line was left out since the last `publish`, and whether because no sheet had room.
+    missed: bool,
+    starved: bool,
+    retries: usize,
     revision: u64,
-    next_x: u32,
-    row_y: u32,
-    row_h: u32,
-    glyphs: HashMap<RasterKey, BitmapTextAtlasEntry>,
     smooth: AtlasFontFaces,
     layout: Layout,
-    scratch_vertices: Vec<Vertex>,
-    scratch_indices: Vec<u16>,
+    scratch: Vec<SheetQuads>,
+}
+
+/// Uploads sheets, and keeps the texture of an emptied one until the next `publish`.
+struct SheetUploads<'a>
+{
+   uploader: &'a mut dyn RuntimeImageUploader,
+   replaced: &'a mut Vec<ImageHandle>,
+}
+
+impl ImageUploader for SheetUploads<'_>
+{
+   fn create_a8(&mut self, w: u32, h: u32, data: &[u8], row_bytes: usize) -> ImageHandle
+   {
+      self.uploader.create_a8(w, h, data, row_bytes)
+   }
+
+   fn update_a8(&mut self, handle: ImageHandle, x: u32, y: u32, w: u32, h: u32, data: &[u8], row_bytes: usize)
+   {
+      self.uploader.update_a8(handle, x, y, w, h, data, row_bytes);
+   }
+
+   fn append_a8(&mut self, handle: ImageHandle, x: u32, y: u32, w: u32, h: u32, data: &[u8], row_bytes: usize)
+   {
+      self.uploader.append_a8(handle, x, y, w, h, data, row_bytes);
+   }
+
+   fn release_a8(&mut self, handle: ImageHandle)
+   {
+      self.replaced.push(handle);
+   }
 }
 
 impl<'a> TextSpan<'a> {
@@ -309,38 +329,71 @@ impl BitmapTextAtlas {
    fn new_with_custom_font(custom: Option<Box<Font>>) -> Self
    {
       Self {
-         data: vec![0; BITMAP_TEXT_ATLAS_WIDTH as usize * BITMAP_TEXT_ATLAS_HEIGHT as usize],
-         dirty: Some(BitmapTextAtlasDirtyRect {
-            x: 0,
-            y: 0,
-            w: BITMAP_TEXT_ATLAS_WIDTH,
-            h: BITMAP_TEXT_ATLAS_HEIGHT,
-         }),
-         handle: None,
+         sheets: oxide_text::PagedAtlas::new(BITMAP_TEXT_ATLAS_WIDTH, BITMAP_TEXT_ATLAS_HEIGHT, 1),
+         gpu_sheets: Vec::new(),
+         replaced: Vec::new(),
+         retired_scratch: Vec::new(),
+         missed: false,
+         starved: false,
+         retries: 0,
          revision: 0,
-         next_x: 1,
-         row_y: 1,
-         row_h: 0,
-         glyphs: HashMap::new(),
          smooth: AtlasFontFaces { bundled: Lazy::force(&BUNDLED_FONT_FACES), custom },
          layout: Layout::new(CoordinateSystem::PositiveYDown),
-         scratch_vertices: Vec::with_capacity(256),
-         scratch_indices: Vec::with_capacity(384),
+         scratch: Vec::new(),
       }
    }
 
+   /// Lets the atlas grow to `limit` sheets and replace full ones. Its owner calls
+   /// `publish` after every frame instead of uploading `image` itself.
+   #[must_use]
+   pub fn with_sheet_limit(mut self, limit: usize) -> Self
+   {
+      self.sheets = oxide_text::PagedAtlas::new(BITMAP_TEXT_ATLAS_WIDTH, BITMAP_TEXT_ATLAS_HEIGHT, limit);
+      self.gpu_sheets.clear();
+      self
+   }
+
+   /// Brings the sheets' textures up to date, after a frame was drawn and before it is
+   /// submitted. Returns whether a line was left out that the next frame can draw.
+   pub fn publish(&mut self, uploader: &mut dyn RuntimeImageUploader) -> bool
+   {
+      for handle in self.replaced.drain(..)
+      {
+         uploader.release_a8(handle);
+      }
+      if self.starved
+      {
+         self.sheets.evict_coldest_page();
+      }
+      else if self.sheets.max_pages() > 1
+      {
+         self.sheets.reserve_rows(SPARE_SHEET_ROWS);
+      }
+      let mut uploads = SheetUploads { uploader, replaced: &mut self.replaced };
+      publish_atlas_pages(&mut self.sheets, &mut self.gpu_sheets, &mut self.retired_scratch, &mut uploads, true);
+      self.sheets.begin_frame();
+      // Text that needs more than all sheets together must not draw frames forever.
+      self.retries = if self.missed { self.retries + 1 } else { 0 };
+      let again = self.missed && self.retries <= self.sheets.max_pages();
+      self.missed = false;
+      self.starved = false;
+      again
+   }
+
+    /// The first sheet, for owners that keep a single one.
     #[must_use]
     pub fn image(&self) -> (&[u8], u32, u32) {
-        (&self.data, BITMAP_TEXT_ATLAS_WIDTH, BITMAP_TEXT_ATLAS_HEIGHT)
+        self.sheets.page_image(0).map_or((&[], 0, 0), |(_, _, data, width, height, _)| (data, width, height))
     }
 
     #[must_use]
     pub fn dirty_rect(&self) -> Option<BitmapTextAtlasDirtyRect> {
-        self.dirty
+        let (.., dirty) = self.sheets.page_image(0)?;
+        dirty.map(|rect| BitmapTextAtlasDirtyRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h })
     }
 
     pub fn clear_dirty(&mut self) {
-        self.dirty = None;
+        self.sheets.clear_dirty();
     }
 
    /// Discard cached glyph rasters while retaining fonts, storage, and the image handle.
@@ -348,31 +401,26 @@ impl BitmapTextAtlas {
    /// atlas must be uploaded after recording replacement text and before drawing it.
    pub fn clear_rasters(&mut self)
    {
-      self.data.fill(0);
-      self.dirty = Some(BitmapTextAtlasDirtyRect
+      self.sheets.reset();
+      if let Some(handle) = self.handle().filter(|_| self.sheets.max_pages() == 1)
       {
-         x: 0,
-         y: 0,
-         w: BITMAP_TEXT_ATLAS_WIDTH,
-         h: BITMAP_TEXT_ATLAS_HEIGHT,
-      });
-      self.next_x = 1;
-      self.row_y = 1;
-      self.row_h = 0;
-      self.glyphs.clear();
+         self.set_handle(handle);
+      }
       self.layout.clear();
-      self.scratch_vertices.clear();
-      self.scratch_indices.clear();
       self.revision = self.revision.wrapping_add(1);
    }
 
     #[must_use]
     pub fn handle(&self) -> Option<ImageHandle> {
-        self.handle
+        self.gpu_sheets.first().map(|sheet| sheet.handle)
     }
 
     pub fn set_handle(&mut self, handle: ImageHandle) {
-        self.handle = Some(handle);
+        let Some((id, generation, ..)) = self.sheets.page_image(0) else {
+            return;
+        };
+        self.gpu_sheets.retain(|sheet| sheet.id != id);
+        self.gpu_sheets.insert(0, TextGpuPage { id, generation, handle, pristine: false });
     }
 
     #[must_use]
@@ -389,97 +437,114 @@ impl BitmapTextAtlas {
         style: TextStyle,
         _device_scale: f32,
     ) -> bool {
-        if text.is_empty() || style.px <= 0.0 || style.color.a <= 0.0 {
+        self.draw_text_scaled(encoder, text, x, y, style, 1.0)
+    }
+
+    /// Draws the glyphs of `style` shrunk or grown by `scale` from `x`, `y`, so that text
+    /// that changes size smoothly needs no glyphs of its own at every size.
+    pub fn draw_text_scaled(
+        &mut self,
+        encoder: &mut dyn RenderEncoder,
+        text: &str,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        scale: f32,
+    ) -> bool {
+        if text.is_empty() || style.px <= 0.0 || style.color.a <= 0.0 || scale <= 0.0 {
             return true;
         }
         if style.px < SMOOTH_MIN_PX {
             return false;
         }
-        let Some(atlas_handle) = self.handle else {
+        if self.gpu_sheets.is_empty() {
+            self.missed = true;
+            return false;
+        }
+        let Some(font) = self.smooth.font_for_face(style.face) else {
             return false;
         };
-        if self.smooth.font_for_face(style.face).is_none() {
-            return false;
-        }
-        let origin_x = (x * SMOOTH_OVERSAMPLE).round();
-        let origin_y = (y * SMOOTH_OVERSAMPLE).round();
-        self.layout.reset(
-            &LayoutSettings { x: origin_x, y: origin_y, ..LayoutSettings::default() },
-        );
         let scaled_px = style.px * SMOOTH_OVERSAMPLE;
-        {
-            let font =
-                self.smooth.font_for_face(style.face).expect("smooth font for style face");
-            self.layout.append(&[font], &FontdueTextStyle::new(text, scaled_px, 0));
-        }
+        let Some(px_tenths) = raster_px_tenths(scaled_px) else {
+            return false;
+        };
+        self.layout.reset(&LayoutSettings {
+            x: (x * SMOOTH_OVERSAMPLE).round(),
+            y: (y * SMOOTH_OVERSAMPLE).round(),
+            ..LayoutSettings::default()
+        });
+        self.layout.append(&[font], &FontdueTextStyle::new(text, scaled_px, 0));
 
-        self.scratch_vertices.clear();
-        self.scratch_indices.clear();
-        for index in 0..self.layout.glyphs().len() {
-            let (glyph_index, glyph_px, glyph_x, glyph_y) = {
-                let glyph = &self.layout.glyphs()[index];
-                (glyph.key.glyph_index, glyph.key.px, glyph.x, glyph.y)
+        let face = style.face as usize;
+        let mut used = 0;
+        for glyph in self.layout.glyphs() {
+            let glyph_index = glyph.key.glyph_index;
+            let slot = self.sheets.slot(face, glyph_index, px_tenths).or_else(|| {
+                let (metrics, bitmap) = font.rasterize_indexed(glyph_index, scaled_px);
+                self.revision = self.revision.wrapping_add(u64::from(metrics.width != 0));
+                self.sheets.insert_slot(face, glyph_index, px_tenths, metrics.width as u16, metrics.height as u16, &bitmap)
+            });
+            let Some(slot) = slot else {
+                self.missed = true;
+                self.starved = true;
+                return false;
             };
-            let Some(key) = RasterKey::new(style.face, glyph_index, glyph_px) else {
-                continue;
-            };
-            let entry = if let Some(entry) = self.glyphs.get(&key).copied() {
-                entry
-            } else {
-                let (metrics, bitmap) = {
-                    let font = self
-                        .smooth
-                        .font_for_face(style.face)
-                        .expect("smooth font for style face");
-                    font.rasterize_indexed(glyph_index, glyph_px)
-                };
-                if metrics.width == 0 || metrics.height == 0 {
-                    self.glyphs.insert(key, BitmapTextAtlasEntry { x: 0, y: 0, w: 0, h: 0 });
-                    continue;
-                }
-                let Some(entry) = ensure_glyph_entry(
-                    &mut self.data,
-                    &mut self.dirty,
-                    &mut self.revision,
-                    &mut self.next_x,
-                    &mut self.row_y,
-                    &mut self.row_h,
-                    &mut self.glyphs,
-                    key,
-                    metrics.width,
-                    metrics.height,
-                    &bitmap,
-                ) else {
-                    return false;
-                };
-                entry
-            };
-            if entry.w == 0 || entry.h == 0 {
+            if slot.w == 0 || slot.h == 0 {
                 continue;
             }
-            if !self.push_glyph_quad(
-                entry,
-                glyph_x.round() / SMOOTH_OVERSAMPLE,
-                glyph_y.round() / SMOOTH_OVERSAMPLE,
-                entry.w as f32 / SMOOTH_OVERSAMPLE,
-                entry.h as f32 / SMOOTH_OVERSAMPLE,
-            ) {
+            let quads = sheet_quads(&mut self.scratch, &mut used, slot.page);
+            if !quads.push(slot, [glyph.x.round(), glyph.y.round()], [x, y], scale) {
                 return false;
             }
         }
-        let run = GlyphRun {
-            atlas: atlas_handle,
-            atlas_revision: self.revision,
-            vb: VertexSpan { offset: 0, len: self.scratch_vertices.len() as u32 },
-            ib: IndexSpan { offset: 0, len: self.scratch_indices.len() as u32 },
-            sdf: false,
-            color: style.color,
-        };
-        if run.vb.len > 0 && run.ib.len > 0 {
-            encoder.draw_glyph_run_resolved(&run, &self.scratch_vertices, &self.scratch_indices);
-        }
-        true
+        self.emit(encoder, used, style.color)
     }
+
+   /// Draws the collected quads, or none of them if a sheet has no texture yet.
+   fn emit(&mut self, encoder: &mut dyn RenderEncoder, used: usize, color: Color) -> bool
+   {
+      let lines = &self.scratch[.. used];
+      if lines.iter().any(|quads| self.sheet_texture(quads.sheet).is_none())
+      {
+         self.missed = true;
+         return false;
+      }
+      if used > 1
+      {
+         encoder.group_text_line(quads_bounds(lines), used);
+      }
+      for quads in lines
+      {
+         let run = GlyphRun {
+            atlas: self.sheet_texture(quads.sheet).unwrap_or(ImageHandle(0)),
+            atlas_revision: self.revision,
+            vb: VertexSpan { offset: 0, len: quads.vertices.len() as u32 },
+            ib: IndexSpan { offset: 0, len: quads.indices.len() as u32 },
+            sdf: false,
+            color,
+         };
+         encoder.draw_glyph_run_resolved(&run, &quads.vertices, &quads.indices);
+      }
+      true
+   }
+
+   /// The texture that holds what the sheet holds now, not what it held before it was emptied.
+   fn sheet_texture(&self, sheet: u32) -> Option<ImageHandle>
+   {
+      let generation = (0 .. self.sheets.page_count())
+         .filter_map(|index| self.sheets.page_image(index))
+         .find_map(|(id, generation, ..)| (id == sheet).then_some(generation))?;
+      self.gpu_sheets.iter()
+         .find(|gpu| gpu.id == sheet && gpu.generation == generation)
+         .map(|gpu| gpu.handle)
+   }
+
+   /// `draw_text_aligned` for text at `scale` times the size of `style`.
+   pub fn draw_text_aligned_scaled(&mut self, encoder: &mut dyn RenderEncoder, text: &str, rect: RectF, align: TextAlign, style: TextStyle, scale: f32) -> bool
+   {
+      let x = aligned_x(rect, align, || self.measure_text(text, style) * scale);
+      self.draw_text_scaled(encoder, text, x, rect.y, style, scale)
+   }
 
     pub fn draw_text_aligned(
         &mut self,
@@ -596,148 +661,66 @@ impl BitmapTextAtlas {
             .sum::<f32>()
             / SMOOTH_OVERSAMPLE
     }
-
-    fn push_glyph_quad(
-        &mut self,
-        entry: BitmapTextAtlasEntry,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-    ) -> bool {
-        let base = self.scratch_vertices.len();
-        if base.saturating_add(4) > u16::MAX as usize {
-            return false;
-        }
-        let base = base as u16;
-        let atlas_w = BITMAP_TEXT_ATLAS_WIDTH as f32;
-        let atlas_h = BITMAP_TEXT_ATLAS_HEIGHT as f32;
-        let u0 = entry.x as f32 / atlas_w;
-        let v0 = entry.y as f32 / atlas_h;
-        let u1 = entry.x.saturating_add(entry.w) as f32 / atlas_w;
-        let v1 = entry.y.saturating_add(entry.h) as f32 / atlas_h;
-        self.scratch_vertices.extend_from_slice(&[
-            Vertex { x, y, u: u0, v: v0, rgba: u32::MAX },
-            Vertex { x: x + w, y, u: u1, v: v0, rgba: u32::MAX },
-            Vertex { x, y: y + h, u: u0, v: v1, rgba: u32::MAX },
-            Vertex { x: x + w, y: y + h, u: u1, v: v1, rgba: u32::MAX },
-        ]);
-        self.scratch_indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 2,
-            base + 2,
-            base + 1,
-            base + 3,
-        ]);
-        true
-    }
 }
 
-fn ensure_glyph_entry(
-    data: &mut [u8],
-    dirty: &mut Option<BitmapTextAtlasDirtyRect>,
-    revision: &mut u64,
-    next_x: &mut u32,
-    row_y: &mut u32,
-    row_h: &mut u32,
-    glyphs: &mut HashMap<RasterKey, BitmapTextAtlasEntry>,
-    key: RasterKey,
-    width: usize,
-    height: usize,
-    alpha: &[u8],
-) -> Option<BitmapTextAtlasEntry> {
-    if let Some(entry) = glyphs.get(&key).copied() {
-        return Some(entry);
-    }
-    let w = u32::try_from(width).ok()?;
-    let h = u32::try_from(height).ok()?;
-    let (x, y) = alloc_rect(next_x, row_y, row_h, w, h)?;
-    for row in 0..height {
-        let src = row.saturating_mul(width);
-        let dst = (y as usize)
-            .saturating_add(row)
-            .saturating_mul(BITMAP_TEXT_ATLAS_WIDTH as usize)
-            .saturating_add(x as usize);
-        let end = dst.saturating_add(width).min(data.len());
-        if end > dst {
-            data[dst..end].copy_from_slice(&alpha[src..src + end - dst]);
-        }
-    }
-    mark_dirty(dirty, x, y, w, h);
-    *revision = revision.wrapping_add(1);
-    let entry = BitmapTextAtlasEntry { x, y, w, h };
-    glyphs.insert(key, entry);
-    Some(entry)
+impl SheetQuads
+{
+   /// `at` is the quad's corner in atlas texels, `origin` the point `scale` keeps in place.
+   fn push(&mut self, slot: oxide_text::AtlasSlot, at: [f32; 2], origin: [f32; 2], scale: f32) -> bool
+   {
+      let base = self.vertices.len();
+      if base + 4 > u16::MAX as usize
+      {
+         return false;
+      }
+      let base = base as u16;
+      let atlas_w = BITMAP_TEXT_ATLAS_WIDTH as f32;
+      let atlas_h = BITMAP_TEXT_ATLAS_HEIGHT as f32;
+      let (u0, v0) = (f32::from(slot.x) / atlas_w, f32::from(slot.y) / atlas_h);
+      let (u1, v1) = (f32::from(slot.x + slot.w) / atlas_w, f32::from(slot.y + slot.h) / atlas_h);
+      let (x, y) = (at[0] / SMOOTH_OVERSAMPLE, at[1] / SMOOTH_OVERSAMPLE);
+      let (w, h) = (f32::from(slot.w) / SMOOTH_OVERSAMPLE, f32::from(slot.h) / SMOOTH_OVERSAMPLE);
+      let place = |value: f32, origin: f32| if scale == 1.0 {value} else {origin + (value - origin) * scale};
+      let (x0, x1) = (place(x, origin[0]), place(x + w, origin[0]));
+      let (y0, y1) = (place(y, origin[1]), place(y + h, origin[1]));
+      self.vertices.extend_from_slice(&[
+         Vertex { x: x0, y: y0, u: u0, v: v0, rgba: u32::MAX },
+         Vertex { x: x1, y: y0, u: u1, v: v0, rgba: u32::MAX },
+         Vertex { x: x0, y: y1, u: u0, v: v1, rgba: u32::MAX },
+         Vertex { x: x1, y: y1, u: u1, v: v1, rgba: u32::MAX },
+      ]);
+      self.indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+      true
+   }
 }
 
-fn alloc_rect(
-    next_x: &mut u32,
-    row_y: &mut u32,
-    row_h: &mut u32,
-    w: u32,
-    h: u32,
-) -> Option<(u32, u32)> {
-    if w == 0 || h == 0 {
-        return None;
-    }
-    if next_x.saturating_add(w).saturating_add(1) > BITMAP_TEXT_ATLAS_WIDTH {
-        *row_y = row_y.saturating_add(*row_h).saturating_add(1);
-        *next_x = 1;
-        *row_h = 0;
-    }
-    if row_y.saturating_add(h).saturating_add(1) > BITMAP_TEXT_ATLAS_HEIGHT {
-        return None;
-    }
-    let x = *next_x;
-    let y = *row_y;
-    *next_x = next_x.saturating_add(w).saturating_add(1);
-    *row_h = (*row_h).max(h.saturating_add(1));
-    Some((x, y))
+/// The quads of `sheet` among the first `used` of `scratch`, started if they are missing.
+fn sheet_quads<'a>(scratch: &'a mut Vec<SheetQuads>, used: &mut usize, sheet: u32) -> &'a mut SheetQuads
+{
+   let index = scratch[.. *used].iter().position(|quads| quads.sheet == sheet).unwrap_or_else(|| {
+      if *used == scratch.len()
+      {
+         scratch.push(SheetQuads::default());
+      }
+      let quads = &mut scratch[*used];
+      quads.sheet = sheet;
+      quads.vertices.clear();
+      quads.indices.clear();
+      *used += 1;
+      *used - 1
+   });
+   &mut scratch[index]
 }
 
-fn mark_dirty(
-    dirty: &mut Option<BitmapTextAtlasDirtyRect>,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let x0 = x.min(BITMAP_TEXT_ATLAS_WIDTH);
-    let y0 = y.min(BITMAP_TEXT_ATLAS_HEIGHT);
-    let x1 = x.saturating_add(w).min(BITMAP_TEXT_ATLAS_WIDTH);
-    let y1 = y.saturating_add(h).min(BITMAP_TEXT_ATLAS_HEIGHT);
-    let rect = BitmapTextAtlasDirtyRect {
-        x: x0,
-        y: y0,
-        w: x1.saturating_sub(x0),
-        h: y1.saturating_sub(y0),
-    };
-    if rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    *dirty = Some(match *dirty {
-        Some(old) => {
-            let min_x = old.x.min(rect.x);
-            let min_y = old.y.min(rect.y);
-            let max_x = old.x.saturating_add(old.w).max(rect.x.saturating_add(rect.w));
-            let max_y = old.y.saturating_add(old.h).max(rect.y.saturating_add(rect.h));
-            BitmapTextAtlasDirtyRect {
-                x: min_x,
-                y: min_y,
-                w: max_x
-                    .saturating_sub(min_x)
-                    .min(BITMAP_TEXT_ATLAS_WIDTH.saturating_sub(min_x)),
-                h: max_y
-                    .saturating_sub(min_y)
-                    .min(BITMAP_TEXT_ATLAS_HEIGHT.saturating_sub(min_y)),
-            }
-        }
-        None => rect,
-    });
+fn quads_bounds(lines: &[SheetQuads]) -> RectF
+{
+   let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+   for vertex in lines.iter().flat_map(|quads| &quads.vertices)
+   {
+      (x0, y0) = (x0.min(vertex.x), y0.min(vertex.y));
+      (x1, y1) = (x1.max(vertex.x), y1.max(vertex.y));
+   }
+   RectF::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 #[must_use]

@@ -372,6 +372,17 @@ pub struct AtlasDirtyRect {
     pub h: u32,
 }
 
+/// A glyph's place on one page of a `PagedAtlas`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasSlot
+{
+   pub page: u32,
+   pub x: u16,
+   pub y: u16,
+   pub w: u16,
+   pub h: u16,
+}
+
 pub struct Atlas {
     width: u32,
     height: u32,
@@ -525,6 +536,10 @@ impl Atlas {
         }
         self.mark_dirty(entry.u as u32, entry.v as u32, entry.w as u32, entry.h as u32);
         Some((entry.u as u32, entry.v as u32))
+    }
+
+    fn free_rows(&self) -> u32 {
+        self.height.saturating_sub(self.row_y + self.row_h + 1)
     }
 
     fn alloc_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -924,19 +939,103 @@ impl PagedAtlas {
             let (x, y) = self.pages[index].alloc_rect(w, h)?;
             return Some((index, x, y));
         }
-        let index = self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, page)| !page.pinned)
-            .min_by_key(|(_, page)| (page.last_used, page.id))
-            .map(|(index, _)| index)?;
-        self.pages[index].reset();
-        self.evictions = self.evictions.wrapping_add(1);
-        self.revision = self.revision.wrapping_add(1);
+        let index = self.coldest_page(|page| !page.pinned)?;
+        self.evict_page(index);
         let (x, y) = self.pages[index].alloc_rect(w, h)?;
         Some((index, x, y))
     }
+
+    fn coldest_page(&self, keep: impl Fn(&PagedAtlasPage) -> bool) -> Option<usize> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| keep(page))
+            .min_by_key(|(_, page)| (page.last_used, page.id))
+            .map(|(index, _)| index)
+    }
+
+    fn evict_page(&mut self, index: usize) {
+        self.pages[index].reset();
+        self.evictions = self.evictions.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+   /// The slot of a glyph stored earlier. Its page then stays until the next frame.
+   pub fn slot(&mut self, font: usize, gid: u16, raster_px: u16) -> Option<AtlasSlot>
+   {
+      let key = GlyphKey { font, gid, raster_px };
+      let clock = self.clock.wrapping_add(1);
+      for page in &mut self.pages
+      {
+         if let Some(entry) = page.atlas.map.get_mut(&key)
+         {
+            entry.last_used = clock;
+            page.last_used = clock;
+            page.pinned |= entry.w != 0 && entry.h != 0;
+            self.clock = clock;
+            return Some(AtlasSlot { page: page.id, x: entry.u, y: entry.v, w: entry.w, h: entry.h });
+         }
+      }
+      None
+   }
+
+   /// Stores a glyph that was drawn elsewhere. `None` when no page has room this frame.
+   pub fn insert_slot(&mut self, font: usize, gid: u16, raster_px: u16, w: u16, h: u16, data: &[u8]) -> Option<AtlasSlot>
+   {
+      let (index, x, y) = if w == 0 || h == 0 {(0, 0, 0)}
+         else {self.page_for_rect(u32::from(w), u32::from(h))?};
+      self.clock = self.clock.wrapping_add(1);
+      let clock = self.clock;
+      let page = &mut self.pages[index];
+      if w != 0 && h != 0
+      {
+         let stride = page.atlas.width as usize;
+         let start = y as usize * stride + x as usize;
+         for (row, source) in data.chunks_exact(usize::from(w)).take(usize::from(h)).enumerate()
+         {
+            let destination = start + row * stride;
+            page.atlas.data[destination .. destination + source.len()].copy_from_slice(source);
+         }
+         page.mark_dirty(AtlasDirtyRect { x, y, w: u32::from(w), h: u32::from(h) });
+         page.pinned = true;
+      }
+      let generation = page.next_slot_generation;
+      page.next_slot_generation = page.next_slot_generation.wrapping_add(1).max(1);
+      page.last_used = clock;
+      page.atlas.map.insert(
+         GlyphKey { font, gid, raster_px },
+         GlyphAtlasEntry { u: x as u16, v: y as u16, w, h, l: 0, t: 0, last_used: clock, generation },
+      );
+      Some(AtlasSlot { page: page.id, x: x as u16, y: y as u16, w, h })
+   }
+
+   /// Between frames, keeps `rows` free rows on some page, so that the next new glyphs
+   /// find a page that is already published. Adds a page, or empties the one unused longest.
+   pub fn reserve_rows(&mut self, rows: u32)
+   {
+      if self.pages.iter().any(|page| page.atlas.free_rows() >= rows)
+      {
+         return;
+      }
+      if self.pages.len() < self.max_pages
+      {
+         self.add_page();
+      }
+      else if let Some(index) = self.coldest_page(|page| !page.pinned)
+      {
+         self.evict_page(index);
+      }
+   }
+
+   /// Between frames, empties the page unused longest even if the last frame drew from it.
+   /// For when every page held a glyph in use and a new glyph found no room.
+   pub fn evict_coldest_page(&mut self)
+   {
+      if let Some(index) = self.coldest_page(|_| true)
+      {
+         self.evict_page(index);
+      }
+   }
 }
 
 const COVERAGE_CACHE_CAPACITY: usize = 8_192;
