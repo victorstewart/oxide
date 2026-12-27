@@ -323,7 +323,17 @@ static NSString *bullets(NSUInteger count)
 
 - (void)replaceRange:(UITextRange *)range withText:(NSString *)text
 {
-   [self edit:[self span:range] text:text markedSelection:noMark()];
+   NSRange span = [self span:range];
+   if (self.mark.location != NSNotFound && !NSEqualRanges(span, self.mark) &&
+       span.location >= self.mark.location && NSMaxRange(span) <= NSMaxRange(self.mark))
+   {
+      // Replacing only part of an unfinished word updates the composition.
+      NSRange local = NSMakeRange(span.location - self.mark.location, span.length);
+      NSString *word = [[self.content substringWithRange:self.mark] stringByReplacingCharactersInRange:local withString:text];
+      [self setMarkedText:word selectedRange:NSMakeRange(local.location + text.length, 0)];
+      return;
+   }
+   [self edit:span text:text markedSelection:noMark()];
 }
 
 - (void)insertText:(NSString *)text
@@ -353,14 +363,7 @@ static NSString *bullets(NSUInteger count)
       if (!span.location) return;
       span = [self.content rangeOfComposedCharacterSequenceAtIndex:span.location - 1];
    }
-   if (self.mark.location != NSNotFound && span.location >= self.mark.location && NSMaxRange(span) <= NSMaxRange(self.mark))
-   {
-      NSRange local = NSMakeRange(span.location - self.mark.location, span.length);
-      NSString *remaining = [[self.content substringWithRange:self.mark] stringByReplacingCharactersInRange:local withString:@""];
-      [self setMarkedText:remaining selectedRange:NSMakeRange(local.location, 0)];
-      return;
-   }
-   [self edit:span text:@"" markedSelection:noMark()];
+   [self replaceRange:rangeFrom(span) withText:@""];
 }
 
 - (UITextPosition *)beginningOfDocument { return position(0); }

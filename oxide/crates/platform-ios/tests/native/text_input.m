@@ -58,6 +58,13 @@ static bool onSelect(uint32_t field, size_t start, size_t end)
    [view deleteBackward];
    XCTAssertEqualObjects(edited, @"");
    XCTAssertTrue(NSEqualRanges(changed, NSMakeRange(1, 2)));
+   [view setMarkedText:@"한가을" selectedRange:NSMakeRange(2, 0)];
+   UITextPosition *inside = [view positionFromPosition:view.markedTextRange.start offset:1];
+   UITextRange *part = [view textRangeFromPosition:inside toPosition:view.selectedTextRange.start];
+   [view replaceRange:part withText:@""];
+   XCTAssertNotNil(view.markedTextRange);
+   XCTAssertEqualObjects(edited, @"한을");
+   XCTAssertTrue(NSEqualRanges(changed, NSMakeRange(1, 0)));
    for (NSString *word in @[@"pinyin", @"あい", @"한글", @"ภาษา"])
    {
       updates = 0;
