@@ -1433,6 +1433,11 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                     [self closeOnQueue];
                  }
               }
+              else if (self.closed || self->_connection != sendConnection)
+              {
+                 // A late completion may not renew a different stream's request.
+                 outcome = OxideSendOutcomeFailed;
+              }
               else if (error != NULL)
               {
                  outcome = OxideSendOutcomeFailed;
@@ -1469,6 +1474,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    while (YES)
    {
       __block uint64_t remainingNs = 0;
+      __block BOOL finished = NO;
       quic_sync(^{
         remainingNs = monotonic_remaining_ns(deadlineNs);
         if (outcome == OxideSendOutcomePending && remainingNs == 0)
@@ -1479,6 +1485,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
               [self closeOnQueue];
            }
         }
+        // Only a terminal outcome is immutable outside the callback queue.
+        finished = outcome != OxideSendOutcomePending;
         if (outcome == OxideSendOutcomeTimedOut && network_debug_enabled())
         {
            NSLog(@"Oxide network send timeout transport=%@ len=%zu "
@@ -1488,7 +1496,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                  (unsigned long long)timeoutMs);
         }
       });
-      if (outcome != OxideSendOutcomePending)
+      if (finished)
       {
          return outcome == OxideSendOutcomeSucceeded;
       }
