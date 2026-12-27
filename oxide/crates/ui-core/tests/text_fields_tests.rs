@@ -106,6 +106,60 @@ fn text_fields_horizontal_fail_modes_clear_and_restore_value() {
 }
 
 #[test]
+fn text_fields_fail_message_shakes_briefly_and_stays_readable()
+{
+   let failing = |restore_mode|
+   {
+      let mut text = HorizontalShiftingText::new(username_policy(), 32.0, 1_200).with_text("pilot");
+      text.fail_with_message("no connection, try again", restore_mode);
+      text
+   };
+   let mut text = failing(FieldFailRestoreMode::RestoreValue);
+   assert_eq!(text.fail_next_visual_delay_ms(), Some(0));
+   text.advance(100);
+   assert!(text.fail_offset_px().abs() > 1.0);
+   text.advance(320);
+   assert_eq!(text.fail_offset_px(), 0.0, "the shake is as short as before");
+   assert_eq!(text.display_text(), "no connection, try again");
+   assert_eq!(text.fail_next_visual_delay_ms(), Some(1_380), "a resting message needs no frame");
+   text.advance(1_379);
+   assert!(text.is_in_fail_mode());
+   text.advance(1);
+   assert!(!text.is_in_fail_mode());
+   assert_eq!(text.fail_next_visual_delay_ms(), None);
+
+   for (restore_mode, left) in [
+      (FieldFailRestoreMode::RestoreValue, "pilot"),
+      (FieldFailRestoreMode::Clear, ""),
+   ]
+   {
+      let mut text = failing(restore_mode);
+      text.end_fail();
+      assert!(text.can_interact());
+      assert_eq!(text.value(), left, "{restore_mode:?} ends early as it would have ended");
+      text.focus();
+      text.apply_commit("s");
+      assert_eq!(text.value(), format!("{left}s"));
+   }
+}
+
+#[test]
+fn text_fields_secure_text_next_changes_when_its_last_character_is_hidden()
+{
+   let mut secure = SecureText::new(EditableText::new(login_password_policy()));
+   secure.focus();
+   assert_eq!(secure.next_visual_delay_ms(), None);
+   secure.apply_commit("s");
+   assert_eq!(secure.next_visual_delay_ms(), Some(1_500));
+   secure.advance(600);
+   assert_eq!(secure.next_visual_delay_ms(), Some(900));
+   secure.fail_with_message("wrong", FieldFailRestoreMode::Clear);
+   assert_eq!(secure.next_visual_delay_ms(), Some(0));
+   secure.end_fail();
+   assert_eq!((secure.next_visual_delay_ms(), secure.value()), (None, ""));
+}
+
+#[test]
 fn text_fields_horizontal_supports_caret_movement_and_mid_string_insertions() {
     let mut text = HorizontalShiftingText::new(bio_policy(), 32.0, 1_200).with_text("Victor");
     text.focus();

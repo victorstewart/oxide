@@ -7,7 +7,9 @@ use core::ops::Range;
 use oxide_platform_api::TouchId;
 use oxide_renderer_api as gfx;
 
-const FIELD_FAIL_DURATION_MS: u32 = 420;
+// The field shakes briefly; the words stay long enough to be read.
+const FIELD_FAIL_DURATION_MS: u32 = 1_800;
+const FIELD_FAIL_SHAKE_DURATION_MS: u32 = 420;
 const FIELD_FAIL_SHAKE_AMPLITUDE_PX: f32 = 12.0;
 const FIELD_FAIL_SHAKE_CYCLES: f32 = 4.0;
 const SECURE_TEXT_DEFAULT_SHIFT_DISTANCE: f32 = 32.0;
@@ -1242,6 +1244,41 @@ impl HorizontalShiftingText {
         self.state.tick();
     }
 
+   /// Ends a shown message before its time, with what it would have done to the text then.
+   pub fn end_fail(&mut self)
+   {
+      let Some(completed) = self.fail_state.take() else
+      {
+         return;
+      };
+      self.state.clear_fail();
+      match completed.restore_mode
+      {
+         FieldFailRestoreMode::Clear =>
+         {
+            self.state.text.clear();
+            self.caret_index = 0;
+         }
+         FieldFailRestoreMode::RestoreValue =>
+         {
+            self.state.text = completed.original_text;
+            self.caret_index = self.caret_index.min(char_count(&self.state.text));
+         }
+      }
+      self.state.tick();
+   }
+
+   /// When a shown message next looks different: at once while it shakes, then when it ends.
+   #[must_use]
+   pub fn fail_next_visual_delay_ms(&self) -> Option<u32>
+   {
+      let elapsed_ms = self.fail_state.as_ref()?.elapsed_ms;
+      Some(if elapsed_ms < FIELD_FAIL_SHAKE_DURATION_MS { 0 } else
+      {
+         FIELD_FAIL_DURATION_MS.saturating_sub(elapsed_ms)
+      })
+   }
+
     #[must_use]
     pub fn is_in_fail_mode(&self) -> bool {
         self.fail_state.is_some()
@@ -1257,7 +1294,7 @@ impl HorizontalShiftingText {
         let Some(state) = self.fail_state.as_ref() else {
             return 0.0;
         };
-        let progress = (state.elapsed_ms as f32 / FIELD_FAIL_DURATION_MS as f32).clamp(0.0, 1.0);
+        let progress = (state.elapsed_ms as f32 / FIELD_FAIL_SHAKE_DURATION_MS as f32).clamp(0.0, 1.0);
         let wave = (progress * std::f32::consts::TAU * FIELD_FAIL_SHAKE_CYCLES).sin();
         let envelope = (1.0 - progress).max(0.0);
         wave * envelope * FIELD_FAIL_SHAKE_AMPLITUDE_PX
@@ -1287,21 +1324,7 @@ impl HorizontalShiftingText {
             return true;
         }
 
-        let Some(completed) = self.fail_state.take() else {
-            return true;
-        };
-        self.state.clear_fail();
-        match completed.restore_mode {
-            FieldFailRestoreMode::Clear => {
-                self.state.text.clear();
-                self.caret_index = 0;
-            }
-            FieldFailRestoreMode::RestoreValue => {
-                self.state.text = completed.original_text;
-                self.caret_index = self.caret_index.min(char_count(&self.state.text));
-            }
-        }
-        self.state.tick();
+        self.end_fail();
         true
     }
 
@@ -1564,6 +1587,20 @@ impl SecureText {
     pub fn clear_fail(&mut self) {
         self.inner.clear_fail();
     }
+
+   pub fn end_fail(&mut self)
+   {
+      self.inner.end_fail();
+   }
+
+   /// When the field next looks different on its own: its message moves or ends, or the
+   /// characters just typed are hidden.
+   #[must_use]
+   pub fn next_visual_delay_ms(&self) -> Option<u32>
+   {
+      let reveal = (self.revealed_ms_remaining > 0).then_some(self.revealed_ms_remaining);
+      self.inner.fail_next_visual_delay_ms().into_iter().chain(reveal).min()
+   }
 
     #[must_use]
     pub fn is_in_fail_mode(&self) -> bool {
