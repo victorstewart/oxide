@@ -545,3 +545,78 @@ fn draw_bitmap_reference_run(
     ];
     encoder.draw_solid(&vertices, color);
 }
+
+#[test]
+fn european_letters_have_ink_in_each_style_and_preserve_the_primary_baseline()
+{
+   let regular = TextStyle::new(16.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+   let mut atlas = BitmapTextAtlas::new();
+   atlas.set_handle(ImageHandle(55));
+   for style in [regular, regular.bold(), regular.italic()]
+   {
+      let mut reference = CollectingEncoder::default();
+      assert!(atlas.draw_text(&mut reference, "N", 0.0, 0.0, style, 1.0));
+      for name in ["Łódź Gdańsk", "Işık Çağrı", "Dvořák Šťastný", "Erdős", "Ștefan Țurcanu", "Nguyễn Thị Hồng"]
+      {
+         let mut encoder = CollectingEncoder::default();
+         assert!(atlas.draw_text(&mut encoder, name, 0.0, 0.0, style, 1.0));
+         let letters = name.chars().filter(|ch| *ch != ' ');
+         assert_eq!(encoder.glyph_vertices.len(), letters.clone().count() * 4, "{name} {style:?}");
+         let (pixels, width, height) = atlas.image();
+         for (ch, quad) in letters.zip(encoder.glyph_vertices.chunks_exact(4))
+         {
+            let x = (quad[0].u * width as f32).round() as usize;
+            let y = (quad[0].v * height as f32).round() as usize;
+            let w = ((quad[1].x - quad[0].x) * 3.0).round() as usize;
+            let h = ((quad[2].y - quad[0].y) * 3.0).round() as usize;
+            let ink = (y..y + h).any(|row|
+            {
+               let offset = row * width as usize + x;
+               pixels[offset..offset + w].iter().any(|&alpha| alpha > 0)
+            });
+            assert!(ink, "{name} {ch} {style:?}");
+         }
+         if name.starts_with('N')
+         {
+            assert_eq!(&encoder.glyph_vertices[..4], reference.glyph_vertices.as_slice());
+         }
+      }
+   }
+}
+
+#[test]
+fn decomposed_vietnamese_draws_and_measures_like_composed_text()
+{
+   let regular = TextStyle::new(16.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+   let mut atlas = BitmapTextAtlas::new();
+   atlas.set_handle(ImageHandle(56));
+   for style in [regular, regular.bold(), regular.italic()]
+   {
+      let mut reference = CollectingEncoder::default();
+      assert!(atlas.draw_text(&mut reference, "Nguyễn", 0.0, 0.0, style, 1.0));
+      let decomposed = "Nguye\u{302}\u{303}n";
+      let mut actual = CollectingEncoder::default();
+      assert!(atlas.draw_text(&mut actual, decomposed, 0.0, 0.0, style, 1.0));
+      assert_eq!(reference.glyph_vertices, actual.glyph_vertices);
+      assert_eq!(text_width(decomposed, style), text_width("Nguyễn", style));
+      assert_eq!(text_width_pixel_snapped(decomposed, style), text_width_pixel_snapped("Nguyễn", style));
+   }
+}
+
+#[test]
+fn original_letters_keep_their_fontdue_advances_after_using_extra_faces()
+{
+   let regular = TextStyle::new(16.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+   for (style, bytes) in [
+      (regular, include_bytes!("../assets/Asap-Regular.ttf").as_slice()),
+      (regular.bold(), include_bytes!("../assets/Asap-Bold.ttf").as_slice()),
+      (regular.italic(), include_bytes!("../assets/Asap-Italic.ttf").as_slice()),
+   ]
+   {
+      let font = Font::from_bytes(bytes, FontSettings::default()).unwrap();
+      let label = "A café 42";
+      let width = label.chars().map(|ch| font.metrics(ch, style.px * 3.0).advance_width.ceil()).sum::<f32>() / 3.0;
+      assert!(text_width_pixel_snapped("ễ", style) > 0.0);
+      assert_eq!(text_width_pixel_snapped(label, style), width);
+   }
+}

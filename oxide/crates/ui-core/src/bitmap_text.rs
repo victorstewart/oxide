@@ -6,11 +6,10 @@
 
 use crate::elements::{publish_atlas_pages, ImageUploader, TextGpuPage};
 
-use fontdue::{
-    layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle as FontdueTextStyle},
-    Font, FontSettings,
-};
-use once_cell::sync::Lazy;
+use fontdue::{Font, FontSettings};
+use once_cell::sync::{Lazy, OnceCell};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_segmentation::UnicodeSegmentation;
 use oxide_renderer_api::{
     Color, GlyphRun, ImageHandle, IndexSpan, RectF, RenderEncoder, RuntimeImageUploader, Vertex,
     VertexSpan,
@@ -82,12 +81,13 @@ struct BundledFontFaces {
     regular: Option<Font>,
     bold: Option<Font>,
     italic: Option<Font>,
+   extra: [OnceCell<Font>; 3],
 }
 
 impl BundledFontFaces {
     fn new() -> Self {
         let (regular, bold, italic) = load_host_fonts();
-        Self { regular, bold, italic }
+        Self { regular, bold, italic, extra: Default::default() }
     }
 
     fn font_for_face(&self, face: FontFace) -> Option<&Font> {
@@ -98,6 +98,70 @@ impl BundledFontFaces {
             FontFace::Custom => None,
         }
     }
+
+   fn lookup<'a>(&'a self, primary: &'a Font, face: FontFace, ch: char) -> (usize, &'a Font, u16)
+   {
+      if face != FontFace::Custom && !ch.is_ascii() && is_combining_mark(ch)
+      {
+         return (face as usize, primary, 0);
+      }
+      let index = primary.lookup_glyph_index(ch);
+      if index != 0 || face == FontFace::Custom || ch.is_ascii_control()
+      {
+         return (face as usize, primary, index);
+      }
+      let font = self.extra[face as usize].get_or_init(||
+      {
+         let bytes: &[u8] = match face
+         {
+            FontFace::Regular => include_bytes!("../assets/ExtraLetters-Regular.ttf"),
+            FontFace::Bold => include_bytes!("../assets/ExtraLetters-Bold.ttf"),
+            FontFace::Italic => include_bytes!("../assets/ExtraLetters-Italic.ttf"),
+            FontFace::Custom => unreachable!(),
+         };
+         load_bundled_font(bytes).expect("valid bundled extra letters")
+      });
+      let index = font.lookup_glyph_index(ch);
+      if index == 0
+      {
+         return (face as usize, primary, 0);
+      }
+      (FontFace::Custom as usize + 1 + face as usize, font, index)
+   }
+}
+
+/// Keep byte positions in the input even when a decomposed letter becomes a single glyph.
+/// A cluster that still has marks must remain identifiable as requiring external shaping.
+fn letter_indices(text: &str) -> impl Iterator<Item = (usize, char)> + '_
+{
+   let compose = !text.is_ascii() && text.chars().any(is_combining_mark);
+   let mut cluster_end = 0;
+   let mut composed_cluster = false;
+   text.char_indices().filter_map(move |(index, ch)|
+   {
+      if !compose
+      {
+         return Some((index, ch));
+      }
+      if index < cluster_end
+      {
+         return (!composed_cluster).then_some((index, ch));
+      }
+      let cluster = text[index..].graphemes(true).next()?;
+      cluster_end = index + cluster.len();
+      composed_cluster = false;
+      if cluster.len() > ch.len_utf8() && cluster.chars().any(is_combining_mark)
+      {
+         let mut composed = cluster.nfc();
+         let first = composed.next()?;
+         if composed.next().is_none()
+         {
+            composed_cluster = true;
+            return Some((index, first));
+         }
+      }
+      Some((index, ch))
+   })
 }
 
 struct AtlasFontFaces {
@@ -220,7 +284,6 @@ pub struct BitmapTextAtlas {
     retries: usize,
     revision: u64,
     smooth: AtlasFontFaces,
-    layout: Layout,
     scratch: Vec<SheetQuads>,
 }
 
@@ -338,7 +401,6 @@ impl BitmapTextAtlas {
          retries: 0,
          revision: 0,
          smooth: AtlasFontFaces { bundled: Lazy::force(&BUNDLED_FONT_FACES), custom },
-         layout: Layout::new(CoordinateSystem::PositiveYDown),
          scratch: Vec::new(),
       }
    }
@@ -409,7 +471,6 @@ impl BitmapTextAtlas {
       {
          self.set_handle(handle);
       }
-      self.layout.clear();
       self.revision = self.revision.wrapping_add(1);
    }
 
@@ -471,17 +532,28 @@ impl BitmapTextAtlas {
         let Some(px_tenths) = raster_px_tenths(scaled_px) else {
             return false;
         };
-        self.layout.reset(&LayoutSettings {
-            x: (x * SMOOTH_OVERSAMPLE).round(),
-            y: (y * SMOOTH_OVERSAMPLE).round(),
-            ..LayoutSettings::default()
-        });
-        self.layout.append(&[font], &FontdueTextStyle::new(text, scaled_px, 0));
-
-        let face = style.face as usize;
-        let mut used = 0;
-        for glyph in self.layout.glyphs() {
-            let glyph_index = glyph.key.glyph_index;
+      // Match fontdue's positive-Y-down layout, keeping the original baseline across faces.
+      let line = font.horizontal_line_metrics(scaled_px);
+      let mut baseline = (y * SMOOTH_OVERSAMPLE).round() + line.map_or(0.0, |m| m.ascent.ceil());
+      let mut pen = 0.0_f32;
+      let mut used = 0;
+      for (_, ch) in letter_indices(text)
+      {
+         if ch == '\n'
+         {
+            pen = 0.0;
+            baseline += line.map_or(0.0, |m| m.new_line_size.ceil());
+            continue;
+         }
+         if ch.is_ascii_control()
+         {
+            continue;
+         }
+         let (face, font, glyph_index) = self.smooth.bundled.lookup(font, style.face, ch);
+         let metrics = font.metrics_indexed(glyph_index, scaled_px);
+         let left = (x * SMOOTH_OVERSAMPLE).round() + (pen + metrics.bounds.xmin).floor();
+         let top = baseline + (-metrics.bounds.height - metrics.bounds.ymin).floor();
+         pen += metrics.advance_width.ceil();
             let slot = self.sheets.slot(face, glyph_index, px_tenths).or_else(|| {
                 let (metrics, bitmap) = font.rasterize_indexed(glyph_index, scaled_px);
                 self.revision = self.revision.wrapping_add(u64::from(metrics.width != 0));
@@ -496,7 +568,7 @@ impl BitmapTextAtlas {
                 continue;
             }
             let quads = sheet_quads(&mut self.scratch, &mut used, slot.page);
-            if !quads.push(slot, [glyph.x.round(), glyph.y.round()], [x, y], scale) {
+            if !quads.push(slot, [left, top], [x, y], scale) {
                 return false;
             }
         }
@@ -655,12 +727,13 @@ impl BitmapTextAtlas {
             return text_width_bitmap(text, style);
         };
         let scaled_px = style.px * SMOOTH_OVERSAMPLE;
-        text.chars()
-            .filter(|ch| *ch != '\n')
-            .map(|ch| {
-                let glyph_index = font.lookup_glyph_index(ch);
-                font.metrics_indexed(glyph_index, scaled_px).advance_width
-            })
+      letter_indices(text)
+         .filter(|(_, ch)| *ch != '\n')
+         .map(|(_, ch)|
+         {
+            let (_, source, index) = self.smooth.bundled.lookup(font, style.face, ch);
+            source.metrics_indexed(index, scaled_px).advance_width
+         })
             .sum::<f32>()
             / SMOOTH_OVERSAMPLE
     }
@@ -757,7 +830,7 @@ fn text_width_bitmap(text: &str, style: TextStyle) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    let count = text.chars().count() as f32;
+    let count = letter_indices(text).count() as f32;
     glyph * count + spacing * (count - 1.0).max(0.0)
 }
 
@@ -828,11 +901,11 @@ fn smooth_text_width(text: &str, style: TextStyle, pixel_snapped: bool) -> Optio
     let font = BUNDLED_FONT_FACES.font_for_face(style.face)?;
     let scaled_px = style.px * SMOOTH_OVERSAMPLE;
     let mut width = 0.0_f32;
-    for ch in text.chars() {
+    for (_, ch) in letter_indices(text) {
         if ch == '\n' {
             continue;
         }
-        let glyph_index = font.lookup_glyph_index(ch);
+        let (_, font, glyph_index) = BUNDLED_FONT_FACES.lookup(font, style.face, ch);
         let metrics = font.metrics_indexed(glyph_index, scaled_px);
         width += if pixel_snapped { metrics.advance_width.ceil() } else { metrics.advance_width };
     }
@@ -856,7 +929,7 @@ pub(crate) fn text_prefix_widths(text: &str, style: TextStyle, boundaries: &[usi
     let scaled_px = style.px * SMOOTH_OVERSAMPLE;
     let glyph = pixel_size(style) * 8.0;
     let spacing = pixel_size(style) * 1.4;
-    let mut chars = text.char_indices().peekable();
+    let mut chars = letter_indices(text).peekable();
     let mut advance_sum = 0.0_f32;
     let mut count = 0_usize;
     for boundary in boundaries.iter().copied() {
@@ -868,7 +941,8 @@ pub(crate) fn text_prefix_widths(text: &str, style: TextStyle, boundaries: &[usi
             count += 1;
             if let Some(font) = smooth_font {
                 if ch != '\n' {
-                    let metrics = font.metrics_indexed(font.lookup_glyph_index(ch), scaled_px);
+                    let (_, source, index) = BUNDLED_FONT_FACES.lookup(font, style.face, ch);
+                    let metrics = source.metrics_indexed(index, scaled_px);
                     advance_sum += metrics.advance_width;
                 }
             }
@@ -898,7 +972,7 @@ mod prefix_width_tests
    #[test]
    fn one_pass_prefix_widths_match_per_prefix_text_width_bit_for_bit()
    {
-      let texts = ["", "a", "Selection drag over a long single line field", "tab\tand\nnewline", "café naïve 漢字 👍🏽 é", "WAVE To  spaces  "];
+      let texts = ["", "a", "Selection drag over a long single line field", "tab\tand\nnewline", "café naïve 漢字 👍🏽 é", "WAVE To  spaces  ", "Nguye\u{302}\u{303}n"];
       let faces = [FontFace::Regular, FontFace::Bold, FontFace::Italic];
       let mut widths = Vec::new();
       for text in texts
@@ -934,5 +1008,34 @@ mod bundled_font_tests
       {
          assert!(load_bundled_font(bytes).is_some());
       }
+   }
+
+   #[test]
+   fn extra_faces_load_only_on_a_miss_in_the_requested_style()
+   {
+      let fonts = BundledFontFaces::new();
+      for face in [FontFace::Regular, FontFace::Bold, FontFace::Italic]
+      {
+         let primary = fonts.font_for_face(face).unwrap();
+         for (_, ch) in letter_indices("Hello café e\u{301}")
+         {
+            let (key, source, index) = fonts.lookup(primary, face, ch);
+            assert_eq!(key, face as usize);
+            assert!(std::ptr::eq(source, primary));
+            assert_eq!(index, primary.lookup_glyph_index(ch));
+         }
+         assert!(fonts.extra[face as usize].get().is_none());
+         let (key, _, index) = fonts.lookup(primary, face, 'ễ');
+         assert!(key > FontFace::Custom as usize);
+         assert_ne!(index, 0);
+         assert!(fonts.extra[face as usize].get().is_some());
+      }
+   }
+
+   #[test]
+   fn composed_letters_keep_original_byte_offsets_and_unresolved_marks()
+   {
+      let text = "e\u{301}x\u{301}!";
+      assert_eq!(letter_indices(text).collect::<Vec<_>>(), [(0, 'é'), (3, 'x'), (4, '\u{301}'), (6, '!')]);
    }
 }
