@@ -2182,6 +2182,8 @@ fn apple_motion_trampoline_caches_history_and_notifies_subscribers() {
         timestamp_ms: 9,
         has_pressure: 1,
         has_relative_altitude: 1,
+        has_stationary: 0,
+        stationary: 0,
     };
     unsafe {
         oxide_motion_trampoline(&sample);
@@ -2191,6 +2193,26 @@ fn apple_motion_trampoline_caches_history_and_notifies_subscribers() {
     let last = history.last().expect("motion history");
     assert_eq!(last.pressure_pa, Some(101_325.0));
     assert_eq!(last.relative_altitude_m, Some(12.5));
+    assert_eq!(last.stationary, None);
     assert_eq!(last.timestamp_ms, 9);
     assert_eq!(events.lock().expect("motion events").last(), Some(last));
+
+    // Activity reaches subscribers and leaves the pressure history alone.
+    for stationary in [true, false] {
+        let activity = AppleMotionSample {
+            pressure_pa: 0.0,
+            relative_altitude_m: 0.0,
+            has_pressure: 0,
+            has_relative_altitude: 0,
+            has_stationary: 1,
+            stationary: u8::from(stationary),
+            ..sample
+        };
+        unsafe {
+            oxide_motion_trampoline(&activity);
+        }
+        let event = *events.lock().expect("motion events").last().expect("activity event");
+        assert_eq!((event.stationary, event.pressure_pa), (Some(stationary), None));
+    }
+    assert_eq!(service.pressure_history(), history);
 }

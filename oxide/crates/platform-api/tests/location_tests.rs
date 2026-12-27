@@ -36,7 +36,7 @@ fn location_event_update_clones_reading() {
 #[test]
 fn motion_sample_supports_optional_fields() {
     let sample =
-        MotionSample { pressure_pa: None, relative_altitude_m: Some(1.25), timestamp_ms: 42 };
+        MotionSample { pressure_pa: None, relative_altitude_m: Some(1.25), stationary: None, timestamp_ms: 42 };
     assert!(sample.pressure_pa.is_none());
     assert_eq!(sample.relative_altitude_m, Some(1.25));
     assert_eq!(sample.timestamp_ms, 42);

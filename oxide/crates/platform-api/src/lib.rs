@@ -637,6 +637,9 @@ pub trait LocationService: Send + Sync {
 pub struct MotionSample {
     pub pressure_pa: Option<f32>,
     pub relative_altitude_m: Option<f32>,
+    /// Whether the device is at rest, when the system has just judged it. `false` whenever the
+    /// system is unsure, and for a vehicle that is waiting at a light.
+    pub stationary: Option<bool>,
     pub timestamp_ms: u64,
 }
 

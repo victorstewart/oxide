@@ -2312,6 +2312,8 @@ pub struct AppleMotionSample {
     pub timestamp_ms: u64,
     pub has_pressure: u8,
     pub has_relative_altitude: u8,
+    pub has_stationary: u8,
+    pub stationary: u8,
 }
 
 type LocationCallback = Arc<Mutex<alloc::boxed::Box<dyn Fn(LocationEvent) + Send + 'static>>>;
@@ -2652,9 +2654,11 @@ pub unsafe extern "C" fn oxide_motion_trampoline(sample: *const AppleMotionSampl
         } else {
             None
         },
+        stationary: (raw.has_stationary != 0).then_some(raw.stationary != 0),
         timestamp_ms: raw.timestamp_ms,
     };
-    {
+    // The history is for pressure, so a sample without one is only passed on.
+    if raw.has_pressure != 0 || raw.has_relative_altitude != 0 {
         let mut hist =
             APPLE_MOTION_HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if hist.len() >= MOTION_HISTORY_MAX {

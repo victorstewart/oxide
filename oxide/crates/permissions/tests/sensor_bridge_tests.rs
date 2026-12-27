@@ -29,7 +29,7 @@ fn sample_location(ts: u64) -> LocationReading {
 }
 
 fn sample_motion(ts: u64) -> MotionSample {
-    MotionSample { pressure_pa: Some(101_325.0), relative_altitude_m: Some(1.2), timestamp_ms: ts }
+    MotionSample { pressure_pa: Some(101_325.0), relative_altitude_m: Some(1.2), stationary: None, timestamp_ms: ts }
 }
 
 fn permit(bridge: &SensorBridge, domain: PermissionDomain, status: PermissionStatus) {

@@ -43,6 +43,7 @@ fn sample_sensors() -> SensorSnapshot {
         last: Some(MotionSample {
             pressure_pa: Some(101_325.0),
             relative_altitude_m: Some(0.2),
+            stationary: None,
             timestamp_ms: 42,
         }),
         history: Vec::new(),

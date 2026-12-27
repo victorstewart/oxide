@@ -10,6 +10,8 @@ typedef struct {
   uint64_t timestamp_ms;
   uint8_t has_pressure;
   uint8_t has_relative_altitude;
+  uint8_t has_stationary;
+  uint8_t stationary;
 } OxideMotionSample;
 
 _Static_assert(sizeof(OxideMotionSample) == 32,
@@ -19,6 +21,7 @@ _Static_assert(_Alignof(OxideMotionSample) == 8,
 
 static void (*g_motion_callback)(const OxideMotionSample *) = NULL;
 static CMAltimeter *g_altimeter = nil;
+static CMMotionActivityManager *g_activity = nil;
 static NSOperationQueue *g_queue = nil;
 static bool g_is_running = false;
 
@@ -34,6 +37,8 @@ int32_t oxide_host_motion_start(void) {
   if (g_altimeter == nil) {
     g_altimeter = [[CMAltimeter alloc] init];
     g_queue = [[NSOperationQueue alloc] init];
+    // Samples are read in the order they were taken.
+    g_queue.maxConcurrentOperationCount = 1;
   }
 
   if (g_is_running) {
@@ -48,7 +53,7 @@ int32_t oxide_host_motion_start(void) {
                                   return;
                                 }
 
-                                OxideMotionSample sample;
+                                OxideMotionSample sample = {0};
                                 sample.timestamp_ms =
                                     (uint64_t)(data.timestamp * 1000.0);
 
@@ -75,6 +80,34 @@ int32_t oxide_host_motion_start(void) {
                                 }
                               }];
 
+  // Activity needs the same permission as the altimeter. It reports each change,
+  // and the current activity once updates start.
+  if ([CMMotionActivityManager isActivityAvailable]) {
+    if (g_activity == nil) {
+      g_activity = [[CMMotionActivityManager alloc] init];
+    }
+    [g_activity
+        startActivityUpdatesToQueue:g_queue
+                        withHandler:^(CMMotionActivity *_Nullable activity) {
+                          if (activity == nil || g_motion_callback == NULL) {
+                            return;
+                          }
+
+                          OxideMotionSample sample = {0};
+                          sample.timestamp_ms =
+                              (uint64_t)(activity.timestamp * 1000.0);
+                          sample.has_stationary = 1;
+                          // A car at a red light is automotive and stationary.
+                          sample.stationary =
+                              activity.stationary && !activity.automotive &&
+                              !activity.walking && !activity.running &&
+                              !activity.cycling &&
+                              activity.confidence !=
+                                  CMMotionActivityConfidenceLow;
+                          g_motion_callback(&sample);
+                        }];
+  }
+
   g_is_running = true;
   return 0;
 }
@@ -82,6 +115,7 @@ int32_t oxide_host_motion_start(void) {
 void oxide_host_motion_stop(void) {
   if (g_altimeter != nil && g_is_running) {
     [g_altimeter stopRelativeAltitudeUpdates];
+    [g_activity stopActivityUpdates];
     g_is_running = false;
   }
 }
