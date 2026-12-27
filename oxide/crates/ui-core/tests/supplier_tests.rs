@@ -401,3 +401,67 @@ fn platform_breaks_supplement_only_unspaced_scripts()
       assert!(!breaks.contains(&1) && !breaks.contains(&(text.len() - 1)));
    }
 }
+
+#[test]
+fn drawn_advance_matches_measurement_and_visual_cursor_extent()
+{
+   let style = style();
+   let mut screen = Screen::default();
+   let mut atlas = screen.atlas();
+   for text in ["Word", "Café", "אב", "XאבY", "🙂", FAMILY]
+   {
+      let line = text_line(text, style).unwrap();
+      let width = text_width(text, style);
+      close(width, text_width_pixel_snapped(text, style));
+      close(width, line.width);
+      close(line.cursor_x(text.len()), width);
+      screen.begin();
+      if !atlas.draw_text(&mut screen, text, 0.0, 0.0, style, 3.0)
+      {
+         assert!(atlas.publish(&mut screen));
+         screen.begin();
+         assert!(atlas.draw_text(&mut screen, text, 0.0, 0.0, style, 3.0));
+      }
+      assert!(!atlas.publish(&mut screen));
+      let first = screen.draws[0].1[0].x;
+      assert_eq!(screen.draws.iter().map(|(_, vertices)| vertices.len()).sum::<usize>(), line.glyphs.len() * 4);
+      screen.begin();
+      let rect = RectF::new(0.0, 0.0, 200.0, 40.0);
+      assert!(atlas.draw_text_aligned(&mut screen, text, rect, TextAlign::Right, style, 3.0));
+      close(rect.w - (screen.draws[0].1[0].x - first), width);
+      assert!(!atlas.publish(&mut screen));
+   }
+}
+
+#[test]
+fn typing_stops_at_clusters_and_mixed_selections_can_be_disjoint()
+{
+   let style = style();
+   for cluster in [FAMILY, "🇩🇪", "👍🏽", "1️⃣", "é"]
+   {
+      let line = text_line(cluster, style).unwrap();
+      assert!(line.width > 0.0);
+      close(line.cursor_x(0), 0.0);
+      close(line.cursor_x(cluster.len()), line.width);
+      for step in 0..=20
+      {
+         let byte = line.nearest_byte(line.width * step as f32 / 20.0);
+         assert!(byte == 0 || byte == cluster.len(), "split {cluster} at {byte}");
+      }
+      let boxes = line.boxes(0..cluster.len());
+      assert_eq!(boxes.len(), 1);
+      close(boxes[0].start, 0.0);
+      close(boxes[0].end, line.width);
+   }
+   let line = text_line("XאבY", style).unwrap();
+   let prefix = text_width("X", style);
+   close(line.cursor_x(3), prefix + 8.0);
+   assert_eq!(line.nearest_byte(prefix + 8.0), 3);
+   let mut boxes = line.boxes(0..3);
+   boxes.sort_by(|a, b| a.start.total_cmp(&b.start));
+   assert_eq!(boxes.len(), 2);
+   close(boxes[0].start, 0.0);
+   close(boxes[0].end, prefix);
+   close(boxes[1].start, prefix + 8.0);
+   close(boxes[1].end, prefix + 16.0);
+}
