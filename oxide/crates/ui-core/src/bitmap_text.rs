@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 mod cursor;
 mod line;
 mod supplier;
-pub use supplier::{bundled_font_bytes, register_text_supplier, RasterGlyph, TextSupplier};
+pub use supplier::{bundled_font_bytes, line_breaks, register_text_supplier, RasterGlyph, TextSupplier};
 pub use line::{text_line, GlyphFont, TextGlyph, TextLine};
 
 const SMOOTH_MIN_PX: f32 = 4.0;

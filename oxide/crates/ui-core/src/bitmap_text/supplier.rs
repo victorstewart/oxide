@@ -109,3 +109,31 @@ pub(super) fn arrange(text: &str, face: FontFace, primary: &Font, px: f32, heigh
    let cursors = cursor::cursor_places(text, &glyphs, width);
    Some(TextLine { glyphs, width, cursors })
 }
+
+fn uses_word_breaks(ch: char) -> bool
+{
+   matches!(ch as u32,
+      0x0e00..=0x0eff | 0x1000..=0x109f | 0x1780..=0x17ff | 0x19e0..=0x19ff |
+      0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff |
+      0xa9e0..=0xa9ff | 0xaa60..=0xaa7f | 0xf900..=0xfaff | 0xff61..=0xff9f |
+      0x1aff0..=0x1b16f | 0x20000..=0x323af)
+}
+
+/// Extra break opportunities for scripts where spaces alone do not delimit words.
+/// The wrapper still validates these against the original grapheme boundaries.
+pub fn line_breaks(text: &str) -> Vec<usize>
+{
+   let Some(supplier) = SUPPLIER.get() else { return Vec::new() };
+   if text.is_ascii() || !text.chars().any(uses_word_breaks)
+   {
+      return Vec::new();
+   }
+   let mut breaks = supplier.line_breaks(text);
+   breaks.retain(|&byte|
+   {
+      byte != 0 && byte < text.len() && text.is_char_boundary(byte)
+         && (text[..byte].chars().next_back().is_some_and(uses_word_breaks)
+            || text[byte..].chars().next().is_some_and(uses_word_breaks))
+   });
+   breaks
+}

@@ -383,3 +383,21 @@ fn adding_another_emoji_appends_straight_alpha_pixels_to_the_same_texture()
    assert!(atlas.draw_text(&mut screen, "🙂", 0.0, 0.0, style, 3.0));
    assert_eq!(screen.drawn_color().1, saved.as_slice());
 }
+
+#[test]
+fn platform_breaks_supplement_only_unspaced_scripts()
+{
+   use oxide_ui_core::bitmap_text::line_breaks;
+   let _ = style();
+   for word in ["Latin", "Łódź", "Привет", "שלום", "👨‍👩‍👧"]
+   {
+      assert!(line_breaks(word).is_empty());
+   }
+   for word in ["ไทย", "ລາວ", "ខ្មែរ", "မြန်မာ", "中文", "日本語"]
+   {
+      let text = format!("AB{word}{word}CD");
+      let breaks = line_breaks(&text);
+      assert!(breaks.contains(&(2 + word.len())), "{word}");
+      assert!(!breaks.contains(&1) && !breaks.contains(&(text.len() - 1)));
+   }
+}
