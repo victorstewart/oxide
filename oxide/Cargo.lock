@@ -1147,6 +1147,7 @@ dependencies = [
  "once_cell",
  "oxide-networking",
  "oxide-platform-api",
+ "oxide-ui-core",
  "serde_json",
 ]
 
