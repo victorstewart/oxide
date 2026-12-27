@@ -127,6 +127,9 @@ fn smooth_text_width_includes_trailing_advance() {
 #[test]
 fn pixel_snapped_text_width_keeps_trailing_advance() {
     let style = TextStyle::new(7.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+   assert_eq!(text_width("500    ", style), text_width_pixel_snapped("500    ", style));
+   assert_eq!(text_width("5\u{200b}00", style), text_width("500", style));
+   assert_eq!(text_width("500\n5", style), text_width("500", style));
     assert!(text_width_pixel_snapped("500    ", style) > text_width_pixel_snapped("500", style));
 }
 
@@ -255,6 +258,10 @@ fn atlas_glyph_run_matches_retired_fontdue_coverage_and_geometry_exactly() {
         });
         layout.append(&[&font], &FontdueTextStyle::new(label, style.px * OVERSAMPLE, 0));
 
+      let advance = layout.glyphs().iter()
+         .map(|glyph| font.metrics_indexed(glyph.key.glyph_index, glyph.key.px).advance_width.ceil())
+         .sum::<f32>() / OVERSAMPLE;
+      assert_eq!(text_width(label, style), advance);
         let (pixels, atlas_width, atlas_height) = atlas.image();
         let mut candidate_vertex = 0usize;
         for glyph in layout.glyphs() {
