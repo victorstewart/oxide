@@ -555,9 +555,9 @@ static NSString *bullets(NSUInteger count)
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender
 {
-   if (self.isSecureTextEntry) return NO;
    if (action == @selector(paste:)) return UIPasteboard.generalPasteboard.hasStrings;
    if (action == @selector(selectAll:)) return self.hasText && self.selection.length < self.content.length;
+   if (self.isSecureTextEntry) return NO;
    if (action == @selector(copy:) || action == @selector(cut:)) return self.selection.length > 0;
    if (action == @selector(select:)) return self.hasText && !self.selection.length;
    return [super canPerformAction:action withSender:sender];
