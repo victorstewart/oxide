@@ -1384,7 +1384,9 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    {
       return NO;
    }
-   uint64_t overallDeadlineNs = monotonic_deadline_after_ms(timeoutMs);
+   // With an idle limit, a zero total allows progress for as long as needed.
+   uint64_t overallDeadlineNs = timeoutMs == 0 && idleTimeoutMs != 0
+      ? UINT64_MAX : monotonic_deadline_after_ms(timeoutMs);
    // Moves on with every piece, up to the overall deadline.
    __block uint64_t deadlineNs =
        MIN(overallDeadlineNs, monotonic_deadline_after_ms(idleTimeoutMs));
