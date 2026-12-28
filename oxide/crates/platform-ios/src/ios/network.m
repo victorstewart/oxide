@@ -1582,6 +1582,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                   (void)offset;
                   if (buffer != NULL && size > 0)
                   {
+                     // Report progress even while a frame is incomplete.
+                     strongSelf->_metrics.total_bytes += size;
                      [strongSelf.incomingBytes appendBytes:buffer length:size];
                   }
                   return true;
@@ -1660,7 +1662,6 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       NSData *frame =
           [self.incomingBytes subdataWithRange:NSMakeRange(0, frameLength)];
       _metrics.payload_bytes += frame.length;
-      _metrics.total_bytes += frame.length;
       [self.openRequests removeObjectForKey:frame_message_id(frame.bytes)];
       [self.receiveBuffer addObject:frame];
       self.queuedReceiveBytes += frame.length;

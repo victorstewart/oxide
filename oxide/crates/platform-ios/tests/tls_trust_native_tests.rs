@@ -15,6 +15,12 @@ fn closed_stream_rejects_late_send_completions()
    run_native("send", "native send checks passed");
 }
 
+#[test]
+fn tcp_and_quic_report_partial_frames_without_counting_them_twice()
+{
+   run_native("receive", "native receive checks passed");
+}
+
 fn run_native(name: &str, expected: &str)
 {
    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
