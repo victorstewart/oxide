@@ -310,7 +310,7 @@ fn network_bridge_configures_tcp_tls13_fast_open_and_early_writes() {
     assert!(tcp_body.contains("nw_tcp_options_set_enable_fast_open(tcp_options, true);"));
     assert!(source.contains("nw_parameters_set_fast_open_enabled(_tlsParameters, true);"));
     assert!(source.contains("self.state == nw_connection_state_preparing"));
-    assert!(send_body.contains("[self waitForWritableConnection:overallDeadlineNs]"));
+    assert!(send_body.contains("[self waitForWritableConnection:deadlineNs]"));
     assert!(send_body.contains("![self isWritableOnQueue]"));
     assert!(!send_body.contains("[self waitForReady:timeoutMs]"));
 }
@@ -457,7 +457,7 @@ fn network_bridge_closes_terminally_on_invalid_frame_length() {
 }
 
 #[test]
-fn network_bridge_uses_one_monotonic_deadline_for_send() {
+fn network_bridge_ends_a_send_when_nothing_moves_or_time_is_up() {
     let source = include_str!("../src/ios/network.m");
     let wait_body = source_between(
         source,
@@ -474,8 +474,11 @@ fn network_bridge_uses_one_monotonic_deadline_for_send() {
     assert!(wait_body.contains("monotonic_remaining_ns(deadlineNs)"));
     assert!(!wait_body.contains("NSDate"));
     assert!(send_body.contains("uint64_t overallDeadlineNs ="));
-    assert!(send_body.contains("[self waitForWritableConnection:overallDeadlineNs]"));
-    assert!(send_body.contains("monotonic_remaining_ns(overallDeadlineNs)"));
+    assert!(send_body.contains("[self waitForWritableConnection:deadlineNs]"));
+    assert!(send_body.contains("monotonic_remaining_ns(deadlineNs)"));
+    // Both the first idle deadline and each later one end with the overall one.
+    assert_eq!(send_body.matches("MIN(overallDeadlineNs,").count(), 2);
+    assert_eq!(send_body.matches("monotonic_deadline_after_ms(idleTimeoutMs)").count(), 2);
 }
 
 #[test]
@@ -525,7 +528,7 @@ fn network_bridge_serializes_send_start_timeout_and_completion() {
         "- (NSData *)popReceived:(uint64_t)timeoutMs",
     );
     let begin_gate = body
-        .find("monotonic_remaining_ns(overallDeadlineNs) == 0")
+        .find("monotonic_remaining_ns(deadlineNs) == 0")
         .expect("send start deadline gate");
     let state_gate = body
         .find("![self isWritableOnQueue]")
@@ -534,7 +537,7 @@ fn network_bridge_serializes_send_start_timeout_and_completion() {
         .find("nw_connection_send(")
         .expect("serialized Network.framework send");
     let completion_deadline = body[send..]
-        .find("monotonic_remaining_ns(overallDeadlineNs) == 0")
+        .find("monotonic_remaining_ns(deadlineNs) == 0")
         .expect("completion deadline arbitration")
         + send;
 

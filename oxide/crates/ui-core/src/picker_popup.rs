@@ -1,6 +1,8 @@
 use oxide_platform_api::{HapticPattern, TouchId};
 use oxide_renderer_api as gfx;
 
+use crate::ScrollState;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupTapRegion {
     Panel,
@@ -50,17 +52,20 @@ impl PanelPopupState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PickerDragState {
-    touch_id: TouchId,
-    origin_y: f32,
-    origin_position: f32,
+struct PickerDragState
+{
+   touch_id: TouchId,
+   last_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickerColumnState {
-    item_count: usize,
-    position: f32,
-    drag: Option<PickerDragState>,
+pub struct PickerColumnState
+{
+   item_count: usize,
+   scroll: ScrollState,
+   row_height: f32,
+   drag: Option<PickerDragState>,
+   commit_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,23 +89,41 @@ impl PickerColumnCommit {
     }
 }
 
-impl PickerColumnState {
-    #[must_use]
-    pub fn new(item_count: usize, selected_index: usize) -> Self {
-        let mut state = Self { item_count, position: 0.0, drag: None };
-        state.sync_to_index(selected_index);
-        state
-    }
+impl PickerColumnState
+{
+   #[must_use]
+   pub fn new(item_count: usize, selected_index: usize) -> Self
+   {
+      let mut state = Self
+      {
+         item_count,
+         scroll: ScrollState::new(0.0, 0.0),
+         row_height: 1.0,
+         drag: None,
+         commit_pending: false,
+      };
+      state.update_extents();
+      state.sync_to_index(selected_index);
+      state
+   }
+
+   fn update_extents(&mut self)
+   {
+      let viewport = 5.0 * self.row_height;
+      let range = self.item_count.saturating_sub(1) as f32 * self.row_height;
+      self.scroll.update_extents(viewport + range, viewport);
+   }
 
     #[must_use]
     pub fn item_count(&self) -> usize {
         self.item_count
     }
 
-    #[must_use]
-    pub fn position(&self) -> f32 {
-        self.position
-    }
+   #[must_use]
+   pub fn position(&self) -> f32
+   {
+      self.scroll.offset() / self.row_height
+   }
 
     #[must_use]
     pub fn drag_touch_id(&self) -> Option<TouchId> {
@@ -112,18 +135,22 @@ impl PickerColumnState {
         self.drag.is_some()
     }
 
-    pub fn set_item_count(&mut self, item_count: usize) {
-        self.item_count = item_count;
-        self.position = self.clamp_position(self.position);
-        if item_count == 0 {
-            self.drag = None;
-        }
-    }
+   pub fn set_item_count(&mut self, item_count: usize)
+   {
+      if self.item_count != item_count
+      {
+         self.item_count = item_count;
+         self.update_extents();
+         self.sync_to_index(self.snap_index());
+      }
+   }
 
-    pub fn sync_to_index(&mut self, selected_index: usize) {
-        self.drag = None;
-        self.position = self.clamp_position(selected_index as f32);
-    }
+   pub fn sync_to_index(&mut self, selected_index: usize)
+   {
+      self.drag = None;
+      self.commit_pending = false;
+      self.scroll.set_offset(self.clamp_position(selected_index as f32) * self.row_height);
+   }
 
     #[must_use]
     pub fn selected_index(&self) -> usize {
@@ -132,7 +159,7 @@ impl PickerColumnState {
 
     #[must_use]
     pub fn snap_index(&self) -> usize {
-        Self::snap_index_for(self.item_count, self.position)
+        Self::snap_index_for(self.item_count, self.position())
     }
 
     #[must_use]
@@ -161,52 +188,93 @@ impl PickerColumnState {
         position.clamp(0.0, max_index)
     }
 
-    pub fn begin_drag(&mut self, touch_id: TouchId, y: f32) {
-        if self.item_count == 0 {
-            self.drag = None;
-            return;
-        }
-        self.drag = Some(PickerDragState { touch_id, origin_y: y, origin_position: self.position });
-    }
+   pub fn begin_drag(&mut self, touch_id: TouchId, y: f32, row_height: f32)
+   {
+      if self.item_count == 0
+      {
+         return;
+      }
+      let height = row_height.max(1.0);
+      if self.row_height != height
+      {
+         let position = self.position();
+         self.row_height = height;
+         self.update_extents();
+         self.scroll.set_offset(position * height);
+      }
+      self.commit_pending = false;
+      self.scroll.begin_drag();
+      self.drag = Some(PickerDragState { touch_id, last_y: y });
+   }
 
-    pub fn update_drag(&mut self, touch_id: TouchId, y: f32, row_height: f32) -> bool {
-        let Some(drag) = self.drag else {
-            return false;
-        };
-        if drag.touch_id != touch_id {
-            return false;
-        }
-        let safe_row_height = row_height.max(1.0);
-        let drag_dy = y - drag.origin_y;
-        self.position = self.clamp_position(drag.origin_position - drag_dy / safe_row_height);
-        true
-    }
+   pub fn update_drag(&mut self, touch_id: TouchId, y: f32, row_height: f32) -> bool
+   {
+      let Some(drag) = &mut self.drag else
+      {
+         return false;
+      };
+      if drag.touch_id != touch_id
+      {
+         return false;
+      }
+      self.scroll.drag_by((drag.last_y - y) * (self.row_height / row_height.max(1.0)));
+      drag.last_y = y;
+      true
+   }
 
-    pub fn finish_drag(&mut self, touch_id: TouchId) -> Option<PickerColumnCommit> {
-        let Some(drag) = self.drag else {
-            return None;
-        };
-        if drag.touch_id != touch_id {
-            return None;
-        }
-        self.drag = None;
-        let snapped_index = self.snap_index();
-        self.position = snapped_index as f32;
-        Some(PickerColumnCommit::new(snapped_index))
-    }
+   pub fn finish_drag(&mut self, touch_id: TouchId, velocity: f32, now_ms: u64) -> bool
+   {
+      if self.drag_touch_id() != Some(touch_id)
+      {
+         return false;
+      }
+      self.drag = None;
+      let height = self.row_height;
+      let count = self.item_count;
+      self.scroll.release_onto(-velocity, now_ms, |rest|
+      {
+         Self::snap_index_for(count, rest / height) as f32 * height
+      });
+      self.commit_pending = true;
+      true
+   }
 
-    pub fn cancel_drag(&mut self, touch_id: Option<TouchId>) -> bool {
-        let Some(active) = self.drag else {
-            return false;
-        };
-        if let Some(expected) = touch_id {
-            if active.touch_id != expected {
-                return false;
-            }
-        }
-        self.drag = None;
-        true
-    }
+   #[must_use]
+   pub fn is_moving(&self) -> bool
+   {
+      // Even a release exactly on a row needs a frame to deliver its commit.
+      self.commit_pending
+   }
+
+   pub fn advance(&mut self, now_ms: u64) -> Option<PickerColumnCommit>
+   {
+      if !self.commit_pending || self.scroll.advance(now_ms)
+      {
+         return None;
+      }
+      self.commit_pending = false;
+      Some(PickerColumnCommit::new(self.snap_index()))
+   }
+
+   pub fn settle(&mut self) -> Option<PickerColumnCommit>
+   {
+      if self.is_dragging()
+      {
+         self.sync_to_index(self.snap_index());
+      }
+      // Sample the same time-based motion at its end, including any bounce.
+      self.advance(u64::MAX)
+   }
+
+   pub fn cancel_drag(&mut self, touch_id: Option<TouchId>) -> bool
+   {
+      if !self.is_dragging() || (touch_id.is_some() && self.drag_touch_id() != touch_id)
+      {
+         return false;
+      }
+      self.sync_to_index(self.snap_index());
+      true
+   }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,12 +311,12 @@ impl PopupPickerState {
 
     pub fn open(&mut self) {
         self.popup.open();
-        self.cancel_all_drags();
+        self.settle_columns();
     }
 
     pub fn close(&mut self) {
         self.popup.close();
-        self.cancel_all_drags();
+        self.settle_columns();
     }
 
     #[must_use]
@@ -293,13 +361,15 @@ impl PopupPickerState {
         self.popup.classify_tap(panel_rect, x, y)
     }
 
-    pub fn begin_drag(&mut self, column_index: usize, touch_id: TouchId, y: f32) -> bool {
-        let Some(column) = self.columns.get_mut(column_index) else {
-            return false;
-        };
-        column.begin_drag(touch_id, y);
-        true
-    }
+   pub fn begin_drag(&mut self, column_index: usize, touch_id: TouchId, y: f32, row_height: f32) -> bool
+   {
+      let Some(column) = self.columns.get_mut(column_index) else
+      {
+         return false;
+      };
+      column.begin_drag(touch_id, y, row_height);
+      column.is_dragging()
+   }
 
     pub fn update_drag(
         &mut self,
@@ -314,13 +384,26 @@ impl PopupPickerState {
         column.update_drag(touch_id, y, row_height)
     }
 
-    pub fn finish_drag(
-        &mut self,
-        column_index: usize,
-        touch_id: TouchId,
-    ) -> Option<PickerColumnCommit> {
-        self.columns.get_mut(column_index)?.finish_drag(touch_id)
-    }
+   pub fn finish_drag(&mut self, column_index: usize, touch_id: TouchId, velocity: f32, now_ms: u64) -> bool
+   {
+      self.columns.get_mut(column_index).is_some_and(|column| column.finish_drag(touch_id, velocity, now_ms))
+   }
+
+   pub fn advance(&mut self, column_index: usize, now_ms: u64) -> Option<PickerColumnCommit>
+   {
+      self.columns.get_mut(column_index)?.advance(now_ms)
+   }
+
+   pub fn settle(&mut self, column_index: usize) -> Option<PickerColumnCommit>
+   {
+      self.columns.get_mut(column_index)?.settle()
+   }
+
+   #[must_use]
+   pub fn is_moving(&self) -> bool
+   {
+      self.columns.iter().any(PickerColumnState::is_moving)
+   }
 
     pub fn cancel_drag(&mut self, column_index: usize, touch_id: Option<TouchId>) -> bool {
         let Some(column) = self.columns.get_mut(column_index) else {
@@ -338,9 +421,12 @@ impl PopupPickerState {
     pub fn drag_touch_id(&self, column_index: usize) -> Option<TouchId> {
         self.columns.get(column_index).and_then(PickerColumnState::drag_touch_id)
     }
-    fn cancel_all_drags(&mut self) {
-        for column in &mut self.columns {
-            column.cancel_drag(None);
-        }
-    }
+
+   fn settle_columns(&mut self)
+   {
+      for column in &mut self.columns
+      {
+         let _ = column.settle();
+      }
+   }
 }

@@ -16,12 +16,14 @@ fn main() {
     add_objc_source(&mut build, "src/ios/network.m");
     add_objc_source(&mut build, "../platform-apple/src/apple/secure_storage.m");
     if target_os == "ios" {
+        println!("cargo:rerun-if-changed=src/ios/text_input.h");
         for source in [
             "../platform-apple/src/apple/bluetooth.m",
             "src/ios/location.m",
             "src/ios/motion.m",
             "src/ios/host_services.m",
             "src/ios/push.m",
+            "src/ios/text_input.m",
         ] {
             add_objc_source(&mut build, source);
         }

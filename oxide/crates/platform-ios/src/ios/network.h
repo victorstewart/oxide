@@ -83,9 +83,11 @@ bool oxide_ios_quic_metrics(OxideQuicHandle handle,
                             struct OxideQuicMetrics *out_metrics);
 bool oxide_ios_quic_wait_ready(OxideQuicHandle handle, uint64_t timeout_ms);
 void oxide_ios_quic_close(OxideQuicHandle handle);
+// Fails once nothing has moved for idle_timeout_ms, and after timeout_ms in any case.
 bool oxide_ios_quic_send(OxideQuicHandle handle,
                          const uint8_t *data,
                          size_t len,
+                         uint64_t idle_timeout_ms,
                          uint64_t timeout_ms);
 bool oxide_ios_quic_recv(OxideQuicHandle handle,
                          uint8_t *buffer,

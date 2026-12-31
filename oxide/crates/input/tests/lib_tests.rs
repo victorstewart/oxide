@@ -1,6 +1,6 @@
 use oxide_input::{
     GestureConfig, GestureEvent, GestureOutcome, GestureRecognizer, PrimaryTouchTracker,
-    ScrollAccumulator, ScrollPhase, TouchSurfaceEvent, TouchSurfaceRecognizer,
+    ScrollAccumulator, ScrollPhase, TouchSurfaceEvent, TouchSurfaceRecognizer, TouchTarget,
 };
 use oxide_platform_api as api;
 
@@ -38,7 +38,7 @@ fn tap_emitted_within_thresholds() {
     let end = touch(api::TouchId(1), api::TouchPhase::End, 10.5, 19.5);
     let evs = gr.on_touch(&end, 1100);
     assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0], GestureEvent::Tap { id: api::TouchId(1), x: 10.5, y: 19.5 });
+    assert_eq!(evs[0], GestureEvent::Tap { id: api::TouchId(1), x: 10.0, y: 20.0 });
 }
 
 #[test]
@@ -49,8 +49,139 @@ fn touch_event_timestamp_drives_gesture_timing() {
     assert!(gr.on_touch(&start, 0).is_empty());
 
     let mut end = touch(api::TouchId(1), api::TouchPhase::End, 10.0, 20.0);
-    end.timestamp_ns = 1_400_000_000;
-    assert!(gr.on_touch(&end, 0).is_empty());
+    end.timestamp_ns = 1_600_000_000;
+    let held = GestureEvent::LongPress { id: api::TouchId(1), x: 10.0, y: 20.0 };
+    assert_eq!(gr.on_touch(&end, 0), vec![held]);
+}
+
+/// Feeds one finger's moves, given as milliseconds and points to the right of where it began.
+fn press(target: TouchTarget, moves: &[(u64, f32)], end: (u64, f32)) -> Vec<GestureEvent>
+{
+   let mut gr = GestureRecognizer::with_defaults();
+   let mut events = gr.on_touch(&start(1, 100.0, 50.0), 1_000);
+   gr.set_target(api::TouchId(1), target);
+   for (at_ms, dx) in moves
+   {
+      if let Some(due_ms) = gr.next_hold_ms().filter(|due_ms| *due_ms <= 1_000 + at_ms)
+      {
+         events.extend(gr.on_time(due_ms));
+      }
+      events.extend(gr.on_touch(&mv(1, 100.0 + dx, 50.0), 1_000 + at_ms));
+   }
+   if let Some(due_ms) = gr.next_hold_ms().filter(|due_ms| *due_ms <= 1_000 + end.0)
+   {
+      events.extend(gr.on_time(due_ms));
+   }
+   events.extend(gr.on_touch(&self::end(1, 100.0 + end.1, 50.0), 1_000 + end.0));
+   events
+}
+
+#[test]
+fn a_press_counts_by_what_lies_under_it()
+{
+   let id = api::TouchId(1);
+   let button = TouchTarget { hold_ms: None, drags: false, presses: true };
+   let row = TouchTarget { drags: true, ..button };
+   let message = TouchTarget { hold_ms: Some(250), ..row };
+   let icon = TouchTarget { hold_ms: Some(500), ..button };
+   let stopped_list = TouchTarget { presses: false, ..row };
+   let tap = GestureEvent::Tap { id, x: 100.0, y: 50.0 };
+   let hold = GestureEvent::LongPress { id, x: 100.0, y: 50.0 };
+   let drag = |x: f32| GestureEvent::PanStart { id, x, y: 50.0 };
+   let cases: &[(&str, TouchTarget, &[(u64, f32)], (u64, f32), Vec<GestureEvent>)] = &[
+      ("a quick press", button, &[], (80, 0.0), vec![tap.clone()]),
+      ("a slow press on a button", button, &[], (4_000, 0.0), vec![tap.clone()]),
+      ("a slow press on a row", row, &[], (4_000, 0.0), vec![tap.clone()]),
+      ("a sliding press on a button", button, &[(40, 12.0), (80, 30.0)], (900, 40.0), vec![tap.clone()]),
+      ("a shaky press on a row", row, &[(40, 8.0)], (90, 9.0), vec![tap.clone()]),
+      ("a drag on a row", row, &[(40, 12.0)], (2_000, 12.0), vec![drag(112.0)]),
+      ("a drag from a button", button, &[(40, 30.0), (80, 50.0)], (2_000, 50.0), vec![drag(150.0)]),
+      ("a still hold", message, &[], (400, 0.0), vec![hold.clone()]),
+      ("a press shorter than the hold", message, &[], (240, 0.0), vec![tap.clone()]),
+      ("a shaky hold", icon, &[(100, 6.0)], (700, 6.0), vec![hold.clone()]),
+      ("a slide is no hold", icon, &[(100, 20.0)], (900, 20.0), vec![tap.clone()]),
+      ("a drag is no hold", message, &[(100, 12.0)], (900, 12.0), vec![drag(112.0)]),
+      ("a hold can turn into a drag", icon, &[(600, 0.0), (700, 12.0)], (2_000, 12.0), vec![hold.clone(), drag(112.0)]),
+      ("a touch that stopped a list", stopped_list, &[], (80, 0.0), vec![]),
+      ("a drag after stopping a list", stopped_list, &[(40, 12.0)], (2_000, 12.0), vec![drag(112.0)]),
+   ];
+   for (name, target, moves, end, expected) in cases
+   {
+      let mut events = press(*target, moves, *end);
+      events.retain(|event| !matches!(event, GestureEvent::PanEnd { .. }));
+      assert_eq!(&events, expected, "{name}");
+   }
+}
+
+#[test]
+fn a_hold_comes_from_the_clock_and_only_once()
+{
+   let mut gr = GestureRecognizer::with_defaults();
+   // Touches carry the system's own time, which has nothing to do with the caller's.
+   let mut touch = start(1, 10.0, 20.0);
+   touch.timestamp_ns = 9_000_000_000_000;
+   assert!(gr.on_touch(&touch, 1_000).is_empty());
+   gr.set_target(api::TouchId(1), TouchTarget { hold_ms: Some(250), drags: true, presses: true });
+   assert_eq!(gr.next_hold_ms(), Some(1_250));
+   assert!(gr.on_time(1_249).is_empty());
+   assert_eq!(gr.on_time(1_250), vec![GestureEvent::LongPress { id: api::TouchId(1), x: 10.0, y: 20.0 }]);
+   assert_eq!(gr.next_hold_ms(), None);
+   assert!(gr.on_time(5_000).is_empty());
+   let mut lift = end(1, 10.0, 20.0);
+   lift.timestamp_ns = touch.timestamp_ns + 800_000_000;
+   assert!(gr.on_touch(&lift, 1_800).is_empty());
+}
+
+#[test]
+fn a_second_tap_counts_from_the_first_ones_lift()
+{
+   let id = api::TouchId(2);
+   let double = GestureEvent::DoubleTap { id, x: 30.0, y: 10.0 };
+   let single = |x: f32| GestureEvent::Tap { id, x, y: 10.0 };
+   // The first press lasts 800 ms. The profile it opened can be held, the second tap can't.
+   for (name, gap_ms, x, lasts_ms, expected) in [
+      ("nearby and soon", 300, 30.0, 60, double.clone()),
+      ("held long", 100, 30.0, 2_000, double),
+      ("too late", 301, 30.0, 60, single(30.0)),
+      ("too far", 100, 60.0, 60, single(60.0)),
+   ]
+   {
+      let mut gr = GestureRecognizer::with_defaults();
+      gr.on_touch(&start(1, 10.0, 10.0), 0);
+      gr.set_target(api::TouchId(1), TouchTarget { hold_ms: None, drags: false, presses: true });
+      assert_eq!(gr.on_touch(&end(1, 10.0, 10.0), 800), vec![GestureEvent::Tap { id: api::TouchId(1), x: 10.0, y: 10.0 }]);
+      gr.on_touch(&start(2, x, 10.0), 800 + gap_ms);
+      let hold_ms = Some(500).filter(|_| lasts_ms > 500);
+      gr.set_target(id, TouchTarget { hold_ms, drags: false, presses: true });
+      assert_eq!(gr.on_time(800 + gap_ms + lasts_ms), vec![], "{name}");
+      assert_eq!(gr.on_touch(&end(2, x, 10.0), 800 + gap_ms + lasts_ms), vec![expected], "{name}");
+   }
+}
+
+#[test]
+fn a_flick_keeps_the_speed_of_its_last_moments()
+{
+   // Ten points every 8 ms are 1250 points a second.
+   for (name, rest_ms, expected) in [
+      ("lifted at once", 0, 1_250.0..=1_251.0),
+      ("lifted where the finger was", 8, 1_000.0..=1_250.0),
+      ("rested first", 200, 0.0..=0.0),
+   ]
+   {
+      let mut gr = GestureRecognizer::with_defaults();
+      gr.on_touch(&start(1, 0.0, 0.0), 1_000);
+      for step in 1..=10
+      {
+         gr.on_touch(&mv(1, 0.0, step as f32 * 10.0), 1_000 + step * 8);
+      }
+      let events = gr.on_touch(&end(1, 0.0, 100.0), 1_080 + rest_ms);
+      let [GestureEvent::PanEnd { vx, vy, .. }] = events.as_slice() else
+      {
+         panic!("{name}: {events:?}");
+      };
+      assert_eq!(*vx, 0.0, "{name}");
+      assert!(expected.contains(vy), "{name}: {vy}");
+   }
 }
 
 #[test]
@@ -59,7 +190,7 @@ fn tap_recognized_after_small_move() {
     assert!(gr.on_touch(&start(1, 10.0, 10.0), 0).is_empty());
     assert!(gr.on_touch(&mv(1, 12.0, 10.0), 50).is_empty());
     let events = gr.on_touch(&end(1, 12.0, 10.0), 150);
-    assert_eq!(events, vec![GestureEvent::Tap { id: api::TouchId(1), x: 12.0, y: 10.0 }]);
+    assert_eq!(events, vec![GestureEvent::Tap { id: api::TouchId(1), x: 10.0, y: 10.0 }]);
 }
 
 #[test]
@@ -67,7 +198,7 @@ fn tap_suppressed_when_moved_too_far() {
     let mut gr = GestureRecognizer::with_defaults();
     let start = touch(api::TouchId(2), api::TouchPhase::Start, 0.0, 0.0);
     gr.on_touch(&start, 0);
-    // move beyond tap_max_move
+    // move beyond pan_min_move
     let end = touch(api::TouchId(2), api::TouchPhase::End, 20.0, 0.0);
     let evs = gr.on_touch(&end, 100);
     assert!(evs.is_empty());
@@ -99,7 +230,7 @@ fn long_press_then_pan_move_and_end_are_ordered() {
     let mut gr = GestureRecognizer::with_defaults();
     gr.on_touch(&start(1, 0.0, 0.0), 0);
     let long = gr.on_touch(&mv(1, 1.0, 0.0), 500);
-    assert_eq!(long, vec![GestureEvent::LongPress { id: api::TouchId(1), x: 1.0, y: 0.0 }]);
+    assert_eq!(long, vec![GestureEvent::LongPress { id: api::TouchId(1), x: 0.0, y: 0.0 }]);
     let begin = gr.on_touch(&mv(1, 20.0, 0.0), 520);
     assert_eq!(begin, vec![GestureEvent::PanStart { id: api::TouchId(1), x: 20.0, y: 0.0 }]);
     let move_events = gr.on_touch(&mv(1, 25.0, 5.0), 540);

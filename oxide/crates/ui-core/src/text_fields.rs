@@ -4,14 +4,15 @@ use crate::{
     text_boundary,
 };
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 use oxide_platform_api::TouchId;
 use oxide_renderer_api as gfx;
 
-const FIELD_FAIL_DURATION_MS: u32 = 420;
+// The field shakes briefly; the words stay long enough to be read.
+const FIELD_FAIL_DURATION_MS: u32 = 1_800;
+const FIELD_FAIL_SHAKE_DURATION_MS: u32 = 420;
 const FIELD_FAIL_SHAKE_AMPLITUDE_PX: f32 = 12.0;
 const FIELD_FAIL_SHAKE_CYCLES: f32 = 4.0;
-const SECURE_TEXT_DEFAULT_SHIFT_DISTANCE: f32 = 32.0;
-const SECURE_TEXT_DEFAULT_ANIMATION_DURATION_MS: u32 = 1_200;
 const SECURE_TEXT_REVEAL_DURATION_MS: u32 = 1_500;
 const TEXT_INPUT_OPTIONS_HEIGHT_PT: f32 = 30.0;
 const TEXT_INPUT_OPTIONS_ARROW_HEIGHT_PT: f32 = 6.0;
@@ -883,15 +884,30 @@ struct FieldFailState {
     elapsed_ms: u32,
 }
 
+/// Writes caret positions for ascending UTF-8 byte boundaries into reusable storage.
+pub fn text_prefix_widths(text: &str, style: TextStyle, boundaries: &[usize], out: &mut Vec<f32>)
+{
+   crate::bitmap_text::text_prefix_widths(text, style, boundaries, out);
+}
+
+#[derive(Clone)]
+struct MarkedText
+{
+   shown: String,
+   bytes: Range<usize>,
+   selected: Range<usize>,
+   caret_byte: usize,
+}
+
 pub struct HorizontalShiftingText {
     policy: TextFieldPolicy,
     state: ShiftingTextInputState,
     caret_index: usize,
-    shift_distance: f32,
-    animation_duration_ms: u32,
-    elapsed_ms: u32,
-    paused: bool,
+    // The bits of an f32, a part of the field's width so that it holds while the field grows or
+    // shrinks. Drawing sets it, and an app may be shared between threads.
+    scroll: AtomicU32,
     fail_state: Option<FieldFailState>,
+    marked: Option<MarkedText>,
 }
 
 impl core::fmt::Debug for HorizontalShiftingText {
@@ -900,10 +916,7 @@ impl core::fmt::Debug for HorizontalShiftingText {
             .field("policy", &self.policy)
             .field("text", &self.state.text)
             .field("caret_index", &self.caret_index)
-            .field("shift_distance", &self.shift_distance)
-            .field("animation_duration_ms", &self.animation_duration_ms)
-            .field("elapsed_ms", &self.elapsed_ms)
-            .field("paused", &self.paused)
+            .field("scroll", &self.scroll(1.0))
             .field("fail_state", &self.fail_state)
             .finish()
     }
@@ -927,27 +940,23 @@ impl Clone for HorizontalShiftingText {
             policy: self.policy.clone(),
             state,
             caret_index: self.caret_index.min(char_count(&self.state.text)),
-            shift_distance: self.shift_distance,
-            animation_duration_ms: self.animation_duration_ms,
-            elapsed_ms: self.elapsed_ms,
-            paused: self.paused,
+            scroll: AtomicU32::new(self.scroll.load(Ordering::Relaxed)),
             fail_state: self.fail_state.clone(),
+            marked: self.marked.clone(),
         }
     }
 }
 
 impl HorizontalShiftingText {
     #[must_use]
-    pub fn new(policy: TextFieldPolicy, shift_distance: f32, animation_duration_ms: u32) -> Self {
+    pub fn new(policy: TextFieldPolicy) -> Self {
         Self {
             policy,
             state: ShiftingTextInputState::default(),
             caret_index: 0,
-            shift_distance: shift_distance.max(0.0),
-            animation_duration_ms: animation_duration_ms.max(1),
-            elapsed_ms: 0,
-            paused: false,
+            scroll: AtomicU32::new(0),
             fail_state: None,
+            marked: None,
         }
     }
 
@@ -962,7 +971,52 @@ impl HorizontalShiftingText {
         &self.policy
     }
 
+   /// Selection counts grapheme clusters within the unfinished text.
+   pub fn set_marked_text(&mut self, text: &str, selected: Range<usize>)
+   {
+      if text.is_empty() || self.is_in_fail_mode()
+      {
+         self.clear_marked_text();
+         return;
+      }
+      let count = char_count(text);
+      let start = selected.start.min(count);
+      let end = selected.end.clamp(start, count);
+      let at = self.text_before_caret().len();
+      let mut shown = String::with_capacity(self.text().len() + text.len());
+      shown.push_str(&self.text()[..at]);
+      shown.push_str(text);
+      shown.push_str(&self.text()[at..]);
+      self.marked = Some(MarkedText {
+         shown,
+         bytes: at..at + text.len(),
+         selected: start..end,
+         caret_byte: at + byte_index_for_char(text, end),
+      });
+   }
+
+   #[must_use]
+   pub fn marked_text(&self) -> Option<(&str, Range<usize>)>
+   {
+      let mark = self.marked.as_ref()?;
+      Some((&mark.shown[mark.bytes.clone()], mark.selected.clone()))
+   }
+
+   pub fn confirm_marked_text(&mut self)
+   {
+      if let Some(mark) = self.marked.take()
+      {
+         self.apply_commit(&mark.shown[mark.bytes]);
+      }
+   }
+
+   pub fn clear_marked_text(&mut self)
+   {
+      self.marked = None;
+   }
+
     pub fn set_text(&mut self, input: &str) {
+        self.clear_marked_text();
         self.cancel_fail_mode();
         let sanitized = self.policy.sanitize_external_input(input);
         self.set_state_text(sanitized);
@@ -980,6 +1034,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn clear(&mut self) {
+        self.clear_marked_text();
         self.cancel_fail_mode();
         self.state.set_text(String::new(), self.policy.filter(), self.policy.max_length());
         self.caret_index = 0;
@@ -987,6 +1042,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn apply_commit(&mut self, input: &str) {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             return;
         }
@@ -1040,6 +1096,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn replace_char_range(&mut self, range: Range<usize>, input: &str) -> bool {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             return false;
         }
@@ -1062,9 +1119,9 @@ impl HorizontalShiftingText {
         next.push_str(prefix.as_str());
         next.push_str(replacement.as_str());
         next.push_str(suffix.as_str());
+        let caret_index = char_count(&next[..prefix.len() + replacement.len()]);
         let next = self.policy.sanitize(next.as_str());
-        let caret_index =
-            (prefix_len + char_count(replacement.as_str())).min(char_count(next.as_str()));
+        let caret_index = caret_index.min(char_count(next.as_str()));
         let changed = next != current;
         if changed {
             self.set_state_text(next);
@@ -1092,6 +1149,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn focus(&mut self) {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             return;
         }
@@ -1101,6 +1159,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn blur(&mut self) {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             self.blur_preserving_text();
             return;
@@ -1111,6 +1170,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn blur_preserving_text(&mut self) {
+        self.clear_marked_text();
         self.state.on_blur();
         self.state.tick();
     }
@@ -1127,17 +1187,11 @@ impl HorizontalShiftingText {
 
     #[must_use]
     pub fn display_text(&self) -> &str {
+        if let Some(mark) = &self.marked
+        {
+           return &mark.shown;
+        }
         self.fail_state.as_ref().map_or(self.text(), |state| state.message.as_str())
-    }
-
-    #[must_use]
-    pub fn shift_distance(&self) -> f32 {
-        self.shift_distance
-    }
-
-    #[must_use]
-    pub fn animation_duration_ms(&self) -> u32 {
-        self.animation_duration_ms
     }
 
     pub fn advance(&mut self, delta_ms: u32) {
@@ -1147,25 +1201,7 @@ impl HorizontalShiftingText {
         if self.advance_fail_state(delta_ms) {
             return;
         }
-        if self.paused {
-            return;
-        }
-        let duration = self.animation_duration_ms.max(1);
-        let increment = delta_ms % duration;
-        self.elapsed_ms = (self.elapsed_ms + increment) % duration;
         self.state.tick();
-    }
-
-    pub fn pause(&mut self) {
-        self.paused = true;
-    }
-
-    pub fn resume(&mut self) {
-        self.paused = false;
-    }
-
-    pub fn reset(&mut self) {
-        self.elapsed_ms = 0;
     }
 
     #[must_use]
@@ -1177,10 +1213,16 @@ impl HorizontalShiftingText {
         if self.is_in_fail_mode() {
             return;
         }
-        self.caret_index = index.min(char_count(&self.state.text));
+        let index = index.min(char_count(&self.state.text));
+        if index != self.caret_index
+        {
+           self.clear_marked_text();
+           self.caret_index = index;
+        }
     }
 
     pub fn move_caret_left(&mut self) {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             return;
         }
@@ -1190,6 +1232,7 @@ impl HorizontalShiftingText {
     }
 
     pub fn move_caret_right(&mut self) {
+        self.clear_marked_text();
         if self.is_in_fail_mode() {
             return;
         }
@@ -1207,21 +1250,38 @@ impl HorizontalShiftingText {
 
     #[must_use]
     pub fn display_text_before_caret(&self) -> &str {
-        self.fail_state.as_ref().map_or(self.text_before_caret(), |state| state.message.as_str())
+        if let Some(mark) = &self.marked
+        {
+           return &mark.shown[..mark.caret_byte];
+        }
+        self.fail_state.as_ref().map_or_else(|| self.text_before_caret(), |state| state.message.as_str())
     }
 
-    #[must_use]
-    pub fn offset(&self) -> f32 {
-        if self.is_in_fail_mode() {
-            return 0.0;
-        }
-        if self.shift_distance <= 0.0 {
-            return 0.0;
-        }
-        let duration = self.animation_duration_ms.max(1) as f32;
-        let progress = self.elapsed_ms as f32 / duration;
-        self.shift_distance * progress
-    }
+   /// How far to the left the text of the focused field is drawn. A text wider than the field
+   /// moves only as far as its caret needs to stay in sight, and rests until the caret moves.
+   pub fn scroll_to_caret(&self, caret_x: f32, text_width: f32, field_width: f32) -> f32
+   {
+      let overflow = text_width - field_width;
+      if !self.is_focused() || field_width <= 0.0 || overflow <= 0.0
+      {
+         self.scroll.store(0, Ordering::Relaxed);
+         return 0.0;
+      }
+      let scroll = self
+         .scroll(field_width)
+         .max(caret_x - field_width)
+         .min(caret_x)
+         .clamp(0.0, overflow);
+      self.scroll.store((scroll / field_width).to_bits(), Ordering::Relaxed);
+      scroll
+   }
+
+   /// The scroll of the last drawn frame in a field of this width.
+   #[must_use]
+   pub fn scroll(&self, field_width: f32) -> f32
+   {
+      f32::from_bits(self.scroll.load(Ordering::Relaxed)) * field_width
+   }
 
     pub fn fail_with_message(&mut self, message: &str, restore_mode: FieldFailRestoreMode) {
         assert!(!message.is_empty(), "fail message must not be empty");
@@ -1242,6 +1302,41 @@ impl HorizontalShiftingText {
         self.state.tick();
     }
 
+   /// Ends a shown message before its time, with what it would have done to the text then.
+   pub fn end_fail(&mut self)
+   {
+      let Some(completed) = self.fail_state.take() else
+      {
+         return;
+      };
+      self.state.clear_fail();
+      match completed.restore_mode
+      {
+         FieldFailRestoreMode::Clear =>
+         {
+            self.state.text.clear();
+            self.caret_index = 0;
+         }
+         FieldFailRestoreMode::RestoreValue =>
+         {
+            self.state.text = completed.original_text;
+            self.caret_index = self.caret_index.min(char_count(&self.state.text));
+         }
+      }
+      self.state.tick();
+   }
+
+   /// When a shown message next looks different: at once while it shakes, then when it ends.
+   #[must_use]
+   pub fn fail_next_visual_delay_ms(&self) -> Option<u32>
+   {
+      let elapsed_ms = self.fail_state.as_ref()?.elapsed_ms;
+      Some(if elapsed_ms < FIELD_FAIL_SHAKE_DURATION_MS { 0 } else
+      {
+         FIELD_FAIL_DURATION_MS.saturating_sub(elapsed_ms)
+      })
+   }
+
     #[must_use]
     pub fn is_in_fail_mode(&self) -> bool {
         self.fail_state.is_some()
@@ -1257,7 +1352,7 @@ impl HorizontalShiftingText {
         let Some(state) = self.fail_state.as_ref() else {
             return 0.0;
         };
-        let progress = (state.elapsed_ms as f32 / FIELD_FAIL_DURATION_MS as f32).clamp(0.0, 1.0);
+        let progress = (state.elapsed_ms as f32 / FIELD_FAIL_SHAKE_DURATION_MS as f32).clamp(0.0, 1.0);
         let wave = (progress * std::f32::consts::TAU * FIELD_FAIL_SHAKE_CYCLES).sin();
         let envelope = (1.0 - progress).max(0.0);
         wave * envelope * FIELD_FAIL_SHAKE_AMPLITUDE_PX
@@ -1287,21 +1382,7 @@ impl HorizontalShiftingText {
             return true;
         }
 
-        let Some(completed) = self.fail_state.take() else {
-            return true;
-        };
-        self.state.clear_fail();
-        match completed.restore_mode {
-            FieldFailRestoreMode::Clear => {
-                self.state.text.clear();
-                self.caret_index = 0;
-            }
-            FieldFailRestoreMode::RestoreValue => {
-                self.state.text = completed.original_text;
-                self.caret_index = self.caret_index.min(char_count(&self.state.text));
-            }
-        }
-        self.state.tick();
+        self.end_fail();
         true
     }
 
@@ -1338,15 +1419,15 @@ impl HorizontalShiftingText {
             return false;
         }
         let insert_at = byte_index_for_char(next, *caret_index);
-        let pending_len = char_count(pending);
+        let inserted_end = insert_at + pending.len();
         let mut candidate = next.clone();
         candidate.insert_str(insert_at, pending);
         pending.clear();
         let Some(accepted) = self.policy.accept_edit(&candidate) else {
             return false;
         };
+        *caret_index = char_count(&candidate[..inserted_end]).min(char_count(&accepted));
         *next = accepted;
-        *caret_index = (*caret_index + pending_len).min(char_count(next));
         true
     }
 }
@@ -1437,17 +1518,13 @@ impl SecureText {
     #[must_use]
     pub fn new(password: EditableText) -> Self {
         Self::from_horizontal_shifting_text(
-            HorizontalShiftingText::new(
-                password.policy().clone(),
-                SECURE_TEXT_DEFAULT_SHIFT_DISTANCE,
-                SECURE_TEXT_DEFAULT_ANIMATION_DURATION_MS,
-            )
-            .with_text(password.value()),
+            HorizontalShiftingText::new(password.policy().clone()).with_text(password.value()),
         )
     }
 
     #[must_use]
-    pub fn from_horizontal_shifting_text(password: HorizontalShiftingText) -> Self {
+    pub fn from_horizontal_shifting_text(mut password: HorizontalShiftingText) -> Self {
+        password.clear_marked_text();
         Self { inner: password, revealed_ms_remaining: 0, revealed_range: None }
     }
 
@@ -1489,6 +1566,7 @@ impl SecureText {
     pub fn apply_commit(&mut self, input: &str) {
         let previous_value = self.inner.value().to_owned();
         let previous_caret = self.inner.caret_index();
+        let suffix_bytes = previous_value.len() - self.inner.text_before_caret().len();
         self.secure_now();
         self.inner.apply_commit(input);
         if input.chars().any(|ch| ch == '\u{8}' || ch == '\u{7f}') {
@@ -1497,11 +1575,35 @@ impl SecureText {
         if self.inner.value() == previous_value {
             return;
         }
-        let inserted_end = self.inner.caret_index();
-        if inserted_end > previous_caret {
-            self.reveal_range(previous_caret..inserted_end);
-        }
+        self.reveal_insert(previous_caret, suffix_bytes);
     }
+
+   pub fn replace_char_range(&mut self, range: Range<usize>, input: &str) -> bool
+   {
+      self.secure_now();
+      let start = range.start.min(char_count(self.inner.value()));
+      let suffix_bytes = self.value().len() - byte_index_for_char(self.value(), range.end.max(start));
+      let changed = self.inner.replace_char_range(range, input);
+      if changed
+      {
+         self.reveal_insert(start, suffix_bytes);
+      }
+      changed
+   }
+
+   // A joiner at the end of the insertion can pull part of the password into its last cluster.
+   fn reveal_insert(&mut self, start: usize, suffix_bytes: usize)
+   {
+      let mut end = self.caret_index();
+      if self.inner.text_before_caret().len() > self.value().len().saturating_sub(suffix_bytes)
+      {
+         end = end.saturating_sub(1);
+      }
+      if end > start
+      {
+         self.reveal_range(start..end);
+      }
+   }
 
     pub fn apply_edit(&mut self, input: &str) {
         let previous_value = self.inner.value().to_owned();
@@ -1565,6 +1667,20 @@ impl SecureText {
         self.inner.clear_fail();
     }
 
+   pub fn end_fail(&mut self)
+   {
+      self.inner.end_fail();
+   }
+
+   /// When the field next looks different on its own: its message moves or ends, or the
+   /// characters just typed are hidden.
+   #[must_use]
+   pub fn next_visual_delay_ms(&self) -> Option<u32>
+   {
+      let reveal = (self.revealed_ms_remaining > 0).then_some(self.revealed_ms_remaining);
+      self.inner.fail_next_visual_delay_ms().into_iter().chain(reveal).min()
+   }
+
     #[must_use]
     pub fn is_in_fail_mode(&self) -> bool {
         self.inner.is_in_fail_mode()
@@ -1580,10 +1696,16 @@ impl SecureText {
         self.inner.fail_offset_px()
     }
 
-    #[must_use]
-    pub fn offset(&self) -> f32 {
-        self.inner.offset()
-    }
+   pub fn scroll_to_caret(&self, caret_x: f32, text_width: f32, field_width: f32) -> f32
+   {
+      self.inner.scroll_to_caret(caret_x, text_width, field_width)
+   }
+
+   #[must_use]
+   pub fn scroll(&self, field_width: f32) -> f32
+   {
+      self.inner.scroll(field_width)
+   }
 
     #[must_use]
     pub fn caret_index(&self) -> usize {

@@ -57,7 +57,7 @@ fn text_fields_editable_rejects_invalid_and_overflow_commits_without_partial_cha
 
 #[test]
 fn text_fields_horizontal_set_uses_external_normalization_policy() {
-    let mut text = HorizontalShiftingText::new(username_policy(), 48.0, 1_200);
+    let mut text = HorizontalShiftingText::new(username_policy());
     text.set_text("Oxide UI!!");
     assert_eq!(text.text(), "oxide");
 }
@@ -72,13 +72,13 @@ fn text_fields_editable_set_keeps_generic_sanitization_without_external_token_sp
 #[test]
 fn text_fields_horizontal_blur_trims_finished_text_and_clears_blank_values() {
     let mut trimmed =
-        HorizontalShiftingText::new(bio_policy(), 32.0, 1_200).with_text("  build labs  ");
+        HorizontalShiftingText::new(bio_policy()).with_text("  build labs  ");
     trimmed.focus();
     trimmed.blur();
     assert_eq!(trimmed.value(), "build labs");
     assert!(!trimmed.is_focused());
 
-    let mut cleared = HorizontalShiftingText::new(bio_policy(), 32.0, 1_200).with_text("   ");
+    let mut cleared = HorizontalShiftingText::new(bio_policy()).with_text("   ");
     cleared.focus();
     cleared.blur();
     assert_eq!(cleared.value(), "");
@@ -88,7 +88,7 @@ fn text_fields_horizontal_blur_trims_finished_text_and_clears_blank_values() {
 #[test]
 fn text_fields_horizontal_fail_modes_clear_and_restore_value() {
     let mut cleared =
-        HorizontalShiftingText::new(username_policy(), 32.0, 1_200).with_text("pilot");
+        HorizontalShiftingText::new(username_policy()).with_text("pilot");
     cleared.focus();
     cleared.fail_with_message("taken", FieldFailRestoreMode::Clear);
     assert_eq!(cleared.display_text(), "taken");
@@ -98,7 +98,7 @@ fn text_fields_horizontal_fail_modes_clear_and_restore_value() {
     assert!(!cleared.is_in_fail_mode());
 
     let mut restored =
-        HorizontalShiftingText::new(username_policy(), 32.0, 1_200).with_text("pilot");
+        HorizontalShiftingText::new(username_policy()).with_text("pilot");
     restored.fail_with_message("checking", FieldFailRestoreMode::RestoreValue);
     restored.advance(HorizontalShiftingText::fail_duration_ms());
     assert_eq!(restored.value(), "pilot");
@@ -106,8 +106,96 @@ fn text_fields_horizontal_fail_modes_clear_and_restore_value() {
 }
 
 #[test]
+fn text_fields_fail_message_shakes_briefly_and_stays_readable()
+{
+   let failing = |restore_mode|
+   {
+      let mut text = HorizontalShiftingText::new(username_policy()).with_text("pilot");
+      text.fail_with_message("no connection, try again", restore_mode);
+      text
+   };
+   let mut text = failing(FieldFailRestoreMode::RestoreValue);
+   assert_eq!(text.fail_next_visual_delay_ms(), Some(0));
+   text.advance(100);
+   assert!(text.fail_offset_px().abs() > 1.0);
+   text.advance(320);
+   assert_eq!(text.fail_offset_px(), 0.0, "the shake is as short as before");
+   assert_eq!(text.display_text(), "no connection, try again");
+   assert_eq!(text.fail_next_visual_delay_ms(), Some(1_380), "a resting message needs no frame");
+   text.advance(1_379);
+   assert!(text.is_in_fail_mode());
+   text.advance(1);
+   assert!(!text.is_in_fail_mode());
+   assert_eq!(text.fail_next_visual_delay_ms(), None);
+
+   for (restore_mode, left) in [
+      (FieldFailRestoreMode::RestoreValue, "pilot"),
+      (FieldFailRestoreMode::Clear, ""),
+   ]
+   {
+      let mut text = failing(restore_mode);
+      text.end_fail();
+      assert!(text.can_interact());
+      assert_eq!(text.value(), left, "{restore_mode:?} ends early as it would have ended");
+      text.focus();
+      text.apply_commit("s");
+      assert_eq!(text.value(), format!("{left}s"));
+   }
+}
+
+#[test]
+fn text_fields_long_text_keeps_its_caret_in_sight_and_rests()
+{
+   // Ten letters, each 10 wide, in a field 60 wide.
+   let mut text = HorizontalShiftingText::new(bio_policy()).with_text("abcdefghij");
+   let draw = |text: &HorizontalShiftingText| text.scroll_to_caret(text.caret_index() as f32 * 10.0, 100.0, 60.0);
+   assert_eq!(draw(&text), 0.0, "without focus the text stays");
+   text.focus();
+   for (caret, scroll, why) in [
+      (10, 40.0, "the end comes into sight"),
+      (7, 40.0, "a caret in sight moves nothing"),
+      (4, 40.0, "nor at the left edge"),
+      (2, 20.0, "to the left just far enough"),
+      (8, 20.0, "to the right still in sight"),
+      (9, 30.0, "to the right just far enough"),
+      (0, 0.0, "back to the start"),
+   ]
+   {
+      text.set_caret_index(caret);
+      assert_eq!(draw(&text), scroll, "{why}");
+      text.advance(700);
+      assert_eq!(draw(&text), scroll, "{why}, and it rests");
+      assert_eq!(text.scroll(60.0), scroll, "{why}, for a tap");
+      assert_eq!(text.scroll(30.0), scroll * 0.5, "{why}, in a field half as large");
+   }
+   text.set_caret_index(10);
+   assert_eq!(draw(&text), 40.0);
+   assert_eq!(text.scroll_to_caret(80.0, 80.0, 60.0), 20.0, "a shorter text leaves no gap behind it");
+   assert_eq!(text.scroll_to_caret(50.0, 50.0, 60.0), 0.0, "a text that fits stays");
+   assert_eq!(draw(&text), 40.0);
+   text.blur();
+   assert_eq!(draw(&text), 0.0, "leaving the field shows its start again");
+}
+
+#[test]
+fn text_fields_secure_text_next_changes_when_its_last_character_is_hidden()
+{
+   let mut secure = SecureText::new(EditableText::new(login_password_policy()));
+   secure.focus();
+   assert_eq!(secure.next_visual_delay_ms(), None);
+   secure.apply_commit("s");
+   assert_eq!(secure.next_visual_delay_ms(), Some(1_500));
+   secure.advance(600);
+   assert_eq!(secure.next_visual_delay_ms(), Some(900));
+   secure.fail_with_message("wrong", FieldFailRestoreMode::Clear);
+   assert_eq!(secure.next_visual_delay_ms(), Some(0));
+   secure.end_fail();
+   assert_eq!((secure.next_visual_delay_ms(), secure.value()), (None, ""));
+}
+
+#[test]
 fn text_fields_horizontal_supports_caret_movement_and_mid_string_insertions() {
-    let mut text = HorizontalShiftingText::new(bio_policy(), 32.0, 1_200).with_text("Victor");
+    let mut text = HorizontalShiftingText::new(bio_policy()).with_text("Victor");
     text.focus();
     text.move_caret_left();
     text.move_caret_left();
@@ -123,7 +211,7 @@ fn text_fields_horizontal_supports_caret_movement_and_mid_string_insertions() {
 #[test]
 fn text_fields_horizontal_edits_by_grapheme_cluster() {
     let policy = TextFieldPolicy::new(CharFilter::None).with_max_length(Some(30));
-    let mut text = HorizontalShiftingText::new(policy, 32.0, 1_200).with_text("e\u{301}👨‍👩‍👧‍👦x");
+    let mut text = HorizontalShiftingText::new(policy).with_text("e\u{301}👨‍👩‍👧‍👦x");
     text.focus();
     text.move_caret_left();
     text.move_caret_left();
@@ -166,7 +254,7 @@ fn text_fields_secure_mask_counts_grapheme_clusters() {
 
 #[test]
 fn text_fields_horizontal_replaces_selected_char_range_with_policy_filtering() {
-    let mut text = HorizontalShiftingText::new(bio_policy(), 32.0, 1_200).with_text("Victor Lee");
+    let mut text = HorizontalShiftingText::new(bio_policy()).with_text("Victor Lee");
 
     assert!(text.replace_char_range(7..10, "Stewart!!!"));
     assert_eq!(text.value(), "Victor Stewart");
@@ -503,4 +591,85 @@ fn text_fields_secure_manual_reveal_is_cancelled_by_input_blur_and_failure() {
     secure.advance(HorizontalShiftingText::fail_duration_ms());
     assert_eq!(secure.display_text(), "");
     assert!(!secure.is_in_fail_mode());
+}
+
+#[test]
+fn marked_text_is_shown_at_the_caret_without_changing_the_value()
+{
+   fn require_sync<T: Sync>() {}
+   require_sync::<HorizontalShiftingText>();
+   let mut field = HorizontalShiftingText::new(username_policy()).with_text("az");
+   field.focus();
+   field.set_caret_index(1);
+   let marked = "中👨‍👩‍👧‍👦é";
+   field.set_marked_text(marked, 1..2);
+   assert_eq!(field.marked_text(), Some((marked, 1..2)));
+   assert_eq!(field.value(), "az");
+   assert_eq!(field.text(), "az");
+   assert_eq!(field.text_before_caret(), "a");
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), format!("a{marked}z"));
+   assert_eq!(field.display_text_before_caret(), "a中👨‍👩‍👧‍👦");
+   field.set_marked_text("日本", 1..usize::MAX);
+   assert_eq!(field.marked_text(), Some(("日本", 1..2)));
+   assert_eq!(field.display_text(), "a日本z");
+   assert_eq!(field.clone().display_text_before_caret(), "a日本");
+   field.confirm_marked_text();
+   assert_eq!(field.marked_text(), None);
+   assert_eq!(field.display_text(), "az");
+   field.set_marked_text("BC", 0..0);
+   assert_eq!(field.display_text_before_caret(), "a");
+   field.confirm_marked_text();
+   field.confirm_marked_text();
+   assert_eq!(field.value(), "abcz");
+   assert_eq!(field.caret_index(), 3);
+}
+
+#[test]
+fn marked_text_is_dropped_by_edits_blur_and_failure()
+{
+   type Edit = fn(&mut HorizontalShiftingText);
+   let cases: &[(Edit, &str)] = &[
+      (HorizontalShiftingText::clear_marked_text, "ab"),
+      (|field| field.set_marked_text("", 0..0), "ab"),
+      (|field| field.set_text("new"), "new"),
+      (HorizontalShiftingText::clear, ""),
+      (HorizontalShiftingText::blur, "ab"),
+      (HorizontalShiftingText::blur_preserving_text, "ab"),
+      (|field| field.apply_commit("c"), "abc"),
+      (|field| { field.replace_char_range(0..1, "d"); }, "db"),
+      (|field| field.fail_with_message("error", FieldFailRestoreMode::RestoreValue), "error"),
+   ];
+   for &(edit, expected) in cases
+   {
+      let mut field = HorizontalShiftingText::new(username_policy()).with_text("ab");
+      field.focus();
+      field.set_marked_text("候補", 2..2);
+      edit(&mut field);
+      assert_eq!(field.marked_text(), None);
+      assert_eq!(field.display_text(), expected);
+   }
+}
+
+#[test]
+fn secure_replacement_reveals_only_new_whole_characters()
+{
+   let mut field = SecureText::new(EditableText::new(TextFieldPolicy::new(CharFilter::None)));
+   field.set("ab👩");
+   assert!(field.replace_char_range(1..2, "👨‍👩‍👧‍👦é"));
+   assert_eq!(field.value(), "a👨‍👩‍👧‍👦é👩");
+   assert_eq!(field.display_text(), "*👨‍👩‍👧‍👦é*");
+   assert_eq!(field.caret_index(), 3);
+   field.advance(1_500);
+   assert_eq!(field.display_text(), "****");
+   assert!(field.replace_char_range(1..3, "👧‍"));
+   assert_eq!(field.display_text(), "**");
+   assert!(field.replace_char_range(1..1, "\u{301}"));
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), "**");
+   field.apply_commit("\u{301}");
+   assert_eq!(field.caret_index(), 1);
+   assert_eq!(field.display_text(), "**");
+   assert!(field.replace_char_range(0..1, ""));
+   assert_eq!(field.display_text(), "*");
 }

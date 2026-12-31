@@ -69,3 +69,20 @@ fn camera_preview_publication_callback_is_atomic_and_context_free()
    }
    assert!(!camera.contains("g_oxide_camera_preview_publish_context"));
 }
+
+#[test]
+fn ios_text_input_layouts_match_the_native_snapshot()
+{
+   use oxide_platform_ios::text_input::*;
+   use std::mem::offset_of;
+
+   assert_layout::<OxideTextRect>("OxideTextRect", 16, 4);
+   assert_layout::<OxideTextStop>("OxideTextStop", 16, 8);
+   assert_layout::<OxideTextLine>("OxideTextLine", 32, 8);
+   assert_layout::<OxideTextField>("OxideTextField", 112, 8);
+   assert_layout::<OxideTextCallbacks>("OxideTextCallbacks", 32, 8);
+   assert_eq!(offset_of!(OxideTextField, rect), 16);
+   assert_eq!(offset_of!(OxideTextField, text), 32);
+   assert_eq!(offset_of!(OxideTextField, lines), 80);
+   assert_eq!(offset_of!(OxideTextField, stops), 96);
+}

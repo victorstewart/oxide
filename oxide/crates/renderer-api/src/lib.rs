@@ -502,6 +502,12 @@ pub trait RuntimeImageUploader
       }
    }
 
+   /// Publishes straight-alpha sRGB texels into unused space on an RGBA8 sheet.
+   /// Uploaders that support color glyphs must implement this alongside creation.
+   fn append_rgba8(&mut self, _handle: ImageHandle, _x: u32, _y: u32, _width: u32, _height: u32, _data: &[u8], _row_bytes: usize)
+   {
+   }
+
    /// Releases a runtime RGBA8 resource previously returned by this uploader.
    ///
    /// Uploaders without RGBA runtime resources retain a no-op implementation.
@@ -661,6 +667,9 @@ pub trait RenderEncoder {
     fn draw_glyph_run_resolved(&mut self, run: &GlyphRun, _vertices: &[Vertex], _indices: &[u16]) {
         self.draw_glyph_run(run);
     }
+    /// The next `draws` draws together form one line of text inside `bounds`. An encoder that
+    /// moves or scales each draw by its own bounds uses these for all of them.
+    fn group_text_line(&mut self, _bounds: RectF, _draws: usize) {}
 }
 
 #[inline]

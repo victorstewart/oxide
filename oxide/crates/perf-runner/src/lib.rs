@@ -5552,7 +5552,7 @@ fn authoring_text_fields_case(smoke: bool) -> PerfCaseResult {
             let _ = editable.pop_last();
 
             let mut shifting =
-                ui::HorizontalShiftingText::new(bio_policy.clone(), 32.0, 1_200)
+                ui::HorizontalShiftingText::new(bio_policy.clone())
                     .with_text("Victor");
             shifting.focus();
             shifting.move_caret_left();
@@ -5808,9 +5808,10 @@ fn authoring_popup_wheel_picker_case(smoke: bool) -> PerfCaseResult {
 
             let mut picker = ui::PopupPickerState::new(7, 2);
             picker.open();
-            let begun = picker.begin_drag(0, platform::TouchId(11), 100.0) as u64;
+            let begun = picker.begin_drag(0, platform::TouchId(11), 100.0, 18.0) as u64;
             let updated = picker.update_drag(0, platform::TouchId(11), 42.0, 18.0) as u64;
-            let drag_commit = picker.finish_drag(0, platform::TouchId(11));
+            let _ = picker.finish_drag(0, platform::TouchId(11), 0.0, 0);
+            let drag_commit = picker.advance(0, 5_000);
             let dragged_index = drag_commit
                 .map(|commit| commit.selected_index() as u64)
                 .unwrap_or_default();

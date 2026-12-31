@@ -1237,3 +1237,101 @@ fn variable_font_coordinates_affect_shaping()
 
    assert_ne!(regular_shape.width(), bold_shape.width());
 }
+
+#[test]
+fn paged_atlas_slot_bytes_and_dirty_bounds_follow_the_pixel_format()
+{
+   use oxide_text::AtlasDirtyRect;
+
+   for (mut atlas, bytes) in [(PagedAtlas::new(8, 5, 2), 1_usize), (PagedAtlas::new_rgba8(8, 5, 2), 4)]
+   {
+      assert_eq!(atlas.bytes_per_pixel(), bytes);
+      assert_eq!(atlas.byte_budget(), 80 * bytes as u64);
+      let initial = atlas.stats();
+      for length in [4 * bytes - 1, 4 * bytes + 1]
+      {
+         assert!(atlas.insert_slot(0, 1, 8, 2, 2, &vec![0; length]).is_none());
+         assert_eq!(atlas.stats(), initial);
+         assert!(!atlas.has_dirty_pages());
+         assert_eq!(atlas.slot(0, 1, 8), None);
+      }
+
+      let first = atlas.insert_slot(0, 1, 8, 2, 2, &vec![255; 4 * bytes]).unwrap();
+      assert_eq!((first.x, first.y), (1, 1));
+      atlas.clear_page_dirty(first.page);
+      let glyph: Vec<_> = (1..=4 * bytes as u8).collect();
+      let next = atlas.insert_slot(0, 2, 8, 2, 2, &glyph).unwrap();
+      assert_eq!((next.page, next.x, next.y), (first.page, 4, 1));
+      let dirty = AtlasDirtyRect { x: 4, y: 1, w: 2, h: 2 };
+      assert_eq!(atlas.page_dirty_rect_count(0), 1);
+      assert_eq!(atlas.page_dirty_rect(0, 0), Some(dirty));
+      let (_, _, image, w, h, union) = atlas.page_image(0).unwrap();
+      assert_eq!((w, h, union), (8, 5, Some(dirty)));
+      let mut expected = vec![0; 40 * bytes];
+      for row in 0..2
+      {
+         let base = (row + 1) * 8;
+         expected[(base + 1) * bytes .. (base + 3) * bytes].fill(255);
+         expected[(base + 4) * bytes .. (base + 6) * bytes]
+            .copy_from_slice(&glyph[row * 2 * bytes .. (row + 1) * 2 * bytes]);
+      }
+      assert_eq!(image, expected.as_slice());
+      let stats = atlas.stats();
+      assert_eq!(stats.resident_bytes, 40 * bytes as u64);
+      assert_eq!(stats.occupied_bytes, 8 * bytes as u64);
+      assert_eq!(stats.fragmentation_bytes, 10 * bytes as u64);
+   }
+}
+
+#[test]
+fn paged_atlas_rgba8_is_lazy_and_recycles_only_unpinned_pages()
+{
+   use oxide_text::AtlasDirtyRect;
+
+   let mut atlas = PagedAtlas::new_rgba8(4, 4, 2);
+   atlas.reset();
+   atlas.reserve_rows(1);
+   assert_eq!(atlas.page_count(), 0);
+   assert_eq!(atlas.stats().resident_bytes, 0);
+   assert!(atlas.insert_slot(0, 0, 4, 3, 3, &[7; 36]).is_none());
+   assert_eq!(atlas.page_count(), 0);
+
+   atlas.begin_frame();
+   let first = atlas.insert_slot(0, 1, 4, 2, 2, &[1; 16]).unwrap();
+   let second = atlas.insert_slot(0, 2, 4, 2, 2, &[2; 16]).unwrap();
+   assert_ne!(first.page, second.page);
+   assert_eq!(atlas.stats().resident_bytes, 128);
+   assert!(atlas.insert_slot(0, 3, 4, 1, 1, &[3; 4]).is_none());
+   atlas.end_frame();
+
+   let published = atlas.page_image(0).unwrap().2.to_vec();
+   let generation = atlas.page_image(1).unwrap().1;
+   atlas.clear_dirty();
+   atlas.begin_frame();
+   assert_eq!(atlas.slot(0, 1, 4), Some(first));
+   assert_eq!(atlas.insert_slot(0, 3, 4, 1, 1, &[3; 4]).unwrap().page, second.page);
+   assert_eq!(atlas.page_image(0).unwrap().2, published.as_slice());
+   assert_eq!(atlas.page_image(0).unwrap().5, None);
+   let (_, replacement, pixels, _, _, dirty) = atlas.page_image(1).unwrap();
+   assert_ne!(replacement, generation);
+   assert_eq!(dirty, Some(AtlasDirtyRect { x: 0, y: 0, w: 4, h: 4 }));
+   assert_eq!(atlas.page_dirty_rect_count(1), 0);
+   let mut expected = [0; 64];
+   expected[20..24].fill(3);
+   assert_eq!(pixels, &expected[..]);
+   atlas.end_frame();
+   atlas.reset();
+   assert_eq!(atlas.page_count(), 1);
+   assert_eq!(atlas.page_image(0).unwrap().2, &[0; 64][..]);
+}
+
+#[test]
+fn paged_atlas_rgba8_rejects_outline_coverage()
+{
+   let font = load_font(LATIN_FONT);
+   let mut atlas = PagedAtlas::new_rgba8(64, 64, 1);
+   let mut shaper = TextShaper::default();
+   let mut raster = RasterCtx::default();
+   assert!(bake_paged_text(&mut shaper, &font, 0, "A", 16.0, &mut raster, &mut atlas).is_empty());
+   assert_eq!(atlas.page_count(), 0);
+}

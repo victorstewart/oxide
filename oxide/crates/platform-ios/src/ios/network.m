@@ -123,6 +123,9 @@ static const NSUInteger kOxideOpenRequestsBeforeSweep = 256;
 // A frame of this size is an acknowledgement and gets no answer. It is also the
 // size of the header, whose last eight bytes hold the message ID.
 static const size_t kOxideAckFrameBytes = 16;
+// Network.framework reports a send once it has taken all of its bytes. A long
+// frame goes out in pieces of this size, so that a slow line shows progress.
+static const size_t kOxideSendPieceBytes = 16 * 1024;
 
 static NSNumber *frame_message_id(const uint8_t *frame)
 {
@@ -599,6 +602,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 - (BOOL)waitForWritableConnection:(uint64_t)deadlineNs;
 - (BOOL)sendBytes:(const uint8_t *)data
             length:(size_t)len
+       idleTimeout:(uint64_t)idleTimeoutMs
            timeout:(uint64_t)timeoutMs;
 - (NSData *)popReceived:(uint64_t)timeoutMs;
 - (void)setReceiveWaker:(OxideQuicReceiveWaker)wake context:(void *)context;
@@ -1373,14 +1377,20 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 
 - (BOOL)sendBytes:(const uint8_t *)data
             length:(size_t)len
+       idleTimeout:(uint64_t)idleTimeoutMs
            timeout:(uint64_t)timeoutMs
 {
    if (data == NULL || len == 0)
    {
       return NO;
    }
-   uint64_t overallDeadlineNs = monotonic_deadline_after_ms(timeoutMs);
-   if (![self waitForWritableConnection:overallDeadlineNs])
+   // With an idle limit, a zero total allows progress for as long as needed.
+   uint64_t overallDeadlineNs = timeoutMs == 0 && idleTimeoutMs != 0
+      ? UINT64_MAX : monotonic_deadline_after_ms(timeoutMs);
+   // Moves on with every piece, up to the overall deadline.
+   __block uint64_t deadlineNs =
+       MIN(overallDeadlineNs, monotonic_deadline_after_ms(idleTimeoutMs));
+   if (![self waitForWritableConnection:deadlineNs])
    {
       return NO;
    }
@@ -1394,7 +1404,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    // Admission and completion share the callback queue so timeout has one
    // winner and can only cancel the connection that accepted this send.
    quic_sync(^{
-     if (monotonic_remaining_ns(overallDeadlineNs) == 0 ||
+     if (monotonic_remaining_ns(deadlineNs) == 0 ||
          ![self isWritableOnQueue])
      {
         return;
@@ -1403,51 +1413,73 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
      sendConnection = self->_connection;
      started = YES;
      [self noteSentFrame:data length:len];
-     nw_connection_send(
-         sendConnection, content, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
-         ^(nw_error_t error) {
-           if (outcome != OxideSendOutcomePending)
-           {
+     // All pieces are queued at once, so no other frame can get between them.
+     for (size_t offset = 0; offset < len; offset += kOxideSendPieceBytes)
+     {
+        size_t pieceLength = MIN(len - offset, kOxideSendPieceBytes);
+        BOOL last = offset + pieceLength == len;
+        dispatch_data_t piece =
+            dispatch_data_create_subrange(content, offset, pieceLength);
+        nw_connection_send(
+            sendConnection, piece, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
+            ^(nw_error_t error) {
+              if (outcome != OxideSendOutcomePending)
+              {
+                 return;
+              }
+              if (monotonic_remaining_ns(deadlineNs) == 0)
+              {
+                 outcome = OxideSendOutcomeTimedOut;
+                 if (self->_connection == sendConnection)
+                 {
+                    [self closeOnQueue];
+                 }
+              }
+              else if (self.closed || self->_connection != sendConnection)
+              {
+                 // A late completion may not renew a different stream's request.
+                 outcome = OxideSendOutcomeFailed;
+              }
+              else if (error != NULL)
+              {
+                 outcome = OxideSendOutcomeFailed;
+                 if (network_debug_enabled())
+                 {
+                    NSLog(@"Oxide network send error transport=%@ "
+                          @"len=%zu error=%@",
+                          network_transport_name(self.currentFallback), len,
+                          error);
+                 }
+              }
+              else if (last)
+              {
+                 outcome = OxideSendOutcomeSucceeded;
+              }
+              else
+              {
+                 deadlineNs = MIN(overallDeadlineNs,
+                                  monotonic_deadline_after_ms(idleTimeoutMs));
+                 // The request is still on its way, so nothing may count this
+                 // connection as idle or the request as forgotten.
+                 [self noteSentFrame:data length:len];
+                 return;
+              }
               dispatch_semaphore_signal(sem);
-              return;
-           }
-           if (monotonic_remaining_ns(overallDeadlineNs) == 0)
-           {
-              outcome = OxideSendOutcomeTimedOut;
-              if (self->_connection == sendConnection)
-              {
-                 [self closeOnQueue];
-              }
-           }
-           else if (error == NULL)
-           {
-              outcome = OxideSendOutcomeSucceeded;
-           }
-           else
-           {
-              outcome = OxideSendOutcomeFailed;
-              if (network_debug_enabled())
-              {
-                 NSLog(@"Oxide network send error transport=%@ "
-                       @"len=%zu error=%@",
-                       network_transport_name(self.currentFallback), len,
-                       error);
-              }
-           }
-           dispatch_semaphore_signal(sem);
-         });
+            });
+     }
    });
    if (!started)
    {
       return NO;
    }
 
-   uint64_t remainingNs = monotonic_remaining_ns(overallDeadlineNs);
-   dispatch_time_t deadline = dispatch_deadline_for_remaining(remainingNs);
-   if (dispatch_semaphore_wait(sem, deadline) != 0)
+   while (YES)
    {
+      __block uint64_t remainingNs = 0;
+      __block BOOL finished = NO;
       quic_sync(^{
-        if (outcome == OxideSendOutcomePending)
+        remainingNs = monotonic_remaining_ns(deadlineNs);
+        if (outcome == OxideSendOutcomePending && remainingNs == 0)
         {
            outcome = OxideSendOutcomeTimedOut;
            if (self->_connection == sendConnection)
@@ -1455,16 +1487,24 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
               [self closeOnQueue];
            }
         }
+        // Only a terminal outcome is immutable outside the callback queue.
+        finished = outcome != OxideSendOutcomePending;
         if (outcome == OxideSendOutcomeTimedOut && network_debug_enabled())
         {
            NSLog(@"Oxide network send timeout transport=%@ len=%zu "
-                 @"timeout_ms=%llu",
+                 @"idle_timeout_ms=%llu timeout_ms=%llu",
                  network_transport_name(self.currentFallback), len,
+                 (unsigned long long)idleTimeoutMs,
                  (unsigned long long)timeoutMs);
         }
       });
+      if (finished)
+      {
+         return outcome == OxideSendOutcomeSucceeded;
+      }
+      dispatch_semaphore_wait(sem,
+                              dispatch_deadline_for_remaining(remainingNs));
    }
-   return outcome == OxideSendOutcomeSucceeded;
 }
 
 - (NSData *)popReceived:(uint64_t)timeoutMs
@@ -1544,6 +1584,8 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
                   (void)offset;
                   if (buffer != NULL && size > 0)
                   {
+                     // Report progress even while a frame is incomplete.
+                     strongSelf->_metrics.total_bytes += size;
                      [strongSelf.incomingBytes appendBytes:buffer length:size];
                   }
                   return true;
@@ -1622,7 +1664,6 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
       NSData *frame =
           [self.incomingBytes subdataWithRange:NSMakeRange(0, frameLength)];
       _metrics.payload_bytes += frame.length;
-      _metrics.total_bytes += frame.length;
       [self.openRequests removeObjectForKey:frame_message_id(frame.bytes)];
       [self.receiveBuffer addObject:frame];
       self.queuedReceiveBytes += frame.length;
@@ -1969,6 +2010,7 @@ void oxide_ios_quic_close(OxideQuicHandle handle)
 bool oxide_ios_quic_send(OxideQuicHandle handle,
                            const uint8_t *data,
                            size_t len,
+                           uint64_t idle_timeout_ms,
                            uint64_t timeout_ms)
 {
    if (handle == NULL || data == NULL || len == 0)
@@ -1977,7 +2019,10 @@ bool oxide_ios_quic_send(OxideQuicHandle handle,
    }
    OxideQuicConnection *connection =
        (__bridge OxideQuicConnection *)handle;
-   return [connection sendBytes:data length:len timeout:timeout_ms];
+   return [connection sendBytes:data
+                         length:len
+                    idleTimeout:idle_timeout_ms
+                        timeout:timeout_ms];
 }
 
 bool oxide_ios_quic_recv(OxideQuicHandle handle,

@@ -15,10 +15,11 @@ use oxide_platform_api as api;
 /// Configuration for gesture recognition thresholds.
 #[derive(Debug, Clone, Copy)]
 pub struct GestureConfig {
-    pub tap_max_ms: u64,
+    /// How far a press may slide where nothing under it can be dragged.
     pub tap_max_move: f32,
     pub long_ms: u64,
     pub pan_min_move: f32,
+    /// The longest time from one tap's lift to the next touch of a double tap.
     pub double_tap_max_ms: u64,
     pub double_tap_max_move: f32,
 }
@@ -26,17 +27,29 @@ pub struct GestureConfig {
 impl Default for GestureConfig {
     fn default() -> Self {
         Self {
-            tap_max_ms: 220,
-            tap_max_move: 8.0,
-            long_ms: 450,
-            pan_min_move: 6.0,
-            double_tap_max_ms: 320,
-            double_tap_max_move: 12.0,
+            tap_max_move: 44.0,
+            long_ms: 500,
+            pan_min_move: 10.0,
+            double_tap_max_ms: 300,
+            double_tap_max_move: 44.0,
         }
     }
 }
 
-/// High-level gesture outputs.
+/// What lies under a new touch. Only the caller can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchTarget
+{
+   /// How long a still finger must rest there to hold it, or None if it can't be held.
+   pub hold_ms: Option<u64>,
+   /// Something there follows the finger, so a slide is a drag and not a press.
+   pub drags: bool,
+   /// False for a touch that already did its work, such as stopping a moving list.
+   pub presses: bool,
+}
+
+/// High-level gesture outputs. A press belongs to what the finger went down on, so taps
+/// and holds carry the point where it did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GestureEvent {
     Tap { id: api::TouchId, x: f32, y: f32 },
@@ -233,22 +246,122 @@ struct Track {
     last_x: f32,
     last_y: f32,
     start_ms: u64,
-    last_ms: u64,
+    /// When the touch began on the caller's clock, which `on_time` reads.
+    began_ms: u64,
     state: TrackState,
+    target: TouchTarget,
+    second_tap: bool,
+    velocity: VelocityTracker,
 }
 
-impl Track {
-    fn new(x: f32, y: f32, t: u64) -> Self {
-        Self {
-            start_x: x,
-            start_y: y,
-            last_x: x,
-            last_y: y,
-            start_ms: t,
-            last_ms: t,
-            state: TrackState::Pending,
-        }
-    }
+impl Track
+{
+   fn moved_to(&self, x: f32, y: f32) -> f32
+   {
+      (x - self.start_x).hypot(y - self.start_y)
+   }
+
+   fn holds_until(&self) -> Option<u64>
+   {
+      self.target.hold_ms.filter(|_| self.state == TrackState::Pending)
+         .map(|hold_ms| self.began_ms.saturating_add(hold_ms))
+   }
+
+   fn held_by(&self, t_ms: u64) -> bool
+   {
+      self.target.hold_ms.is_some_and(|hold_ms| t_ms.saturating_sub(self.start_ms) >= hold_ms)
+   }
+}
+
+const VELOCITY_SAMPLE_CAP: usize = 8;
+const VELOCITY_WINDOW_NS: u64 = 100_000_000;
+const MIN_VELOCITY_SPAN_NS: u64 = 8_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct VelocitySample
+{
+   timestamp_ns: u64,
+   x: f32,
+   y: f32,
+}
+
+/// Measures how fast a finger moved over the last tenth of a second. A finger that rested
+/// before it lifted has no speed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VelocityTracker
+{
+   samples: [VelocitySample; VELOCITY_SAMPLE_CAP],
+   head: usize,
+   len: usize,
+}
+
+impl VelocityTracker
+{
+   pub fn reset(&mut self)
+   {
+      self.head = 0;
+      self.len = 0;
+   }
+
+   pub fn record(&mut self, timestamp_ns: u64, x: f32, y: f32)
+   {
+      if !x.is_finite() || !y.is_finite()
+      {
+         return;
+      }
+      let sample = VelocitySample { timestamp_ns, x, y };
+      if self.len > 0
+      {
+         let latest = (self.head + VELOCITY_SAMPLE_CAP - 1) % VELOCITY_SAMPLE_CAP;
+         if timestamp_ns < self.samples[latest].timestamp_ns
+         {
+            return;
+         }
+         if timestamp_ns == self.samples[latest].timestamp_ns
+         {
+            self.samples[latest] = sample;
+            return;
+         }
+      }
+      self.samples[self.head] = sample;
+      self.head = (self.head + 1) % VELOCITY_SAMPLE_CAP;
+      self.len = (self.len + 1).min(VELOCITY_SAMPLE_CAP);
+   }
+
+   /// The time and place of the last sample.
+   #[must_use]
+   pub fn latest(&self) -> Option<(u64, f32, f32)>
+   {
+      (self.len > 0).then(|| {
+         let sample = self.samples[(self.head + VELOCITY_SAMPLE_CAP - 1) % VELOCITY_SAMPLE_CAP];
+         (sample.timestamp_ns, sample.x, sample.y)
+      })
+   }
+
+   /// Points per second of a finger that lifts at this time and place.
+   #[must_use]
+   pub fn release(&self, timestamp_ns: u64, x: f32, y: f32) -> (f64, f64)
+   {
+      if !x.is_finite() || !y.is_finite()
+      {
+         return (0.0, 0.0);
+      }
+      let cutoff_ns = timestamp_ns.saturating_sub(VELOCITY_WINDOW_NS);
+      let oldest = (0..self.len)
+         .map(|offset| self.samples[(self.head + VELOCITY_SAMPLE_CAP - self.len + offset) % VELOCITY_SAMPLE_CAP])
+         .find(|sample| sample.timestamp_ns >= cutoff_ns && sample.timestamp_ns < timestamp_ns);
+      let Some(oldest) = oldest else
+      {
+         return (0.0, 0.0);
+      };
+      let elapsed_ns = timestamp_ns - oldest.timestamp_ns;
+      if elapsed_ns < MIN_VELOCITY_SPAN_NS
+      {
+         return (0.0, 0.0);
+      }
+      let per_second = 1_000_000_000.0 / elapsed_ns as f64;
+      (f64::from(x - oldest.x) * per_second, f64::from(y - oldest.y) * per_second)
+   }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -493,12 +606,46 @@ impl GestureRecognizer {
 
     /// Feed a touch event with a monotonic timestamp in milliseconds.
     /// Returns zero or more gesture events (e.g., PanMove can coalesce multiple outputs).
+    /// A new touch can be dragged and held until the caller answers with `set_target`.
     pub fn on_touch(&mut self, ev: &api::TouchEvent, t_ms: u64) -> alloc::vec::Vec<GestureEvent> {
         let mut out = alloc::vec::Vec::new();
-        let event_t_ms = if ev.timestamp_ns != 0 { ev.timestamp_ns / 1_000_000 } else { t_ms };
-        self.on_touch_into(ev, event_t_ms, &mut out);
+        self.on_touch_into(ev, t_ms, &mut out);
         out
     }
+
+   /// Says what lies under a touch that just began.
+   pub fn set_target(&mut self, id: api::TouchId, target: TouchTarget)
+   {
+      if let Some(track) = self.track_mut(id).filter(|track| track.state == TrackState::Pending)
+      {
+         // The second tap of a double tap belongs to what the first one tapped.
+         let hold_ms = target.hold_ms.filter(|_| target.presses && !track.second_tap);
+         track.target = TouchTarget { hold_ms, ..target };
+      }
+   }
+
+   /// When a finger that stays still will have held for long enough, on the caller's clock.
+   #[must_use]
+   pub fn next_hold_ms(&self) -> Option<u64>
+   {
+      self.tracks.iter().flatten().chain(&self.overflow).filter_map(|slot| slot.track.holds_until()).min()
+   }
+
+   /// Reports the holds that are due. A still finger sends no events of its own, so the
+   /// caller must come here by the time `next_hold_ms` names.
+   pub fn on_time(&mut self, now_ms: u64) -> alloc::vec::Vec<GestureEvent>
+   {
+      let mut out = alloc::vec::Vec::new();
+      for slot in self.tracks.iter_mut().flatten().chain(&mut self.overflow)
+      {
+         if slot.track.holds_until().is_some_and(|due_ms| now_ms >= due_ms)
+         {
+            slot.track.state = TrackState::LongFired;
+            out.push(GestureEvent::LongPress { id: slot.id, x: slot.track.start_x, y: slot.track.start_y });
+         }
+      }
+      out
+   }
 
     pub fn on_touch_with_feedback(
         &mut self,
@@ -506,44 +653,68 @@ impl GestureRecognizer {
         t_ms: u64,
     ) -> alloc::vec::Vec<GestureOutcome> {
         let mut out = alloc::vec::Vec::new();
-        let event_t_ms = if ev.timestamp_ns != 0 { ev.timestamp_ns / 1_000_000 } else { t_ms };
-        self.on_touch_into(ev, event_t_ms, &mut out);
+        self.on_touch_into(ev, t_ms, &mut out);
         out
     }
 
-    fn on_touch_into<S: GestureSink>(&mut self, ev: &api::TouchEvent, t_ms: u64, out: &mut S) {
+    fn on_touch_into<S: GestureSink>(&mut self, ev: &api::TouchEvent, now_ms: u64, out: &mut S) {
+        let t_ns = if ev.timestamp_ns != 0 { ev.timestamp_ns } else { now_ms.saturating_mul(1_000_000) };
+        let t_ms = t_ns / 1_000_000;
         match ev.phase {
             api::TouchPhase::Start => {
-                self.upsert_track(ev.id, Track::new(ev.x, ev.y, t_ms));
+                let second_tap = self.last_tap.take().is_some_and(|prev| {
+                    t_ms.saturating_sub(prev.time_ms) <= self.cfg.double_tap_max_ms
+                        && (ev.x - prev.x).hypot(ev.y - prev.y) <= self.cfg.double_tap_max_move
+                });
+                let mut velocity = VelocityTracker::default();
+                velocity.record(t_ns, ev.x, ev.y);
+                self.upsert_track(ev.id, Track {
+                    start_x: ev.x,
+                    start_y: ev.y,
+                    last_x: ev.x,
+                    last_y: ev.y,
+                    start_ms: t_ms,
+                    began_ms: now_ms,
+                    state: TrackState::Pending,
+                    target: TouchTarget {
+                        hold_ms: Some(self.cfg.long_ms).filter(|_| !second_tap),
+                        drags: true,
+                        presses: true,
+                    },
+                    second_tap,
+                    velocity,
+                });
             }
             api::TouchPhase::Move => {
-                let pan_min_move = self.cfg.pan_min_move;
-                let long_ms = self.cfg.long_ms;
-                let mut clear_last_tap = false;
+                let cfg = self.cfg;
                 if let Some(tr) = self.track_mut(ev.id) {
                     let dx = ev.x - tr.last_x;
                     let dy = ev.y - tr.last_y;
-                    let mx = ev.x - tr.start_x;
-                    let my = ev.y - tr.start_y;
-                    let moved = (mx * mx + my * my).sqrt();
+                    let moved = tr.moved_to(ev.x, ev.y);
+                    let slide = if tr.state == TrackState::Pending && !tr.target.drags {
+                        cfg.tap_max_move
+                    } else {
+                        cfg.pan_min_move
+                    };
+                    tr.velocity.record(t_ns, ev.x, ev.y);
                     match tr.state {
-                        TrackState::Pending | TrackState::LongFired if moved >= pan_min_move => {
+                        TrackState::Pending | TrackState::LongFired if moved >= slide => {
                             tr.state = TrackState::Panning;
                             out.push_gesture(GestureEvent::PanStart {
                                 id: ev.id,
                                 x: ev.x,
                                 y: ev.y,
                             });
-                            clear_last_tap = true;
                         }
-                        TrackState::Pending if t_ms.saturating_sub(tr.start_ms) >= long_ms => {
+                        // Sliding this far is no longer holding still, though it may still be a press.
+                        TrackState::Pending if moved >= cfg.pan_min_move => tr.target.hold_ms = None,
+                        TrackState::Pending if tr.held_by(t_ms) => {
                             tr.state = TrackState::LongFired;
                             out.push_gesture(GestureEvent::LongPress {
                                 id: ev.id,
-                                x: ev.x,
-                                y: ev.y,
+                                x: tr.start_x,
+                                y: tr.start_y,
                             });
-                            clear_last_tap = true;
                         }
                         TrackState::Panning => {
                             out.push_gesture(GestureEvent::PanMove {
@@ -558,46 +729,36 @@ impl GestureRecognizer {
                     }
                     tr.last_x = ev.x;
                     tr.last_y = ev.y;
-                    tr.last_ms = t_ms;
-                }
-                if clear_last_tap {
-                    self.last_tap = None;
                 }
             }
             api::TouchPhase::End => {
                 if let Some(tr) = self.remove_track(ev.id) {
+                    let (id, x, y) = (ev.id, tr.start_x, tr.start_y);
+                    let moved = tr.moved_to(ev.x, ev.y);
+                    let slide = if tr.target.drags { self.cfg.pan_min_move } else { self.cfg.tap_max_move };
                     match tr.state {
                         TrackState::Panning => {
-                            let dt = (t_ms.saturating_sub(tr.last_ms)).max(1) as f32 / 1000.0;
-                            let vx = (ev.x - tr.last_x) / dt;
-                            let vy = (ev.y - tr.last_y) / dt;
+                            let (vx, vy) = tr.velocity.release(t_ns, ev.x, ev.y);
                             out.push_gesture(GestureEvent::PanEnd {
-                                id: ev.id,
+                                id,
                                 x: ev.x,
                                 y: ev.y,
-                                vx,
-                                vy,
+                                vx: vx as f32,
+                                vy: vy as f32,
                             });
-                            self.last_tap = None;
                         }
-                        TrackState::Pending | TrackState::LongFired => {
-                            let moved =
-                                ((ev.x - tr.start_x).powi(2) + (ev.y - tr.start_y).powi(2)).sqrt();
-                            let dt = t_ms.saturating_sub(tr.start_ms);
-                            if moved <= self.cfg.tap_max_move && dt <= self.cfg.tap_max_ms {
-                                if !self.try_double_tap(ev, t_ms, out) {
-                                    self.last_tap =
-                                        Some(TapMemory { x: ev.x, y: ev.y, time_ms: t_ms });
-                                    out.push_gesture(GestureEvent::Tap {
-                                        id: ev.id,
-                                        x: ev.x,
-                                        y: ev.y,
-                                    });
-                                }
+                        TrackState::Pending if tr.target.presses && moved < slide => {
+                            if tr.held_by(t_ms) && moved < self.cfg.pan_min_move {
+                                // The finger left before the caller's timer came.
+                                out.push_gesture(GestureEvent::LongPress { id, x, y });
+                            } else if tr.second_tap {
+                                out.push_gesture(GestureEvent::DoubleTap { id, x, y });
                             } else {
-                                self.last_tap = None;
+                                self.last_tap = Some(TapMemory { x, y, time_ms: t_ms });
+                                out.push_gesture(GestureEvent::Tap { id, x, y });
                             }
                         }
+                        TrackState::Pending | TrackState::LongFired => {}
                     }
                 }
             }
@@ -608,28 +769,6 @@ impl GestureRecognizer {
                 self.last_tap = None;
             }
         }
-    }
-
-    fn try_double_tap<S: GestureSink>(
-        &mut self,
-        ev: &api::TouchEvent,
-        t_ms: u64,
-        out: &mut S,
-    ) -> bool {
-        if let Some(prev) = self.last_tap {
-            let dt = t_ms.saturating_sub(prev.time_ms);
-            if dt <= self.cfg.double_tap_max_ms {
-                let dx = ev.x - prev.x;
-                let dy = ev.y - prev.y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist <= self.cfg.double_tap_max_move {
-                    self.last_tap = None;
-                    out.push_gesture(GestureEvent::DoubleTap { id: ev.id, x: ev.x, y: ev.y });
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     fn upsert_track(&mut self, id: api::TouchId, track: Track) {

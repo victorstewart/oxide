@@ -372,10 +372,23 @@ pub struct AtlasDirtyRect {
     pub h: u32,
 }
 
+/// A glyph's place on one page of a `PagedAtlas`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasSlot
+{
+   pub page: u32,
+   pub x: u16,
+   pub y: u16,
+   pub w: u16,
+   pub h: u16,
+   pub left: i16,
+   pub top: i16,
+}
+
 pub struct Atlas {
     width: u32,
     height: u32,
-    data: Vec<u8>, // A8 coverage
+    data: Vec<u8>, // Tightly packed A8 coverage or RGBA8 pixels.
     next_x: u32,
     row_y: u32,
     row_h: u32,
@@ -388,22 +401,31 @@ pub struct Atlas {
 }
 
 impl Atlas {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            data: vec![0; (width * height) as usize],
-            next_x: 1,
-            row_y: 1,
-            row_h: 0,
-            map: FastHashMap::default(),
-            clock: 0,
-            dirty: None,
-            evictions: 0,
-            revision: 0,
-            frame: Box::new(AtlasFrameState::default()),
-        }
-    }
+   pub fn new(width: u32, height: u32) -> Self
+   {
+      Self::with_pixel_size(width, height, 1)
+   }
+
+   fn with_pixel_size(width: u32, height: u32, bytes_per_pixel: usize) -> Self
+   {
+      let len = (width as usize).checked_mul(height as usize)
+         .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+         .expect("atlas image size overflow");
+      Self {
+         width,
+         height,
+         data: vec![0; len],
+         next_x: 1,
+         row_y: 1,
+         row_h: 0,
+         map: FastHashMap::default(),
+         clock: 0,
+         dirty: None,
+         evictions: 0,
+         revision: 0,
+         frame: Box::new(AtlasFrameState::default()),
+      }
+   }
 
     pub fn image(&self) -> (&[u8], u32, u32) {
         (&self.data, self.width, self.height)
@@ -527,6 +549,10 @@ impl Atlas {
         Some((entry.u as u32, entry.v as u32))
     }
 
+    fn free_rows(&self) -> u32 {
+        self.height.saturating_sub(self.row_y + self.row_h + 1)
+    }
+
     fn alloc_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         if w == 0 || h == 0 {
             return None;
@@ -588,8 +614,8 @@ struct PagedAtlasPage {
     atlas: Atlas,
     pinned: bool,
     last_used: u64,
-    occupied_bytes: u64,
-    fragmentation_bytes: u64,
+    occupied_pixels: u64,
+    fragmentation_pixels: u64,
     dirty_rects: Vec<AtlasDirtyRect>,
     full_republish: bool,
 }
@@ -603,28 +629,29 @@ fn dirty_rect_union(a: AtlasDirtyRect, b: AtlasDirtyRect) -> AtlasDirtyRect {
 }
 
 impl PagedAtlasPage {
-    fn new(id: u32, generation: u64, width: u32, height: u32) -> Self {
-        Self {
-            id,
-            generation,
-            next_slot_generation: 1,
-            atlas: Atlas::new(width, height),
-            pinned: false,
-            last_used: 0,
-            occupied_bytes: 0,
-            fragmentation_bytes: 0,
-            dirty_rects: Vec::with_capacity(16),
-            full_republish: false,
-        }
-    }
+   fn new(id: u32, width: u32, height: u32, bytes_per_pixel: usize) -> Self
+   {
+      Self {
+         id,
+         generation: 1,
+         next_slot_generation: 1,
+         atlas: Atlas::with_pixel_size(width, height, bytes_per_pixel),
+         pinned: false,
+         last_used: 0,
+         occupied_pixels: 0,
+         fragmentation_pixels: 0,
+         dirty_rects: Vec::with_capacity(16),
+         full_republish: false,
+      }
+   }
 
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.atlas.clear_storage();
         self.pinned = false;
         self.last_used = 0;
-        self.occupied_bytes = 0;
-        self.fragmentation_bytes = 0;
+        self.occupied_pixels = 0;
+        self.fragmentation_pixels = 0;
         self.dirty_rects.clear();
         self.full_republish = true;
     }
@@ -634,15 +661,15 @@ impl PagedAtlasPage {
         let wrapped = prior_x.saturating_add(w).saturating_add(1) > self.atlas.width;
         let allocation = self.atlas.alloc_rect(w, h)?;
         if wrapped {
-            self.fragmentation_bytes = self
-                .fragmentation_bytes
+            self.fragmentation_pixels = self
+                .fragmentation_pixels
                 .saturating_add(u64::from(self.atlas.width.saturating_sub(prior_x)));
         }
         let occupied = u64::from(w).saturating_mul(u64::from(h));
         let reserved = u64::from(w.saturating_add(1)).saturating_mul(u64::from(h.saturating_add(1)));
-        self.occupied_bytes = self.occupied_bytes.saturating_add(occupied);
-        self.fragmentation_bytes = self
-            .fragmentation_bytes
+        self.occupied_pixels = self.occupied_pixels.saturating_add(occupied);
+        self.fragmentation_pixels = self
+            .fragmentation_pixels
             .saturating_add(reserved.saturating_sub(occupied));
         Some(allocation)
     }
@@ -732,6 +759,7 @@ pub struct PagedAtlasStats {
 }
 
 pub struct PagedAtlas {
+    bytes_per_pixel: usize,
     width: u32,
     height: u32,
     max_pages: usize,
@@ -744,21 +772,45 @@ pub struct PagedAtlas {
 }
 
 impl PagedAtlas {
-    pub fn new(width: u32, height: u32, max_pages: usize) -> Self {
-        let mut atlas = Self {
-            width,
-            height,
-            max_pages: max_pages.max(1),
-            pages: Vec::with_capacity(max_pages.max(1)),
-            next_page_id: 2,
-            clock: 0,
-            evictions: 0,
-            revision: 0,
-            frame: Box::new(AtlasFrameState::default()),
-        };
-        atlas.pages.push(PagedAtlasPage::new(1, 1, width, height));
-        atlas
-    }
+   pub fn new(width: u32, height: u32, max_pages: usize) -> Self
+   {
+      let mut atlas = Self::with_pixel_size(width, height, max_pages, 1);
+      atlas.add_page();
+      atlas
+   }
+
+   /// Color pages are allocated on the first insertion. Slot and dirty rectangle
+   /// coordinates always count pixels, independent of the image's byte stride.
+   pub fn new_rgba8(width: u32, height: u32, max_pages: usize) -> Self
+   {
+      Self::with_pixel_size(width, height, max_pages, 4)
+   }
+
+   fn with_pixel_size(width: u32, height: u32, max_pages: usize, bytes_per_pixel: usize) -> Self
+   {
+      Self {
+         bytes_per_pixel,
+         width,
+         height,
+         max_pages: max_pages.max(1),
+         pages: Vec::with_capacity(max_pages.max(1)),
+         next_page_id: 1,
+         clock: 0,
+         evictions: 0,
+         revision: 0,
+         frame: Box::new(AtlasFrameState::default()),
+      }
+   }
+
+   pub fn bytes_per_pixel(&self) -> usize
+   {
+      self.bytes_per_pixel
+   }
+
+   fn page_bytes(&self) -> u64
+   {
+      u64::from(self.width).saturating_mul(u64::from(self.height)).saturating_mul(self.bytes_per_pixel as u64)
+   }
 
     #[inline]
     pub fn page_count(&self) -> usize {
@@ -777,18 +829,16 @@ impl PagedAtlas {
 
     #[inline]
     pub fn byte_budget(&self) -> u64 {
-        u64::from(self.width)
-            .saturating_mul(u64::from(self.height))
-            .saturating_mul(self.max_pages as u64)
+        self.page_bytes().saturating_mul(self.max_pages as u64)
     }
 
     pub fn stats(&self) -> PagedAtlasStats {
-        let page_bytes = u64::from(self.width).saturating_mul(u64::from(self.height));
+        let pixel_bytes = self.bytes_per_pixel as u64;
         PagedAtlasStats {
             pages: self.pages.len(),
-            resident_bytes: page_bytes.saturating_mul(self.pages.len() as u64),
-            occupied_bytes: self.pages.iter().map(|page| page.occupied_bytes).sum(),
-            fragmentation_bytes: self.pages.iter().map(|page| page.fragmentation_bytes).sum(),
+            resident_bytes: self.page_bytes().saturating_mul(self.pages.len() as u64),
+            occupied_bytes: self.pages.iter().map(|page| page.occupied_pixels * pixel_bytes).sum(),
+            fragmentation_bytes: self.pages.iter().map(|page| page.fragmentation_pixels * pixel_bytes).sum(),
             slot_generation_high_water: self
                 .pages
                 .iter()
@@ -834,11 +884,11 @@ impl PagedAtlas {
     }
 
     pub fn reset(&mut self) {
-        let mut first = self.pages.drain(..).next().unwrap_or_else(|| {
-            PagedAtlasPage::new(1, 1, self.width, self.height)
-        });
-        first.reset();
-        self.pages.push(first);
+        self.pages.truncate(1);
+        if let Some(first) = self.pages.first_mut()
+        {
+           first.reset();
+        }
         self.evictions = 0;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -900,7 +950,7 @@ impl PagedAtlas {
     fn add_page(&mut self) -> usize {
         let id = self.next_page_id;
         self.next_page_id = self.next_page_id.wrapping_add(1).max(1);
-        self.pages.push(PagedAtlasPage::new(id, 1, self.width, self.height));
+        self.pages.push(PagedAtlasPage::new(id, self.width, self.height, self.bytes_per_pixel));
         self.pages.len() - 1
     }
 
@@ -924,19 +974,125 @@ impl PagedAtlas {
             let (x, y) = self.pages[index].alloc_rect(w, h)?;
             return Some((index, x, y));
         }
-        let index = self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, page)| !page.pinned)
-            .min_by_key(|(_, page)| (page.last_used, page.id))
-            .map(|(index, _)| index)?;
-        self.pages[index].reset();
-        self.evictions = self.evictions.wrapping_add(1);
-        self.revision = self.revision.wrapping_add(1);
+        let index = self.coldest_page(|page| !page.pinned)?;
+        self.evict_page(index);
         let (x, y) = self.pages[index].alloc_rect(w, h)?;
         Some((index, x, y))
     }
+
+    fn coldest_page(&self, keep: impl Fn(&PagedAtlasPage) -> bool) -> Option<usize> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| keep(page))
+            .min_by_key(|(_, page)| (page.last_used, page.id))
+            .map(|(index, _)| index)
+    }
+
+    fn evict_page(&mut self, index: usize) {
+        self.pages[index].reset();
+        self.evictions = self.evictions.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+   /// The slot of a glyph stored earlier. Its page then stays until the next frame.
+   pub fn slot(&mut self, font: usize, gid: u16, raster_px: u16) -> Option<AtlasSlot>
+   {
+      let key = GlyphKey { font, gid, raster_px };
+      let clock = self.clock.wrapping_add(1);
+      for page in &mut self.pages
+      {
+         if let Some(entry) = page.atlas.map.get_mut(&key)
+         {
+            entry.last_used = clock;
+            page.last_used = clock;
+            page.pinned |= entry.w != 0 && entry.h != 0;
+            self.clock = clock;
+            return Some(AtlasSlot { page: page.id, x: entry.u, y: entry.v, w: entry.w, h: entry.h, left: entry.l, top: entry.t });
+         }
+      }
+      None
+   }
+
+   /// Stores a tightly packed glyph. Returns `None` for a size mismatch or when
+   /// no page has room this frame.
+   pub fn insert_slot(&mut self, font: usize, gid: u16, raster_px: u16, w: u16, h: u16, data: &[u8]) -> Option<AtlasSlot>
+   {
+      self.insert_slot_at(font, gid, raster_px, w, h, data, [0, 0])
+   }
+
+   /// Retain the baseline offset alongside the pixels for later cache hits.
+   pub fn insert_slot_at(&mut self, font: usize, gid: u16, raster_px: u16, w: u16, h: u16, data: &[u8], [left, top]: [i16; 2]) -> Option<AtlasSlot>
+   {
+      let row_bytes = usize::from(w) * self.bytes_per_pixel;
+      if data.len() != row_bytes.checked_mul(usize::from(h))?
+      {
+         return None;
+      }
+      let (index, x, y) = if w == 0 || h == 0
+      {
+         if self.pages.is_empty()
+         {
+            self.add_page();
+         }
+         (0, 0, 0)
+      }
+      else
+      {
+         self.page_for_rect(u32::from(w), u32::from(h))?
+      };
+      self.clock = self.clock.wrapping_add(1);
+      let clock = self.clock;
+      let page = &mut self.pages[index];
+      if w != 0 && h != 0
+      {
+         let stride = page.atlas.width as usize * self.bytes_per_pixel;
+         let start = y as usize * stride + x as usize * self.bytes_per_pixel;
+         for (row, source) in data.chunks_exact(row_bytes).enumerate()
+         {
+            let destination = start + row * stride;
+            page.atlas.data[destination .. destination + source.len()].copy_from_slice(source);
+         }
+         page.mark_dirty(AtlasDirtyRect { x, y, w: u32::from(w), h: u32::from(h) });
+         page.pinned = true;
+      }
+      let generation = page.next_slot_generation;
+      page.next_slot_generation = page.next_slot_generation.wrapping_add(1).max(1);
+      page.last_used = clock;
+      page.atlas.map.insert(
+         GlyphKey { font, gid, raster_px },
+         GlyphAtlasEntry { u: x as u16, v: y as u16, w, h, l: left, t: top, last_used: clock, generation },
+      );
+      Some(AtlasSlot { page: page.id, x: x as u16, y: y as u16, w, h, left, top })
+   }
+
+   /// Between frames, keeps `rows` free rows on some page, so that the next new glyphs
+   /// find a page that is already published. Adds a page, or empties the one unused longest.
+   pub fn reserve_rows(&mut self, rows: u32)
+   {
+      if self.pages.is_empty() || self.pages.iter().any(|page| page.atlas.free_rows() >= rows)
+      {
+         return;
+      }
+      if self.pages.len() < self.max_pages
+      {
+         self.add_page();
+      }
+      else if let Some(index) = self.coldest_page(|page| !page.pinned)
+      {
+         self.evict_page(index);
+      }
+   }
+
+   /// Between frames, empties the page unused longest even if the last frame drew from it.
+   /// For when every page held a glyph in use and a new glyph found no room.
+   pub fn evict_coldest_page(&mut self)
+   {
+      if let Some(index) = self.coldest_page(|_| true)
+      {
+         self.evict_page(index);
+      }
+   }
 }
 
 const COVERAGE_CACHE_CAPACITY: usize = 8_192;
@@ -2651,7 +2807,8 @@ fn bake_paged_glyph_iter_into<const COUNT_STATS: bool, I: ExactSizeIterator<Item
     origin_y: f32,
     device_scale: f32,
 ) {
-    if !px.is_finite() || px <= 0.0 {
+    // Swash outline coverage and GlyphRun sampling are A8 only.
+    if atlas.bytes_per_pixel() != 1 || !px.is_finite() || px <= 0.0 {
         return;
     }
     let mut pen_x = 0.0_f32;

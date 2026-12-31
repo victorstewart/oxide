@@ -4,6 +4,11 @@
 
 extern crate alloc;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod core_text;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use core_text::register_core_text;
+
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};

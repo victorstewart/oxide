@@ -194,11 +194,100 @@ struct TextFrameState {
 }
 
 #[derive(Clone, Copy)]
-struct TextGpuPage {
-    id: u32,
-    generation: u64,
-    handle: gfx::ImageHandle,
-    pristine: bool,
+pub(crate) struct TextGpuPage {
+    pub(crate) id: u32,
+    pub(crate) generation: u64,
+    pub(crate) handle: gfx::ImageHandle,
+    pub(crate) pristine: bool,
+}
+
+/// Brings the textures of a paged atlas up to date. A page that was emptied gets a new
+/// texture and its old one is released, so no draw already issued sees other glyphs.
+pub(crate) fn publish_atlas_pages<U: ImageUploader>(
+    atlas: &mut text::PagedAtlas,
+    gpu_pages: &mut Vec<TextGpuPage>,
+    retired_pages: &mut Vec<(gfx::ImageHandle, u32)>,
+    up: &mut U,
+    flush_dirty: bool,
+) -> (u64, u64) {
+   let bytes = atlas.bytes_per_pixel();
+    let mut upload_calls = 0_u64;
+    let mut upload_pixels = 0_u64;
+    retired_pages.clear();
+    let mut gpu_index = 0;
+    while gpu_index < gpu_pages.len() {
+        let gpu = gpu_pages[gpu_index];
+        let current = (0..atlas.page_count()).any(|index| {
+            atlas
+                .page_image(index)
+                .is_some_and(|(id, generation, ..)| id == gpu.id && generation == gpu.generation)
+        });
+        if current {
+            gpu_index += 1;
+        } else {
+            retired_pages.push((gpu.handle, gpu.id));
+            up.release_a8(gpu.handle);
+            gpu_pages.remove(gpu_index);
+        }
+    }
+
+    for index in 0..atlas.page_count() {
+        let Some((id, generation, data, width, height, _dirty)) = atlas.page_image(index)
+        else {
+            continue;
+        };
+        if let Some(gpu_position) = gpu_pages
+            .iter()
+            .position(|gpu| gpu.id == id && gpu.generation == generation)
+        {
+            let gpu = gpu_pages[gpu_position];
+            if flush_dirty {
+                let dirty_count = if gpu.pristine {
+                    usize::from(_dirty.is_some())
+                } else {
+                    atlas.page_dirty_rect_count(index)
+                };
+                for dirty_index in 0..dirty_count {
+                    let rect = if gpu.pristine {
+                        _dirty
+                    } else {
+                        atlas.page_dirty_rect(index, dirty_index)
+                    };
+                    let Some(rect) = rect else { continue; };
+                    let offset = (rect.y as usize * width as usize + rect.x as usize) * bytes;
+                    up.append_a8(
+                        gpu.handle,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        &data[offset.min(data.len())..],
+                        width as usize * bytes,
+                    );
+                    let pixels = u64::from(rect.w).saturating_mul(u64::from(rect.h));
+                    upload_calls = upload_calls.saturating_add(1);
+                    upload_pixels = upload_pixels.saturating_add(pixels);
+                }
+                if dirty_count != 0 {
+                    gpu_pages[gpu_position].pristine = false;
+                }
+                atlas.clear_page_dirty(id);
+            }
+            continue;
+        }
+        let handle = up.create_a8(width, height, data, width as usize * bytes);
+        gpu_pages.push(TextGpuPage {
+            id,
+            generation,
+            handle,
+            pristine: _dirty.is_none(),
+        });
+        upload_calls = upload_calls.saturating_add(1);
+        upload_pixels = upload_pixels
+            .saturating_add(u64::from(width).saturating_mul(u64::from(height)));
+        atlas.clear_page_dirty(id);
+    }
+    (upload_calls, upload_pixels)
 }
 
 struct CachedLabelLayoutEntry {
@@ -609,83 +698,13 @@ impl TextCtx {
     }
 
     fn publish_gpu_pages<U: ImageUploader>(&mut self, up: &mut U, flush_dirty: bool) {
-        let mut upload_calls = 0_u64;
-        let mut upload_pixels = 0_u64;
-        self.frame.retired_pages.clear();
-        let mut gpu_index = 0;
-        while gpu_index < self.gpu_pages.len() {
-            let gpu = self.gpu_pages[gpu_index];
-            let current = (0..self.atlas.page_count()).any(|index| {
-                self.atlas
-                    .page_image(index)
-                    .is_some_and(|(id, generation, ..)| id == gpu.id && generation == gpu.generation)
-            });
-            if current {
-                gpu_index += 1;
-            } else {
-                self.frame.retired_pages.push((gpu.handle, gpu.id));
-                up.release_a8(gpu.handle);
-                self.gpu_pages.remove(gpu_index);
-            }
-        }
-
-        for index in 0..self.atlas.page_count() {
-            let Some((id, generation, data, width, height, _dirty)) = self.atlas.page_image(index)
-            else {
-                continue;
-            };
-            if let Some(gpu_position) = self
-                .gpu_pages
-                .iter()
-                .position(|gpu| gpu.id == id && gpu.generation == generation)
-            {
-                let gpu = self.gpu_pages[gpu_position];
-                if flush_dirty {
-                    let dirty_count = if gpu.pristine {
-                        usize::from(_dirty.is_some())
-                    } else {
-                        self.atlas.page_dirty_rect_count(index)
-                    };
-                    for dirty_index in 0..dirty_count {
-                        let rect = if gpu.pristine {
-                            _dirty
-                        } else {
-                            self.atlas.page_dirty_rect(index, dirty_index)
-                        };
-                        let Some(rect) = rect else { continue; };
-                        let offset = rect.y as usize * width as usize + rect.x as usize;
-                        up.append_a8(
-                            gpu.handle,
-                            rect.x,
-                            rect.y,
-                            rect.w,
-                            rect.h,
-                            &data[offset.min(data.len())..],
-                            width as usize,
-                        );
-                        let pixels = u64::from(rect.w).saturating_mul(u64::from(rect.h));
-                        upload_calls = upload_calls.saturating_add(1);
-                        upload_pixels = upload_pixels.saturating_add(pixels);
-                    }
-                    if dirty_count != 0 {
-                        self.gpu_pages[gpu_position].pristine = false;
-                    }
-                    self.atlas.clear_page_dirty(id);
-                }
-                continue;
-            }
-            let handle = up.create_a8(width, height, data, width as usize);
-            self.gpu_pages.push(TextGpuPage {
-                id,
-                generation,
-                handle,
-                pristine: _dirty.is_none(),
-            });
-            upload_calls = upload_calls.saturating_add(1);
-            upload_pixels = upload_pixels
-                .saturating_add(u64::from(width).saturating_mul(u64::from(height)));
-            self.atlas.clear_page_dirty(id);
-        }
+        let (upload_calls, upload_pixels) = publish_atlas_pages(
+            &mut self.atlas,
+            &mut self.gpu_pages,
+            &mut self.frame.retired_pages,
+            up,
+            flush_dirty,
+        );
         self.record_atlas_uploads(upload_calls, upload_pixels);
         self.gpu_pages.sort_unstable_by_key(|page| page.id);
         self.atlas_handle = self.gpu_pages.first().map(|page| page.handle);
