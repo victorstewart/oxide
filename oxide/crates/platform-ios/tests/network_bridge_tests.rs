@@ -43,6 +43,7 @@ fn network_bridge_public_abi_is_oxide_owned_and_complete()
       "oxide_ios_quic_connect(",
       "oxide_ios_quic_metrics(",
       "oxide_ios_quic_wait_ready(",
+      "void oxide_ios_quic_set_keepalive_interval(OxideQuicHandle handle, uint16_t seconds);",
       "oxide_ios_quic_send(",
       "oxide_ios_quic_recv(",
       "oxide_ios_quic_poll_recv(",
@@ -596,6 +597,34 @@ fn network_bridge_configures_client_keepalive_for_quic_and_tcp_tls() {
         ready_body.contains("nw_connection_copy_protocol_metadata(_connection, quicDefinition);")
     );
     assert!(ready_body.contains("nw_quic_set_keepalive_interval(quicMetadata,"));
+}
+
+#[test]
+fn network_bridge_updates_live_quic_keepalive_and_reuses_it_on_retry()
+{
+   let source = include_str!("../src/ios/network.m");
+   let bridge = source_between(
+      source,
+      "void oxide_ios_quic_set_keepalive_interval(OxideQuicHandle handle, uint16_t seconds)",
+      "void oxide_ios_quic_close(",
+   );
+   let update = source_between(
+      source,
+      "- (void)setKeepaliveInterval:(uint16_t)seconds",
+      "- (void)configureReadyKeepalive",
+   );
+   let ready = source_between(source, "- (void)handleReady", "- (void)setKeepaliveInterval:");
+   let configure = source_between(source, "- (void)configureReadyKeepalive", "- (void)handleFailure:");
+
+   assert!(bridge.contains("handle != NULL && seconds > 0"));
+   assert!(configure.contains("!self.ready || self.closed || _connection == NULL"));
+   assert!(bridge.contains("[connection setKeepaliveInterval:seconds];"));
+   assert!(update.contains("quic_sync(^{"));
+   let store = update.find("self->_quicConfig.keepalive_interval_secs = seconds;").unwrap();
+   let apply = update.find("[self configureReadyKeepalive];").unwrap();
+   assert!(store < apply);
+   assert!(ready.contains("[self configureReadyKeepalive];"));
+   assert!(configure.contains("self.quicConfig.keepalive_interval_secs);"));
 }
 
 #[test]

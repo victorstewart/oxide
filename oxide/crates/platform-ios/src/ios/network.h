@@ -82,6 +82,8 @@ OxideQuicHandle oxide_ios_quic_connect(
 bool oxide_ios_quic_metrics(OxideQuicHandle handle,
                             struct OxideQuicMetrics *out_metrics);
 bool oxide_ios_quic_wait_ready(OxideQuicHandle handle, uint64_t timeout_ms);
+// Updates live and future QUIC attempts on this handle. Pass a positive number of seconds.
+void oxide_ios_quic_set_keepalive_interval(OxideQuicHandle handle, uint16_t seconds);
 void oxide_ios_quic_close(OxideQuicHandle handle);
 // Fails once nothing has moved for idle_timeout_ms, and after timeout_ms in any case.
 bool oxide_ios_quic_send(OxideQuicHandle handle,

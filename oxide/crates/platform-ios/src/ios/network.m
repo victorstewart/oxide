@@ -594,6 +594,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
 - (void)startQuicProbe;
 - (void)quicProbeChangedState:(nw_connection_state_t)state;
 - (void)moveToQuicWhenIdle;
+- (void)setKeepaliveInterval:(uint16_t)seconds;
 - (void)configureReadyKeepalive;
 - (void)startReceiveLoop;
 - (void)drainIncomingBytes;
@@ -637,6 +638,7 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
    }
    uint32_t idleTimeoutMs = _quicConfig.idle_timeout_ms;
    uint16_t maxUdpPayloadSize = _quicConfig.max_datagram_size;
+   // TCP keepalive is fixed before connecting, including for later fallback attempts.
    uint16_t keepaliveIntervalSecs = _quicConfig.keepalive_interval_secs;
    _metrics = (struct OxideQuicMetrics){0};
    _receiveBuffer = [[NSMutableArray alloc] init];
@@ -1150,10 +1152,18 @@ static void configure_sec_options(sec_protocol_options_t sec_options,
        });
 }
 
+- (void)setKeepaliveInterval:(uint16_t)seconds
+{
+   quic_sync(^{
+      self->_quicConfig.keepalive_interval_secs = seconds;
+      [self configureReadyKeepalive];
+   });
+}
+
 - (void)configureReadyKeepalive
 {
    if (self.currentFallback || self.quicConfig.keepalive_interval_secs == 0 ||
-       _connection == NULL)
+       !self.ready || self.closed || _connection == NULL)
    {
       return;
    }
@@ -1994,6 +2004,15 @@ bool oxide_ios_quic_wait_ready(OxideQuicHandle handle,
    OxideQuicConnection *connection =
        (__bridge OxideQuicConnection *)handle;
    return [connection waitForReady:timeout_ms];
+}
+
+void oxide_ios_quic_set_keepalive_interval(OxideQuicHandle handle, uint16_t seconds)
+{
+   if (handle != NULL && seconds > 0)
+   {
+      OxideQuicConnection *connection = (__bridge OxideQuicConnection *)handle;
+      [connection setKeepaliveInterval:seconds];
+   }
 }
 
 void oxide_ios_quic_close(OxideQuicHandle handle)
